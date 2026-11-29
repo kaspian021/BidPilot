@@ -595,8 +595,48 @@ async def _wait_scripts_ready(page: Any, timeout_s: float) -> bool:
         )
     except Exception:  # noqa: BLE001 - still loading, or page closed
         return False
+    try:  # deferred bundles (bootstrap, the site's app.js) finish with the load event
+        await page.wait_for_function("document.readyState === 'complete'", timeout=4_000)
+    except Exception:  # noqa: BLE001
+        pass
     await page.wait_for_timeout(300)  # DOMContentLoaded handlers (jQuery ready) run right after
     return True
+
+
+async def _click_opener(opener: Any, form: Any, wait_ms: int) -> tuple[bool, str, str]:
+    """Click one opener candidate. Returns (form_opened, method, error_type).
+
+    Playwright's normal click first waits for the element to be *stable*; a pulsing CTA or a page
+    that is still re-laying itself out never is (field logs: ``scroll_into_view`` timing out after
+    3 s on every candidate). So if the click itself cannot be performed we escalate: forced click,
+    then a DOM click. We only escalate when the click did not happen at all: once a click went
+    through but the panel stayed closed, another click could toggle it shut again.
+    """
+    error = ""
+    for method in ("click", "force", "dom"):
+        try:
+            if method == "click":
+                await opener.click(timeout=5_000)
+            elif method == "force":
+                await opener.click(timeout=4_000, force=True)
+            else:
+                await opener.evaluate("el => { el.scrollIntoView({block: 'center'}); el.click(); }", timeout=4_000)
+        except Exception as exc:  # noqa: BLE001
+            error = type(exc).__name__
+            continue
+        try:
+            await form.wait_for(state="visible", timeout=wait_ms)
+            return True, method, ""
+        except Exception:  # noqa: BLE001
+            return False, method, "NotOpened"
+    return False, "none", error or "ClickFailed"
+
+
+def _describe_candidate(diagnostics: dict[str, Any], index: int) -> dict[str, Any]:
+    for item in diagnostics.get("candidates") or []:
+        if item.get("index") == index:
+            return {key: item.get(key) for key in ("tag", "id", "class_name", "label", "href_path", "native")}
+    return {}
 
 
 async def _find_open_form_cta(
@@ -1027,6 +1067,19 @@ async def _block_page_noise(
     await context.route("**/*", handler)
 
 
+#: Field logs showed every first-party script of parscoders.com dying with
+#: net::ERR_HTTP2_PROTOCOL_ERROR in Chromium (all requests multiplexed on one broken HTTP/2
+#: connection, page stuck in "loading" for 60 s+) while a plain HTTP/1.1 client loaded the same
+#: page fine. Forcing HTTP/1.1 (and no QUIC) gives each script its own connection.
+_CHROMIUM_ARGS = ("--disable-http2", "--disable-quic")
+
+
+def _chromium_args(bid_cfg: dict[str, Any]) -> list[str]:
+    args = list(_CHROMIUM_ARGS) if bid_cfg.get("browser_force_http1", True) else []
+    args.extend(str(item) for item in (bid_cfg.get("browser_args") or []) if str(item).startswith("--"))
+    return args
+
+
 class _Trace:
     """Ordered, timed record of one submit attempt (no secrets, no field values).
 
@@ -1207,8 +1260,9 @@ async def _submit_once(
     form_ref = None
     try:
         async with async_playwright() as playwright:
+            browser_args = _chromium_args(bid_cfg)
             try:
-                browser = await playwright.chromium.launch(headless=True)
+                browser = await playwright.chromium.launch(headless=True, args=browser_args)
             except Exception as chromium_error:
                 # The Playwright CDN may be unavailable in some regions. If the
                 # managed Chromium build is missing, try a browser already installed
@@ -1222,7 +1276,7 @@ async def _submit_once(
                 browser = None
                 for channel in ("msedge", "chrome"):
                     try:
-                        browser = await playwright.chromium.launch(channel=channel, headless=True)
+                        browser = await playwright.chromium.launch(channel=channel, headless=True, args=browser_args)
                         log.info(
                             "[BID][BROWSER-LAUNCH] source=%s id=%s channel=%s outcome=launched",
                             source_name,
@@ -1263,7 +1317,7 @@ async def _submit_once(
                     int(bid_cfg.get("third_party_budget_ms") or 5_000),
                 )
             page = await context.new_page()
-            page.set_default_timeout(12_000)
+            page.set_default_timeout(20_000)  # slow Iranian links: 12 s was too tight for fill/click
             page.on("request", pending.started)
             page.on("requestfinished", pending.done)
             page.on("requestfailed", pending.done)
@@ -1536,14 +1590,40 @@ async def _submit_once(
                         open_deadline = time.monotonic() + open_budget
                         opened = False
                         open_round = 0
+                        reloaded = False
                         click_errors: list[str] = []
                         while not opened and time.monotonic() < open_deadline:
                             open_round += 1
                             remaining_s = max(0.0, open_deadline - time.monotonic())
-                            scripts_ready = await _wait_scripts_ready(page, min(remaining_s, 10.0))
+                            scripts_ready = await _wait_scripts_ready(page, min(remaining_s, 15.0))
+                            if not scripts_ready and open_round >= 2 and not reloaded:
+                                # Scripts still not running after a full round: connections of this
+                                # page load are probably broken. One fresh load is cheap, nothing
+                                # was typed or submitted yet.
+                                reloaded = True
+                                safe_debug["reloaded_page"] = True
+                                trace.step("reload", pending=len(pending.snapshot()))
+                                log.warning(
+                                    "[BID][RELOAD] source=%s id=%s reason=scripts_not_running waiting_on=%s",
+                                    source_name,
+                                    project_id,
+                                    pending.snapshot(4),
+                                )
+                                try:
+                                    await page.reload(wait_until="commit", timeout=load_timeout_ms)
+                                    await form.wait_for(state="attached", timeout=10_000)
+                                except Exception as reload_error:  # noqa: BLE001
+                                    trace.step("reload_failed", error_type=type(reload_error).__name__)
+                                scripts_ready = await _wait_scripts_ready(
+                                    page, max(1.0, min(open_deadline - time.monotonic(), 15.0))
+                                )
                             if await form.is_visible():
                                 opened = True
                                 break
+                            if not scripts_ready and (open_deadline - time.monotonic()) > 12:
+                                # A click now would hit a button without handlers; keep waiting.
+                                trace.step("waiting_scripts", round=open_round)
+                                continue
                             if open_round > 1 or cta is None:
                                 cta = await _find_open_form_cta(
                                     page,
@@ -1573,47 +1653,23 @@ async def _submit_once(
                                     break
                                 wait_ms = open_timeout if scripts_ready else min(open_timeout, 3_000)
                                 wait_ms = int(max(250, min(wait_ms, (open_deadline - time.monotonic()) * 1000)))
-                                try:
-                                    await opener.scroll_into_view_if_needed(timeout=3_000)
-                                    await opener.click(timeout=6_000)
-                                    await form.wait_for(state="visible", timeout=wait_ms)
-                                    opened = True
-                                except Exception as click_error:  # noqa: BLE001
-                                    kind = type(click_error).__name__
-                                    click_errors.append(kind)
-                                    trace.step(
-                                        "cta_click",
-                                        round=open_round,
-                                        index=index,
-                                        position=position,
-                                        scripts_ready=scripts_ready,
-                                        opened=False,
-                                        error_type=kind,
-                                    )
-                                    log.warning(
-                                        "[BID][CTA-CLICK] source=%s id=%s round=%s index=%s try=%s/%s "
-                                        "scripts_ready=%s opened=False error_type=%s",
-                                        source_name,
-                                        project_id,
-                                        open_round,
-                                        index,
-                                        position,
-                                        len(attempts),
-                                        scripts_ready,
-                                        kind,
-                                    )
-                                    continue
+                                opened, method, kind = await _click_opener(opener, form, wait_ms)
+                                described = _describe_candidate(cta_diagnostics, index)
                                 trace.step(
                                     "cta_click",
                                     round=open_round,
                                     index=index,
                                     position=position,
+                                    method=method,
                                     scripts_ready=scripts_ready,
-                                    opened=True,
+                                    opened=opened,
+                                    error_type=kind or None,
+                                    tag=described.get("tag"),
+                                    label=described.get("label"),
                                 )
-                                log.info(
+                                (log.info if opened else log.warning)(
                                     "[BID][CTA-CLICK] source=%s id=%s round=%s index=%s try=%s/%s "
-                                    "scripts_ready=%s opened=True",
+                                    "scripts_ready=%s method=%s opened=%s error_type=%s candidate=%s",
                                     source_name,
                                     project_id,
                                     open_round,
@@ -1621,8 +1677,14 @@ async def _submit_once(
                                     position,
                                     len(attempts),
                                     scripts_ready,
+                                    method,
+                                    opened,
+                                    kind or "-",
+                                    described,
                                 )
-                                break
+                                if opened:
+                                    break
+                                click_errors.append(kind)
                         if not opened:
                             safe_debug["form_open_timeout_ms"] = open_timeout
                             safe_debug["form_open_budget_s"] = round(open_budget, 1)
@@ -1642,9 +1704,16 @@ async def _submit_once(
                                 pending.skipped,
                             )
                             await _dump_debug(page, form, bid_cfg, source_name, project_id, "form-did-not-open")
+                            still_loading = (safe_debug["page_state"] or {}).get("ready_state") == "loading"
+                            hosts = sorted({row["host"] for row in safe_debug["pending_requests"] if row.get("host")})
+                            hint = (
+                                f" صفحه تا آخر هنوز در حال بارگذاری بود و منتظر این منابع ماند: {', '.join(hosts[:4])}."
+                                if still_loading and hosts
+                                else (" صفحه تا آخر کامل بارگذاری نشد (شبکه کند)." if still_loading else "")
+                            )
                             return _failure(
                                 "پس از کلیک روی دکمه مخصوص پروژه، پنل ارسال واقعاً باز نشد؛ "
-                                "هیچ فیلدی تغییر نکرد و پیشنهادی ارسال نشد.",
+                                "هیچ فیلدی تغییر نکرد و پیشنهادی ارسال نشد." + hint,
                                 debug=safe_debug,
                             )
                     await page.wait_for_timeout(500)
@@ -1871,7 +1940,7 @@ async def _submit_once(
                     editor_check,
                 )
                 baseline_notices = set(await _visible_notices(page))
-                response_timeout = float(bid_cfg.get("response_timeout_seconds") or 20)
+                response_timeout = float(bid_cfg.get("response_timeout_seconds") or 35)
                 page.on("request", on_request)
                 page.on("response", on_response)
                 new_notices: list[str] = []

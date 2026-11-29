@@ -652,3 +652,11 @@ async def test_page_stuck_loading_reports_what_it_is_waiting_on(site, tmp_path):
     waiting = result.payload_debug["pending_requests"]
     assert any(row["host"] == "localhost" and row["path"] == "/slow-script.js" for row in waiting)
     assert result.payload_debug["open_rounds"] >= 1
+
+
+def test_chromium_is_forced_to_http1_by_default_and_can_be_switched_off():
+    from bidpilot.sources.browser_submit import _chromium_args
+
+    assert "--disable-http2" in _chromium_args({}) and "--disable-quic" in _chromium_args({})
+    assert _chromium_args({"browser_force_http1": False}) == []
+    assert _chromium_args({"browser_force_http1": False, "browser_args": ["--foo", "bad"]}) == ["--foo"]

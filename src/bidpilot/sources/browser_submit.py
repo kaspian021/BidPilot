@@ -1027,6 +1027,19 @@ async def _block_page_noise(
     await context.route("**/*", handler)
 
 
+#: Field logs showed every first-party script of parscoders.com dying with
+#: net::ERR_HTTP2_PROTOCOL_ERROR in Chromium (all requests multiplexed on one broken HTTP/2
+#: connection, page stuck in "loading" for 60 s+) while a plain HTTP/1.1 client loaded the same
+#: page fine. Forcing HTTP/1.1 (and no QUIC) gives each script its own connection.
+_CHROMIUM_ARGS = ("--disable-http2", "--disable-quic")
+
+
+def _chromium_args(bid_cfg: dict[str, Any]) -> list[str]:
+    args = list(_CHROMIUM_ARGS) if bid_cfg.get("browser_force_http1", True) else []
+    args.extend(str(item) for item in (bid_cfg.get("browser_args") or []) if str(item).startswith("--"))
+    return args
+
+
 class _Trace:
     """Ordered, timed record of one submit attempt (no secrets, no field values).
 
@@ -1207,8 +1220,9 @@ async def _submit_once(
     form_ref = None
     try:
         async with async_playwright() as playwright:
+            browser_args = _chromium_args(bid_cfg)
             try:
-                browser = await playwright.chromium.launch(headless=True)
+                browser = await playwright.chromium.launch(headless=True, args=browser_args)
             except Exception as chromium_error:
                 # The Playwright CDN may be unavailable in some regions. If the
                 # managed Chromium build is missing, try a browser already installed
@@ -1222,7 +1236,7 @@ async def _submit_once(
                 browser = None
                 for channel in ("msedge", "chrome"):
                     try:
-                        browser = await playwright.chromium.launch(channel=channel, headless=True)
+                        browser = await playwright.chromium.launch(channel=channel, headless=True, args=browser_args)
                         log.info(
                             "[BID][BROWSER-LAUNCH] source=%s id=%s channel=%s outcome=launched",
                             source_name,
@@ -1536,11 +1550,33 @@ async def _submit_once(
                         open_deadline = time.monotonic() + open_budget
                         opened = False
                         open_round = 0
+                        reloaded = False
                         click_errors: list[str] = []
                         while not opened and time.monotonic() < open_deadline:
                             open_round += 1
                             remaining_s = max(0.0, open_deadline - time.monotonic())
                             scripts_ready = await _wait_scripts_ready(page, min(remaining_s, 10.0))
+                            if not scripts_ready and open_round >= 2 and not reloaded:
+                                # Scripts still not running after a full round: connections of this
+                                # page load are probably broken. One fresh load is cheap, nothing
+                                # was typed or submitted yet.
+                                reloaded = True
+                                safe_debug["reloaded_page"] = True
+                                trace.step("reload", pending=len(pending.snapshot()))
+                                log.warning(
+                                    "[BID][RELOAD] source=%s id=%s reason=scripts_not_running waiting_on=%s",
+                                    source_name,
+                                    project_id,
+                                    pending.snapshot(4),
+                                )
+                                try:
+                                    await page.reload(wait_until="commit", timeout=load_timeout_ms)
+                                    await form.wait_for(state="attached", timeout=10_000)
+                                except Exception as reload_error:  # noqa: BLE001
+                                    trace.step("reload_failed", error_type=type(reload_error).__name__)
+                                scripts_ready = await _wait_scripts_ready(
+                                    page, max(1.0, min(open_deadline - time.monotonic(), 15.0))
+                                )
                             if await form.is_visible():
                                 opened = True
                                 break

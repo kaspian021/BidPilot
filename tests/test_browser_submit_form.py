@@ -117,6 +117,13 @@ function panelOpener(text) {
   });
   return el;
 }
+if (mode === 'moving-opener') {
+  // A permanently animated button is never "stable", so a plain Playwright click times out.
+  const st = document.createElement('style');
+  st.textContent = '@keyframes mv{from{transform:translateX(0)}to{transform:translateX(20px)}}' +
+    '#open{display:inline-block;width:240px;height:44px;animation:mv .4s infinite alternate}';
+  document.head.appendChild(st);
+}
 if (mode === 'below-fold') {
   // The opener sits far below the first screen: a viewport-only check would never see it.
   document.getElementById('open').remove();
@@ -660,3 +667,15 @@ def test_chromium_is_forced_to_http1_by_default_and_can_be_switched_off():
     assert "--disable-http2" in _chromium_args({}) and "--disable-quic" in _chromium_args({})
     assert _chromium_args({"browser_force_http1": False}) == []
     assert _chromium_args({"browser_force_http1": False, "browser_args": ["--foo", "bad"]}) == ["--foo"]
+
+
+@pytest.mark.asyncio
+async def test_never_stable_opener_is_still_clicked(site, tmp_path):
+    _require_chromium()
+    result = await submit_js_managed_form(
+        **_args(site, tmp_path, page_url=f"{site}/project/777?mode=moving-opener")
+    )
+    if "نصب نیست" in result.message or "دسترس نیست" in result.message:
+        pytest.skip("playwright browser unavailable")
+    assert result.status is SubmissionStatus.SUBMITTED, result.message
+    assert len(RECEIVED) == 1

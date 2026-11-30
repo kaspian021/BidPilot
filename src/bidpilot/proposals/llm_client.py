@@ -86,6 +86,16 @@ class RateLimitError(LLMError):
         self.retry_after = retry_after
 
 
+_QUOTA_COOLDOWN = 3600.0
+#: (base_url, model) -> monotonic time until which a daily quota is considered exhausted
+_QUOTA_BLOCKED: dict[tuple[str, str], float] = {}
+
+
+def _is_daily_quota(text: str) -> bool:
+    low = (text or "").casefold()
+    return "per-day" in low or "per day" in low or "daily" in low
+
+
 @dataclass
 class LLMResponse:
     text: str
@@ -144,6 +154,7 @@ _BUDGETS: dict[str, deque[_Spend]] = {}
 def reset_token_budgets() -> None:
     """Forget the rolling windows (tests, or after switching the API key)."""
     _BUDGETS.clear()
+    _QUOTA_BLOCKED.clear()
 
 
 class LLMClient:
@@ -185,6 +196,9 @@ class LLMClient:
         self._client = client
         self._budget_key = f"{self.base_url}|{self.model}"
         self._spent = _BUDGETS.setdefault(self._budget_key, deque())
+
+    def _quota_key(self) -> tuple[str, str]:
+        return (str(self.base_url), str(self.model))
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -315,6 +329,13 @@ class LLMClient:
         if response_format:
             payload["response_format"] = response_format
         self._apply_reasoning(payload)
+        blocked_for = _QUOTA_BLOCKED.get(self._quota_key(), 0.0) - time.monotonic()
+        if blocked_for > 0:
+            raise LLMError(
+                f"سهمیه‌ی روزانه‌ی مدل تمام شده؛ تا {blocked_for / 60:.0f} دقیقه‌ی دیگر دوباره امتحان نمی‌شود "
+                "(کلید/مدل دیگری انتخاب کن یا اعتبار اضافه کن).",
+                retryable=False,
+            )
         client = await self._get_client()
         last_error: Exception | None = None
         started = time.monotonic()
@@ -335,6 +356,15 @@ class LLMClient:
                     json=payload,
                     headers=self._headers(),
                 )
+                if response.status_code == 429 and _is_daily_quota(response.text):
+                    # a *daily* quota does not clear in seconds: retrying only burns
+                    # ~20s per project. Fail fast and remember it for a while.
+                    _QUOTA_BLOCKED[self._quota_key()] = time.monotonic() + _QUOTA_COOLDOWN
+                    obs.event("llm_daily_quota", logging.ERROR, model=self.model, detail=response.text[:200])
+                    raise LLMError(
+                        f"سهمیه‌ی روزانه‌ی مدل تمام شده است (HTTP 429): {response.text[:160]}",
+                        retryable=False,
+                    )
                 if response.status_code == 429 or response.status_code >= 500:
                     raise RateLimitError(
                         f"LLM HTTP {response.status_code}: {response.text[:200]}",

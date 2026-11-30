@@ -439,12 +439,23 @@ class ProposalGenerator:
 
         # 1) the full text, 2) the same text with extra bullets removed (the
         # price paragraph and the signature always stay), 3) the compact text.
-        for candidate in (full_text, *self._bullet_trimmed(full_text, limit), compact_text):
+        # 4) last resort for long titles/solutions: compact text with a shortened
+        # title and no solution clause (was: whole project skipped at 623 > 600).
+        short_title = (project.title or "").strip()
+        if len(short_title) > 40:
+            short_title = short_title[:39].rstrip() + "…"
+        tight_text = self._tidy(
+            self._env.get_template("compact_fa.j2").render(
+                **{**context, "project": project.model_copy(update={"title": short_title}), "first_solution": "تحویل مرحله‌ای با بازبینی در هر مرحله"}
+            )
+        )
+        for candidate in (full_text, *self._bullet_trimmed(full_text, limit), compact_text, tight_text):
             if not candidate or len(candidate) > limit:
                 continue
             if validate_proposal(candidate, self.settings, amount, strict_length=False, hide_price=hide_price, profile=self.profile).ok:
                 return Proposal(text=candidate, generated_by="template", latency_ms=0)
 
+        compact_text = tight_text if len(tight_text) < len(compact_text) else compact_text
         report = validate_proposal(compact_text, self.settings, amount, strict_length=False, hide_price=hide_price, profile=self.profile)
         if not report.ok:
             raise ProposalError("قالب پیشنهاد معتبر نیست: " + "؛ ".join(report.issues))

@@ -1527,3 +1527,27 @@ def telegram_test(config: str = CONFIG_OPTION) -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     app()
+
+
+@app.command("logs")
+def logs_cmd(
+    mode: str = typer.Argument("digest", help="digest | errors | tail | write"),
+    lines: int = typer.Option(60, "--lines", "-n", help="tail: number of events"),
+    all_runs: bool = typer.Option(False, "--all", help="include earlier runs"),
+) -> None:
+    """Diagnosis report from data/logs/events.jsonl (give this to the developer)."""
+    from .digest import build_digest, read_events, write_digest
+
+    rows = read_events(last_run_only=not all_runs)
+    if mode == "write":
+        path = write_digest()
+        typer.echo(f"written: {path}")
+    elif mode == "errors":
+        bad = [r for r in rows if r.get("level") in ("ERROR", "CRITICAL", "WARNING")]
+        for r in bad[-lines:]:
+            typer.echo(f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or r.get('error') or r.get('reason') or ''} {r.get('ctx') or ''}")
+    elif mode == "tail":
+        for r in rows[-lines:]:
+            typer.echo(f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or ''} {r.get('ctx') or ''}")
+    else:
+        typer.echo(build_digest(rows))

@@ -24,16 +24,21 @@ proxy, so the key keeps working through the user's VPN.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import re
 import time
 from collections import deque
+
+from .. import obs
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 log = logging.getLogger(__name__)
+
+_WAITED: contextvars.ContextVar[float] = contextvars.ContextVar("llm_waited", default=0.0)
 
 #: Persian text is ~2 characters per token; English ~4. Be conservative.
 _CHARS_PER_TOKEN = 2.2
@@ -226,6 +231,7 @@ class LLMClient:
                 self.tokens_per_minute,
                 wait,
             )
+            _WAITED.set(_WAITED.get() + wait)
             await asyncio.sleep(wait)
 
     def _settle(self, spend: _Spend | None, response: LLMResponse, reserved: int) -> None:
@@ -248,6 +254,47 @@ class LLMClient:
             payload["reasoning_effort"] = self.reasoning_effort
 
     async def complete(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int | None = None,
+        response_format: dict | None = None,
+    ) -> LLMResponse:
+        """Instrumented entry point: one ``llm_call`` event per call (ok, timing, tokens, wait)."""
+        token = _WAITED.set(0.0)
+        started = time.monotonic()
+        fields = {"model": self.model, "prompt_chars": len(system) + len(user)}
+        try:
+            response = await self._complete(system, user, max_tokens=max_tokens, response_format=response_format)
+        except Exception as exc:
+            obs.event(
+                "llm_call",
+                logging.WARNING,
+                ok=False,
+                ms=int((time.monotonic() - started) * 1000),
+                budget_wait_s=round(_WAITED.get(), 1),
+                error=f"{type(exc).__name__}: {exc}"[:300],
+                **fields,
+            )
+            raise
+        else:
+            usage = response.usage or {}
+            obs.event(
+                "llm_call",
+                ok=True,
+                ms=int((time.monotonic() - started) * 1000),
+                budget_wait_s=round(_WAITED.get(), 1),
+                finish=response.finish_reason,
+                total_tokens=usage.get("total_tokens"),
+                out_chars=len(response.text),
+                **fields,
+            )
+            return response
+        finally:
+            _WAITED.reset(token)
+
+    async def _complete(
         self,
         system: str,
         user: str,

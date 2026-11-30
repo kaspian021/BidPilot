@@ -66,12 +66,12 @@ list:
       - "h2 a"
       - ".project-title a"
       - "a.project-title"
-      # Generic URLs are validated by the parser; never select arbitrary /project/ actions.
+      - "a[href*='/project/']"
     link:
       - "h2 a"
       - ".project-title a"
       - "a.project-title"
-      # Generic /project/ actions are intentionally not used for project identity.
+      - "a[href*='/project/']"
     description:
       - ".project-description"
       - "div.description"

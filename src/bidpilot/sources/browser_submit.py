@@ -342,609 +342,35 @@ async def _visible_notices(page: Any) -> list[str]:
         return []
 
 
-def _debug_capture_enabled(bid_cfg: dict[str, Any]) -> bool:
-    """Admin can override browser diagnostics at runtime from Telegram."""
-    try:
-        from ..settings_store import get_store
-
-        override = get_store().get("admin.browser_debug_enabled")
-        if override is not None:
-            if isinstance(override, bool):
-                return override
-            return str(override).strip().lower() in {"1", "true", "yes", "on", "بله"}
-    except Exception:  # noqa: BLE001 - diagnostics must not depend on the settings store
-        pass
-    return bid_cfg.get("browser_debug", True) is not False
-
-
-_DEBUG_SNAPSHOT_JS = """
-() => {
-  const pathOnly = (raw) => {
-    if (!raw) return "";
-    try { return new URL(raw, location.href).pathname; } catch (_) { return String(raw).split(/[?#]/)[0]; }
-  };
-  const visible = (el) => {
-    const r = el.getBoundingClientRect(), st = getComputedStyle(el);
-    return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity || 1) > 0 &&
-      r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 &&
-      r.left < innerWidth && r.top < innerHeight;
-  };
-  const describe = (el) => ({
-    tag: el.tagName.toLowerCase(),
-    id: el.id || "",
-    class: typeof el.className === "string" ? el.className.slice(0, 180) : "",
-    name: el.getAttribute("name") || "",
-    type: el.getAttribute("type") || "",
-    text: (el.innerText || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim().slice(0, 180),
-    role: el.getAttribute("role") || "",
-    aria_controls: el.getAttribute("aria-controls") || "",
-    aria_expanded: el.getAttribute("aria-expanded") || "",
-    form: (el.form && (el.form.id || el.form.getAttribute("name"))) || (el.closest("form")?.id || ""),
-    ancestor_project_id: el.getAttribute("data-project-id") || el.closest("[data-project-id]")?.getAttribute("data-project-id") || "",
-    href_path: pathOnly(el.getAttribute("href")),
-    action_path: pathOnly(el.getAttribute("action")),
-    data_href_path: pathOnly(el.getAttribute("data-href")),
-    data_url_path: pathOnly(el.getAttribute("data-url")),
-    data_action_path: pathOnly(el.getAttribute("data-action")),
-    data_target: el.getAttribute("data-target") || "",
-    data_bs_target: el.getAttribute("data-bs-target") || "",
-    onclick_present: el.hasAttribute("onclick"),
-    disabled: Boolean(el.disabled),
-    required: Boolean(el.required),
-    visible: visible(el),
-    rect: (() => { const r=el.getBoundingClientRect(); return {x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)}; })()
-  });
-  const forms = [...document.querySelectorAll("form")].slice(0, 30).map(form => ({
-    ...describe(form),
-    method: (form.getAttribute("method") || "get").toLowerCase(),
-    fields: [...form.querySelectorAll("input,textarea,select,button")].slice(0, 100).map(describe)
-  }));
-  const controls = [...document.querySelectorAll("button,input[type=submit],input[type=button],[role=button],a[href],[onclick],[data-bs-toggle],[data-toggle],[class*='bid-send'],[data-project-id]")]
-    .slice(0, 400).map(describe);
-  return {
-    title: document.title || "",
-    path: location.pathname,
-    readyState: document.readyState,
-    viewport: {width: innerWidth, height: innerHeight},
-    counts: {forms: document.forms.length, buttons: document.querySelectorAll("button").length,
-      inputs: document.querySelectorAll("input").length, textareas: document.querySelectorAll("textarea").length},
-    forms, controls
-  };
-}
-"""
-
-
 async def _dump_debug(
     page: Any, form: Any, bid_cfg: dict[str, Any], source: str, project_id: str, reason: str
 ) -> None:
-    """Save full-page, value-redacted HTML + DOM inventory + screenshots."""
-    if not _debug_capture_enabled(bid_cfg):
+    """Best-effort screenshot + sanitized form HTML so a failure can be diagnosed from real data."""
+    if bid_cfg.get("browser_debug", True) is False:
         return
     try:
         target = Path(str(bid_cfg.get("browser_debug_dir") or "data/browser_debug"))
         target.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         base = target / f"{stamp}-{re.sub(r'[^A-Za-z0-9_.-]', '_', source)}-{project_id}-{reason}"
-
-        # Keep the whole DOM (including CTA siblings), but strip every field
-        # value, textarea/editor contents, inline script and CSRF-like attribute.
-        safe_html = await page.evaluate(
-            """() => {
-              const root = document.documentElement.cloneNode(true);
-              root.querySelectorAll("script,noscript").forEach(el => {
-                if (el.tagName === "SCRIPT") el.textContent = "/* script content omitted from diagnostics */";
-                else el.remove();
-              });
-              root.querySelectorAll("input").forEach(el => {
-                el.setAttribute("value", "[REDACTED]");
-                if (el.hasAttribute("value")) el.value = "[REDACTED]";
-              });
-              root.querySelectorAll("textarea").forEach(el => { el.textContent = "[REDACTED]"; el.value = "[REDACTED]"; });
-              root.querySelectorAll("select option").forEach(el => {
-                if (el.hasAttribute("value")) el.setAttribute("value", "[REDACTED]");
-              });
-              root.querySelectorAll("[contenteditable=true],[contenteditable='']").forEach(el => {
-                el.textContent = "[EDITOR CONTENT REDACTED]";
-              });
-              root.querySelectorAll("*").forEach(el => {
-                for (const attr of [...el.attributes]) {
-                  if (/(token|csrf|password|secret|cookie|api.?key)/i.test(attr.name)) {
-                    el.setAttribute(attr.name, "[REDACTED]");
-                  } else if (["href","action","src","data-href","data-url","data-action"].includes(attr.name.toLowerCase())) {
-                    try {
-                      const u = new URL(attr.value, location.href);
-                      el.setAttribute(attr.name, u.pathname);
-                    } catch (_) { el.setAttribute(attr.name, String(attr.value).split(/[?#]/)[0]); }
-                  }
-                }
-              });
-              return "<!doctype html>\\n" + root.outerHTML;
-            }"""
-        )
-        base.with_suffix(".html").write_text(str(safe_html)[:500_000], encoding="utf-8")
+        await page.screenshot(path=str(base.with_suffix(".png")), full_page=False, timeout=5_000)
+        html = ""
         try:
-            snapshot = await page.evaluate(_DEBUG_SNAPSHOT_JS)
-            snapshot.update({
-                "source": source,
-                "project_id": str(project_id),
-                "reason": reason,
-                "page_url_path": urlsplit(str(page.url)).path,
-                "form_selector_id": str(bid_cfg.get("_debug_form_id") or ""),
-            })
-            base.with_suffix(".json").write_text(
-                json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
+            if form is None:
+                raise ValueError("no form")
+            html = await form.evaluate(
+                "(el) => { const c = el.cloneNode(true);"
+                " c.querySelectorAll('input[type=hidden]').forEach(i => i.setAttribute('value', '<redacted>'));"
+                " return c.outerHTML; }"
             )
-        except Exception as exc:  # noqa: BLE001
-            log.info("[BID][BROWSER-DEBUG] DOM inventory failed error_type=%s", type(exc).__name__)
-        # Screenshots last and independently: on a page that is still loading they can fail
-        # (pending fonts, busy main thread) and must not cost us the HTML/DOM evidence above.
-        shots = []
-        for suffix, full in ((".png", True), ("-viewport.png", False)):
-            target_file = base.with_name(base.name + suffix) if suffix != ".png" else base.with_suffix(".png")
-            try:
-                await page.screenshot(path=str(target_file), full_page=full, timeout=6_000, animations="disabled")
-                shots.append(target_file.name)
-            except Exception as shot_error:  # noqa: BLE001
-                log.info(
-                    "[BID][BROWSER-DEBUG] screenshot %s failed error_type=%s detail=%r",
-                    "full" if full else "viewport",
-                    type(shot_error).__name__,
-                    str(shot_error).splitlines()[0][:160] if str(shot_error) else "",
-                )
-        log.warning(
-            "[BID][BROWSER-DEBUG] source=%s id=%s reason=%s saved=%s screenshots=%s",
-            source, project_id, reason, base, shots
-        )
-    except Exception as exc:  # noqa: BLE001 - diagnostics must never break the run
-        log.info(
-            "[BID][BROWSER-DEBUG] capture failed error_type=%s detail=%r",
-            type(exc).__name__,
-            str(exc).splitlines()[0][:160] if str(exc) else "",
-        )
-
-
-#: One shared selector so discovery (JS index) and clicking (locator.nth) always agree.
-_CTA_SELECTOR = (
-    "button, a, [role='button'], [onclick], [data-bs-toggle], [data-toggle], "
-    "[class*='bid-send'], [class*='btn'], [class*='button'], "
-    "[class*='proposal'], [class*='bid'], [data-project-id], [data-action], "
-    "span, div, li, label, i"
-)
-
-_PAGE_STATE_JS = r"""
-({formId}) => {
-  const short = (el) => {
-    const cls = typeof el.className === 'string' && el.className.trim()
-      ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
-    return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls;
-  };
-  const rectOf = (el) => {
-    const r = el.getBoundingClientRect();
-    return {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)};
-  };
-  const layoutVisible = (el) => {
-    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-    return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || 1) > 0 &&
-      r.width > 0 && r.height > 0;
-  };
-  const form = formId ? document.getElementById(formId) : null;
-  const chain = [];
-  let node = form, depth = 0;
-  while (node && depth < 8) {
-    const cs = getComputedStyle(node);
-    chain.push({
-      node: short(node), display: cs.display, visibility: cs.visibility, opacity: cs.opacity,
-      transform: cs.transform === 'none' ? '' : cs.transform.slice(0, 40), rect: rectOf(node)
-    });
-    node = node.parentElement; depth++;
-  }
-  const hits = [];
-  for (const el of document.querySelectorAll('body *')) {
-    if (hits.length >= 20) break;
-    if (el.children.length > 3) continue;
-    const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('value') || '')
-      .replace(/\s+/g, ' ').trim();
-    if (!text || text.length > 60 || !/پیشنهاد|proposal|bid/i.test(text)) continue;
-    const a = el.closest('a[href]');
-    let href = '';
-    try { href = a ? new URL(a.getAttribute('href'), location.href).pathname : ''; } catch (_) {}
-    const r = el.getBoundingClientRect();
-    hits.push({
-      el: short(el), text: text.slice(0, 40), layout_visible: layoutVisible(el),
-      in_viewport: r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth,
-      rect: rectOf(el), disabled: Boolean(el.disabled), role: el.getAttribute('role') || '',
-      onclick: el.hasAttribute('onclick'), href_path: href,
-      owner_project_id: el.closest('[data-project-id]')?.getAttribute('data-project-id') || '',
-      inside_form: Boolean(form && form.contains(el))
-    });
-  }
-  const bodyText = (document.body && document.body.innerText) || '';
-  return {
-    ready_state: document.readyState,
-    title: (document.title || '').slice(0, 80),
-    viewport: {w: innerWidth, h: innerHeight},
-    counts: {
-      forms: document.forms.length, buttons: document.querySelectorAll('button').length,
-      links: document.querySelectorAll('a[href]').length, scripts: document.scripts.length,
-      stylesheets: document.styleSheets.length, body_chars: bodyText.length
-    },
-    session_hints: {
-      has_logout_text: /خروج از حساب|خروج/.test(bodyText),
-      has_login_text: /ورود به حساب|ورود \/ ثبت|ورود با گوگل/.test(bodyText)
-    },
-    form: form ? {present: true, layout_visible: layoutVisible(form), ancestors: chain} : {present: false},
-    label_hits: hits
-  };
-}
-"""
-
-
-async def _page_state(page: Any, form_id: str) -> dict[str, Any]:
-    """Compact, secret-free picture of what the browser can actually see right now."""
-    try:
-        return dict(await page.evaluate(_PAGE_STATE_JS, {"formId": str(form_id or "")}))
-    except Exception as exc:  # noqa: BLE001 - diagnostics must never break the run
-        return {"error": type(exc).__name__}
-
-
-async def _wait_scripts_ready(page: Any, timeout_s: float) -> bool:
-    """True once the HTML parser finished (``interactive``/``complete``) and handlers had a moment to bind."""
-    try:
-        await page.wait_for_function(
-            "document.readyState !== 'loading'", timeout=max(100, int(timeout_s * 1000))
-        )
-    except Exception:  # noqa: BLE001 - still loading, or page closed
-        return False
-    try:  # deferred bundles (bootstrap, the site's app.js) finish with the load event
-        await page.wait_for_function("document.readyState === 'complete'", timeout=4_000)
-    except Exception:  # noqa: BLE001
-        pass
-    await page.wait_for_timeout(300)  # DOMContentLoaded handlers (jQuery ready) run right after
-    return True
-
-
-async def _click_opener(opener: Any, form: Any, wait_ms: int) -> tuple[bool, str, str]:
-    """Click one opener candidate. Returns (form_opened, method, error_type).
-
-    Playwright's normal click first waits for the element to be *stable*; a pulsing CTA or a page
-    that is still re-laying itself out never is (field logs: ``scroll_into_view`` timing out after
-    3 s on every candidate). So if the click itself cannot be performed we escalate: forced click,
-    then a DOM click. We only escalate when the click did not happen at all: once a click went
-    through but the panel stayed closed, another click could toggle it shut again.
-    """
-    error = ""
-    for method in ("click", "force", "dom"):
-        try:
-            if method == "click":
-                await opener.click(timeout=5_000)
-            elif method == "force":
-                await opener.click(timeout=4_000, force=True)
-            else:
-                await opener.evaluate("el => { el.scrollIntoView({block: 'center'}); el.click(); }", timeout=4_000)
-        except Exception as exc:  # noqa: BLE001
-            error = type(exc).__name__
-            continue
-        try:
-            await form.wait_for(state="visible", timeout=wait_ms)
-            return True, method, ""
         except Exception:  # noqa: BLE001
-            return False, method, "NotOpened"
-    return False, "none", error or "ClickFailed"
-
-
-def _describe_candidate(diagnostics: dict[str, Any], index: int) -> dict[str, Any]:
-    for item in diagnostics.get("candidates") or []:
-        if item.get("index") == index:
-            return {key: item.get(key) for key in ("tag", "id", "class_name", "label", "href_path", "native")}
-    return {}
-
-
-async def _find_open_form_cta(
-    page: Any,
-    source_name: str,
-    project_id: str,
-    current_url: str,
-    *,
-    form_id: str = "",
-    diagnostics: dict[str, Any] | None = None,
-    quiet: bool = False,
-) -> Any | None:
-    """Find this project's proposal opener, including custom/off-canvas controls.
-
-    The best candidate is returned. When several controls look plausible,
-    ``diagnostics["ordered_indexes"]`` lists all of them best-first so the caller
-    can try them one by one (clicking an opener is harmless: nothing is typed or
-    submitted until the bid form is really visible).
-    """
-    if source_name.casefold() != "parscoders":
-        selectors = [
-            "button.bid-send--button:visible",
-            "a.bid-send--button:visible",
-            "button:has-text('ارسال پیشنهاد'):visible",
-            "a:has-text('ارسال پیشنهاد'):visible",
-        ]
-        for selector in selectors:
-            try:
-                group = page.locator(selector)
-                if await group.count() == 1 and await group.first.is_visible():
-                    return group.first
-            except Exception:  # noqa: BLE001
-                continue
-        return None
-
-    page_match = re.fullmatch(r"/project/(\d+)(?:/[^/]+)?/?", urlsplit(current_url).path)
-    if not str(project_id).isdigit() or not page_match or page_match.group(1) != str(project_id):
-        if diagnostics is not None:
-            diagnostics.update({"page_matches_project": False, "reason": "detail_page_id_mismatch"})
-        return None
-
-    selector = _CTA_SELECTOR
-    try:
-        result = await page.evaluate(
-            r"""({selector, projectId, formId}) => {
-              const nodes = [...document.querySelectorAll(selector)];
-              const endpoint = '/conversation/ajax/bid-send/' + projectId;
-              const currentPath = location.pathname.replace(/\/+$/, '') || '/';
-              const form = formId ? document.getElementById(formId) : null;
-              const isSameProjectDetailPath = targetPath => (
-                targetPath === '/project/' + projectId ||
-                targetPath.startsWith('/project/' + projectId + '/')
-              );
-              // Layout visibility only: a button below the fold is still a real
-              // button, Playwright scrolls it into view before clicking.
-              const isVisible = el => {
-                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-                return s.display !== 'none' && s.visibility !== 'hidden' &&
-                  Number(s.opacity || 1) > 0 && r.width > 0 && r.height > 0;
-              };
-              const normalize = value => String(value || '').replace(/[‌‏\s]+/g, '').toLowerCase();
-              const LABEL = /ارسالپیشنهاد|ثبتپیشنهاد|ارائهپیشنهاد|پیشنهاددهید|پیشنهادبدهید|پیشنهادبدید|پیشنهادخود|پیشنهادداده|submitproposal|placebid|sendproposal|sendbid/;
-              const strong = [], weak = [], candidates = [], labelHits = [];
-              let visibleCount = 0;
-              nodes.forEach((el, index) => {
-                const tag = el.tagName.toLowerCase();
-                const identity = String(el.id || '') + ' ' +
-                  (typeof el.className === 'string' ? el.className : '');
-                const label = normalize([
-                  el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'),
-                  el.getAttribute('value')
-                ].filter(Boolean).join(' '));
-                // Long text means a big container that merely *contains* the words.
-                const labelMatch = label.length <= 60 && LABEL.test(label);
-                const visible = isVisible(el);
-                if (labelMatch && labelHits.length < 12) {
-                  labelHits.push({
-                    index, tag, id: String(el.id || '').slice(0, 60),
-                    class_name: String(typeof el.className === 'string' ? el.className : '').slice(0, 80),
-                    visible, disabled: Boolean(el.disabled), label: label.slice(0, 50)
-                  });
-                }
-                if (!visible || el.disabled) return;
-                visibleCount++;
-                const identityMatch = /bid-send|proposal|place-bid/i.test(identity);
-                const owner = el.getAttribute('data-project-id') ||
-                  (el.closest('[data-project-id]') && el.closest('[data-project-id]').getAttribute('data-project-id')) || '';
-                if (owner && owner !== String(projectId)) return;
-
-                const rawHref = el.getAttribute('href') || '';
-                const rawData = el.getAttribute('data-href') || el.getAttribute('data-url') ||
-                  el.getAttribute('data-action') || '';
-                const rawTarget = rawHref || rawData;
-                let targetPath = '', unsafe = false;
-                if (rawTarget && !/^javascript:/i.test(rawTarget) && !rawTarget.startsWith('#')) {
-                  try {
-                    const targetUrl = new URL(rawTarget, location.href);
-                    targetPath = targetUrl.pathname.replace(/\/+$/, '') || '/';
-                    unsafe = targetUrl.origin !== location.origin;
-                  } catch (_) { unsafe = true; }
-                } else if (rawTarget.startsWith('#')) {
-                  targetPath = currentPath;
-                }
-                // A label sitting inside a link that goes elsewhere is navigation.
-                const wrapLink = el.closest('a[href]');
-                if (wrapLink && wrapLink !== el) {
-                  const wrapHref = wrapLink.getAttribute('href') || '';
-                  if (wrapHref && !wrapHref.startsWith('#') && !/^javascript:/i.test(wrapHref)) {
-                    try {
-                      const wp = new URL(wrapHref, location.href).pathname.replace(/\/+$/, '') || '/';
-                      if (wp !== currentPath && wp !== endpoint && !isSameProjectDetailPath(wp)) unsafe = true;
-                    } catch (_) { unsafe = true; }
-                  }
-                }
-                const ids = [...targetPath.matchAll(/(?:^|\/)(\d+)(?=\/|$)/g)].map(m => m[1]);
-                if (ids.some(value => value !== String(projectId))) unsafe = true;
-                const allowedPath = !targetPath || targetPath === currentPath ||
-                  targetPath === endpoint || isSameProjectDetailPath(targetPath);
-                if (!allowedPath) unsafe = true;
-
-                const controls = (el.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean);
-                const toggleTarget = el.getAttribute('data-bs-target') || el.getAttribute('data-target') ||
-                  (rawHref.startsWith('#') ? rawHref : '');
-                const containsForm = targetEl => Boolean(
-                  form && targetEl && (targetEl === form || targetEl.contains(form) || form.contains(targetEl))
-                );
-                let linkedToForm = Boolean(form && controls.includes(formId));
-                if (form && toggleTarget.startsWith('#') && toggleTarget.length > 1) {
-                  linkedToForm = linkedToForm || containsForm(document.getElementById(toggleTarget.slice(1)));
-                }
-                if (form && !linkedToForm) {
-                  for (const id of controls) {
-                    if (containsForm(document.getElementById(id))) { linkedToForm = true; break; }
-                  }
-                }
-                // A link back to /project/<id> is just a project/detail link,
-                // not proof that it opens the bid panel. Only an explicit
-                // data-project-id, form relationship, or exact bid endpoint
-                // is a strong project binding.
-                const exactEndpoint = targetPath === endpoint;
-                const projectBound = owner === String(projectId) || linkedToForm || exactEndpoint;
-                const nativeOrInteractive = ['button', 'a'].includes(tag) ||
-                  el.getAttribute('role') === 'button' || el.hasAttribute('onclick') ||
-                  el.hasAttribute('data-bs-toggle') || el.hasAttribute('data-toggle') ||
-                  /bid-send/i.test(identity);
-                // ParsCoders sometimes uses a generic .btn <div>/<span> with a
-                // delegated listener. An explicit «ارسال پیشنهاد» label is an
-                // acceptable weak candidate on this validated detail page.
-                const clickable = nativeOrInteractive || labelMatch;
-                if (!clickable || unsafe || (!labelMatch && !identityMatch && !projectBound)) return;
-                const item = {
-                  index,
-                  tag,
-                  id: String(el.id || '').slice(0, 80),
-                  class_name: String(typeof el.className === 'string' ? el.className : '').slice(0, 120),
-                  label: label.slice(0, 90),
-                  href_path: targetPath.slice(0, 140),
-                  owner_project_id: owner,
-                  project_bound: projectBound,
-                  linked_to_form: linkedToForm,
-                  exact_endpoint: exactEndpoint,
-                  label_match: labelMatch,
-                  identity_match: identityMatch,
-                  native: ['button', 'a'].includes(tag) || el.getAttribute('role') === 'button'
-                };
-                candidates.push(item);
-                if (projectBound) strong.push(item);
-                else if (labelMatch || identityMatch) weak.push(item);
-              });
-
-              // Best first: real buttons/links before generic elements, then the
-              // tightest label (an inner <span> is worse than its <button>).
-              const rank = items => [...items].sort((a, b) =>
-                (Number(b.native) - Number(a.native)) || (a.label.length - b.label.length));
-              const ordered = [...rank(strong), ...rank(weak)];
-              let selected = null, strategy = '';
-              if (strong.length === 1) {
-                selected = strong[0];
-                strategy = selected.linked_to_form ? 'form_target' : 'project_id_or_endpoint';
-              } else if (strong.length > 1) {
-                const native = strong.filter(item => item.native);
-                selected = native.length === 1 ? native[0] : ordered[0];
-                strategy = native.length === 1 ? 'unique_native_control' : 'ordered_try_each';
-              } else if (weak.length === 1) {
-                selected = weak[0];
-                strategy = 'unique_cta_on_project_detail';
-              } else if (weak.length > 1) {
-                selected = ordered[0];
-                strategy = 'ordered_try_each';
-              }
-              return {
-                selected_index: selected ? selected.index : null,
-                selected_strategy: strategy,
-                ordered_indexes: ordered.map(item => item.index).slice(0, 6),
-                page_matches_project: true,
-                total_nodes: nodes.length,
-                visible_actionables: visibleCount,
-                strong_matches: strong.length,
-                weak_matches: weak.length,
-                candidates: candidates.slice(0, 12),
-                label_hits: labelHits
-              };
-            }""",
-            {"selector": selector, "projectId": str(project_id), "formId": str(form_id or "")},
-        )
-    except Exception as exc:  # noqa: BLE001
-        if diagnostics is not None:
-            diagnostics.update({"page_matches_project": True, "inspection_error": type(exc).__name__})
+            html = await page.content()
+        base.with_suffix(".html").write_text(str(html)[:200_000], encoding="utf-8")
         log.warning(
-            "[BID][CTA-DISCOVERY] source=%s id=%s outcome=inspection_failed error_type=%s",
-            source_name,
-            project_id,
-            type(exc).__name__,
+            "[BID][BROWSER-DEBUG] source=%s id=%s reason=%s saved=%s", source, project_id, reason, base
         )
-        return None
-
-    if diagnostics is not None:
-        diagnostics.update(result)
-        diagnostics["selector"] = selector
-    selected_index = result.get("selected_index")
-    if selected_index is None:
-        (log.debug if quiet else log.warning)(
-            "[BID][CTA-DISCOVERY] source=%s id=%s outcome=missing nodes=%s visible=%s strong=%s weak=%s "
-            "label_hits=%s candidates=%s",
-            source_name,
-            project_id,
-            result.get("total_nodes", 0),
-            result.get("visible_actionables", 0),
-            result.get("strong_matches", 0),
-            result.get("weak_matches", 0),
-            result.get("label_hits", []),
-            result.get("candidates", []),
-        )
-        return None
-    log.info(
-        "[BID][CTA-DISCOVERY] source=%s id=%s outcome=selected strategy=%s index=%s ordered=%s",
-        source_name,
-        project_id,
-        result.get("selected_strategy"),
-        selected_index,
-        result.get("ordered_indexes"),
-    )
-    return page.locator(selector).nth(int(selected_index))
-
-
-async def _find_submitter(
-    page: Any, form: Any, submitter_id: str, endpoint_attribute: str, endpoint_url: str
-) -> tuple[Any | None, str]:
-    """Find a visible submitter associated with this form.
-
-    The exact ID is searched in the whole document (some sites place a
-    form-associated button beside/outside the <form>), then scoped fallbacks
-    are checked inside the real bid form. No unrelated page button is clicked.
-    """
-    form_id = str(await form.get_attribute("id") or "")
-    expected_path = urlsplit(endpoint_url).path.rstrip("/")
-    candidates: list[tuple[str, Any, bool]] = []
-    if submitter_id:
-        candidates.append(("id", page.locator(_attr_selector("id", submitter_id)).first, True))
-    if endpoint_attribute and expected_path:
-        candidates.append(("endpoint", form.locator(f"[{endpoint_attribute}]").first, False))
-    candidates.extend([
-        ("type=submit", form.locator("button[type=submit], input[type=submit]").first, False),
-        ("text", form.locator("button").filter(has_text=re.compile("ارسال|ثبت پیشنهاد")).first, False),
-        ("input-button", form.locator("input[type=button][value*='ارسال']").first, False),
-        ("button", form.locator("button").first, False),
-    ])
-
-    seen: dict[str, str] = {}
-    for _ in range(8):
-        for label, loc, require_association in candidates:
-            try:
-                if not await loc.count():
-                    seen[label] = "پیدا نشد"
-                    continue
-                if not await loc.is_visible():
-                    seen[label] = "پنهان"
-                    continue
-                if require_association:
-                    associated_form_id = await loc.evaluate(
-                        """(el) => {
-                          const owner = el.form || el.closest("form");
-                          return owner ? String(owner.id || "") : "";
-                        }"""
-                    )
-                    associated = bool(form_id) and associated_form_id == form_id
-                    if not associated:
-                        seen[label] = "به فرم متصل نیست"
-                        continue
-                attr_value = await loc.get_attribute(endpoint_attribute) if endpoint_attribute else None
-                if attr_value:
-                    actual_path = urlsplit(urljoin(str(page.url), attr_value)).path.rstrip("/")
-                    if actual_path != expected_path:
-                        seen[label] = "مسیر متفاوت"
-                        continue
-                await loc.scroll_into_view_if_needed(timeout=1_500)
-                if await loc.is_visible():
-                    return loc, ""
-                seen[label] = "پس از اسکرول پنهان"
-            except Exception as exc:  # noqa: BLE001
-                seen[label] = type(exc).__name__
-        await page.wait_for_timeout(500)
-    try:
-        form_visible = await form.is_visible()
-    except Exception:
-        form_visible = None
-    detail = "، ".join(f"{key}: {value}" for key, value in seen.items())
-    return None, f"{detail}؛ فرم {'نمایان' if form_visible else 'پنهان'}"
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break the run
+        log.info("[BID][BROWSER-DEBUG] capture failed error_type=%s", type(exc).__name__)
 
 
 _STAGE_FA = {
@@ -958,7 +384,7 @@ _STAGE_FA = {
     "submit_button": "آماده‌شدن دکمهٔ ارسال",
 }
 #: stages after which nothing was clicked, so a fresh browser can safely try again
-_RETRYABLE_STAGES = {"launch", "page_load", "page_check"}
+_RETRYABLE_STAGES = {"launch", "page_load", "page_check", "find_form", "open_form"}
 _NOISE_RESOURCE_TYPES = {"image", "media", "font"}
 _TRACKER_HOSTS = (
     "google-analytics.com",
@@ -973,184 +399,22 @@ _TRACKER_HOSTS = (
 )
 
 
-def _site_root(host: str) -> str:
-    parts = [part for part in (host or "").lower().split(".") if part]
-    return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "").lower()
+async def _block_page_noise(context: Any) -> None:
+    """Skip images, fonts, media and analytics: the bid form needs none of them.
 
-
-def _is_third_party(url: str, base_url: str) -> bool:
-    host = (urlsplit(url).hostname or "").lower()
-    base_host = (urlsplit(base_url).hostname or "").lower()
-    if not host or not base_host:
-        return False
-    return _site_root(host) != _site_root(base_host)
-
-
-class _PendingRequests:
-    """Which requests are still in flight, so a page stuck in ``loading`` explains itself."""
-
-    def __init__(self) -> None:
-        self._open: dict[int, tuple[Any, float]] = {}
-        self.skipped: list[dict[str, Any]] = []
-
-    def started(self, request: Any) -> None:
-        self._open[id(request)] = (request, time.monotonic())
-
-    def done(self, request: Any) -> None:
-        self._open.pop(id(request), None)
-
-    def snapshot(self, limit: int = 12) -> list[dict[str, Any]]:
-        now = time.monotonic()
-        rows = []
-        for request, started in self._open.values():
-            parts = urlsplit(str(request.url))
-            rows.append({
-                "type": request.resource_type,
-                "host": parts.hostname or "",
-                "path": parts.path[:80],
-                "age_ms": int((now - started) * 1000),
-            })
-        rows.sort(key=lambda row: row["age_ms"], reverse=True)
-        return rows[:limit]
-
-
-_STUB_BODIES = {
-    "script": ("application/javascript", ""),
-    "stylesheet": ("text/css", ""),
-}
-
-
-async def _block_page_noise(
-    context: Any,
-    base_url: str = "",
-    tracker: _PendingRequests | None = None,
-    third_party_budget_ms: int = 5_000,
-) -> None:
-    """Skip images, fonts, media and analytics, and never let a slow third party stall the page.
-
-    The bid form needs none of the blocked resources. Scripts and styles of the site itself stay
-    untouched. A *third-party* script/stylesheet (a CDN font CSS, a widget, a captcha loader) that
-    does not answer within ``third_party_budget_ms`` is replaced by an empty file: such a request
-    blocks the HTML parser, so the site's own scripts (and the click handler of the proposal
-    button) would otherwise never run on slow or filtered networks.
+    On slow or filtered networks these (not the form) are what keeps a page
+    "loading" for half a minute. Scripts and styles stay untouched so the site's
+    own form logic and layout work exactly as for a person.
     """
 
     async def handler(route: Any) -> None:
         request = route.request
-        try:
-            if request.resource_type in _NOISE_RESOURCE_TYPES or any(host in request.url for host in _TRACKER_HOSTS):
-                await route.abort()
-                return
-            if (
-                base_url
-                and request.resource_type in _STUB_BODIES
-                and _is_third_party(request.url, base_url)
-            ):
-                try:
-                    response = await route.fetch(timeout=max(500, third_party_budget_ms))
-                    await route.fulfill(response=response)
-                except Exception as exc:  # noqa: BLE001 - slow, filtered or failing third party
-                    content_type, body = _STUB_BODIES[request.resource_type]
-                    if tracker is not None:
-                        tracker.skipped.append({
-                            "type": request.resource_type,
-                            "host": urlsplit(request.url).hostname or "",
-                            "path": urlsplit(request.url).path[:80],
-                            "reason": type(exc).__name__,
-                        })
-                    await route.fulfill(status=200, content_type=content_type, body=body)
-                return
+        if request.resource_type in _NOISE_RESOURCE_TYPES or any(host in request.url for host in _TRACKER_HOSTS):
+            await route.abort()
+        else:
             await route.continue_()
-        except Exception:  # noqa: BLE001 - page/context already closed or request already handled
-            return
 
     await context.route("**/*", handler)
-
-
-#: Field logs showed every first-party script of parscoders.com dying with
-#: net::ERR_HTTP2_PROTOCOL_ERROR in Chromium (all requests multiplexed on one broken HTTP/2
-#: connection, page stuck in "loading" for 60 s+) while a plain HTTP/1.1 client loaded the same
-#: page fine. Forcing HTTP/1.1 (and no QUIC) gives each script its own connection.
-_CHROMIUM_ARGS = ("--disable-http2", "--disable-quic")
-
-
-def _chromium_args(bid_cfg: dict[str, Any]) -> list[str]:
-    args = list(_CHROMIUM_ARGS) if bid_cfg.get("browser_force_http1", True) else []
-    args.extend(str(item) for item in (bid_cfg.get("browser_args") or []) if str(item).startswith("--"))
-    return args
-
-
-class _Trace:
-    """Ordered, timed record of one submit attempt (no secrets, no field values).
-
-    One attempt = one JSON line in ``data/logs/bid_trace.jsonl`` plus one compact
-    ``[BID][TRACE]`` log line, so a failure can be read from top to bottom instead
-    of being reassembled from dozens of interleaved DEBUG lines.
-    """
-
-    def __init__(self, source: str, project_id: str) -> None:
-        self.source = source
-        self.project_id = str(project_id)
-        self.started = time.monotonic()
-        self.steps: list[dict[str, Any]] = []
-
-    def step(self, name: str, **info: Any) -> None:
-        self.steps.append({"t_ms": int((time.monotonic() - self.started) * 1000), "step": name, **info})
-
-    def summary(self) -> str:
-        parts = []
-        for item in self.steps:
-            extras = " ".join(
-                f"{key}={value}"
-                for key, value in item.items()
-                if key not in {"t_ms", "step"} and not isinstance(value, (dict, list))
-            )
-            parts.append(f"{item['t_ms']}ms:{item['step']}" + (f"({extras})" if extras else ""))
-        return " -> ".join(parts)
-
-
-def _flush_trace(trace: _Trace | None, result: Any, bid_cfg: dict[str, Any]) -> None:
-    if trace is None:
-        return
-    try:
-        debug = getattr(result, "payload_debug", None) or {}
-        status = getattr(getattr(result, "status", None), "value", getattr(result, "status", ""))
-        trace.step(
-            "result",
-            status=status,
-            stage=debug.get("stage"),
-            request_sent=debug.get("request_sent"),
-            confirmation=debug.get("confirmation"),
-        )
-        log.info(
-            "[BID][TRACE] source=%s id=%s status=%s stage=%s | %s",
-            trace.source,
-            trace.project_id,
-            status,
-            debug.get("stage"),
-            trace.summary(),
-        )
-        record = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "source": trace.source,
-            "project_id": trace.project_id,
-            "status": str(status),
-            "message": str(getattr(result, "message", ""))[:300],
-            "stage": debug.get("stage"),
-            "steps": trace.steps,
-            "page_state": debug.get("page_state"),
-            "cta_discovery": debug.get("cta_discovery"),
-            "navigation": debug.get("navigation"),
-        }
-        target = Path(str(bid_cfg.get("trace_dir") or "data/logs"))
-        target.mkdir(parents=True, exist_ok=True)
-        trace_file = target / "bid_trace.jsonl"
-        if trace_file.exists() and trace_file.stat().st_size > 5_000_000:
-            trace_file.replace(target / "bid_trace.1.jsonl")
-        with trace_file.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-    except Exception as exc:  # noqa: BLE001 - tracing must never break a bid
-        log.info("[BID][TRACE] write failed error_type=%s", type(exc).__name__)
 
 
 def _failure(
@@ -1168,6 +432,51 @@ def _failure(
         payload_debug=debug or {},
     )
 
+
+async def _find_submitter(
+    page: Any, form: Any, submitter_id: str, endpoint_attribute: str, endpoint_url: str
+) -> tuple[Any | None, str]:
+    """Locate the visible submit button, waiting for slow pages and trying fallbacks.
+
+    Returns ``(locator, "")`` or ``(None, short diagnosis)``. The old code looked once,
+    right after filling, and gave up if the button was momentarily hidden (layout still
+    settling, offcanvas animation, validator re-rendering); on slow connections that
+    discarded a fully filled form.
+    """
+    candidates: list[tuple[str, Any]] = []
+    if submitter_id:
+        candidates.append(("id", form.locator(_attr_selector("id", submitter_id)).first))
+    else:
+        candidates.append(
+            ("endpoint", form.locator(_attr_selector(endpoint_attribute, urlsplit(endpoint_url).path)).first)
+        )
+    candidates.append(("type=submit", form.locator("button[type=submit], input[type=submit]").first))
+    candidates.append(("text", form.locator("button, input[type=button]").filter(has_text="ارسال").first))
+
+    seen: dict[str, str] = {}
+    for _ in range(8):  # ~6s in total
+        for label, loc in candidates:
+            try:
+                count = await loc.count()
+                if not count:
+                    seen[label] = "پیدا نشد"
+                    continue
+                try:
+                    await loc.scroll_into_view_if_needed(timeout=1500)
+                except Exception:  # noqa: BLE001
+                    pass
+                if await loc.is_visible():
+                    return loc, ""
+                seen[label] = "پنهان"
+            except Exception as exc:  # noqa: BLE001
+                seen[label] = type(exc).__name__
+        await page.wait_for_timeout(750)
+    try:
+        form_visible = await form.is_visible()
+    except Exception:  # noqa: BLE001
+        form_visible = None
+    detail = "، ".join(f"{k}: {v}" for k, v in seen.items())
+    return None, f"{detail}؛ فرم {'نمایان' if form_visible else 'پنهان'}"
 
 
 async def _submit_once(
@@ -1189,11 +498,8 @@ async def _submit_once(
     delivery_days: int | None,
     bid_cfg: dict[str, Any],
     auth_cfg: dict[str, Any],
-    trace: _Trace | None = None,
 ) -> SubmissionResult:
     """Open the project in Chromium and click the form's actual submit button."""
-    if trace is None:
-        trace = _Trace(source_name, project_id)
     page_parts = urlsplit(page_url)
     endpoint_parts = urlsplit(endpoint_url)
     safe_debug = {
@@ -1202,10 +508,6 @@ async def _submit_once(
         "submitter_id": submitter_id,
         "endpoint_path": endpoint_parts.path,
         "request_sent": False,
-        "response_received": False,
-        "site_confirmed": False,
-        "confirmation": "not_submitted",
-        "stage": "preflight",
     }
 
     if not page_parts.scheme or _origin(page_url) != _origin(base_url):
@@ -1220,13 +522,6 @@ async def _submit_once(
         )
     if not endpoint_parts.path.strip("/"):
         return _failure("مسیر ارسال فرم خالی است؛ هیچ درخواستی فرستاده نشد.", debug=safe_debug)
-    if source_name.casefold() == "parscoders":
-        page_match = re.fullmatch(r"/project/(\d+)(?:/[^/]+)?/?", page_parts.path)
-        if not str(project_id).isdigit() or not page_match or page_match.group(1) != str(project_id):
-            return _failure(
-                "آدرس مرورگر، شناسه پروژه و مقصد ارسال با هم تطابق ندارند؛ هیچ درخواستی انجام نشد.",
-                debug=safe_debug,
-            )
     if source_name.casefold() == "parscoders":
         expected_path = f"/conversation/ajax/bid-send/{project_id}"
         if endpoint_parts.path.rstrip("/") != expected_path:
@@ -1255,14 +550,12 @@ async def _submit_once(
     context = None
     action_clicked = False
     stage = "launch"
-    safe_debug["stage"] = stage
     page = None
     form_ref = None
     try:
         async with async_playwright() as playwright:
-            browser_args = _chromium_args(bid_cfg)
             try:
-                browser = await playwright.chromium.launch(headless=True, args=browser_args)
+                browser = await playwright.chromium.launch(headless=True)
             except Exception as chromium_error:
                 # The Playwright CDN may be unavailable in some regions. If the
                 # managed Chromium build is missing, try a browser already installed
@@ -1276,7 +569,7 @@ async def _submit_once(
                 browser = None
                 for channel in ("msedge", "chrome"):
                     try:
-                        browser = await playwright.chromium.launch(channel=channel, headless=True, args=browser_args)
+                        browser = await playwright.chromium.launch(channel=channel, headless=True)
                         log.info(
                             "[BID][BROWSER-LAUNCH] source=%s id=%s channel=%s outcome=launched",
                             source_name,
@@ -1307,119 +600,21 @@ async def _submit_once(
             cookie_specs = _browser_cookies(cookies, base_url)
             if cookie_specs:
                 await context.add_cookies(cookie_specs)
-            pending = _PendingRequests()
-            safe_debug["skipped_third_party"] = pending.skipped  # filled live by the route handler
             if bid_cfg.get("browser_block_noise", True):
-                await _block_page_noise(
-                    context,
-                    base_url,
-                    pending,
-                    int(bid_cfg.get("third_party_budget_ms") or 5_000),
-                )
+                await _block_page_noise(context)
             page = await context.new_page()
-            page.set_default_timeout(20_000)  # slow Iranian links: 12 s was too tight for fill/click
-            page.on("request", pending.started)
-            page.on("requestfinished", pending.done)
-            page.on("requestfailed", pending.done)
-
-            def _on_page_error(error: Exception) -> None:
-                log.warning(
-                    "[BID][BROWSER-PAGE-ERROR] source=%s id=%s error_type=%s detail=%r",
-                    source_name,
-                    project_id,
-                    type(error).__name__,
-                    str(error).splitlines()[0][:180] if str(error) else "",
-                )
-
-            def _on_request_failed(request: Any) -> None:
-                if request.resource_type in _NOISE_RESOURCE_TYPES or any(
-                    host in request.url for host in _TRACKER_HOSTS
-                ):
-                    return
-                log.warning(
-                    "[BID][BROWSER-REQUEST-FAILED] source=%s id=%s method=%s resource=%s path=%s failure=%r",
-                    source_name,
-                    project_id,
-                    request.method,
-                    request.resource_type,
-                    urlsplit(request.url).path,
-                    str(request.failure or "")[:160],
-                )
-
-            page.on("pageerror", _on_page_error)
-            page.on("requestfailed", _on_request_failed)
+            page.set_default_timeout(12_000)
             try:
                 stage = "page_load"
-                safe_debug["stage"] = stage
                 load_timeout_ms = int(float(bid_cfg.get("page_load_timeout_seconds") or 30) * 1000)
                 # "commit" = the server answered; do not wait for every sub-resource. A slow
                 # third-party file must not turn a usable page into a 25 s timeout.
-                navigation_started = time.monotonic()
                 navigation = await page.goto(page_url, wait_until="commit", timeout=load_timeout_ms)
-                # The old 4 s wait often expired while the page was still "loading"
-                # (no forms/CSS yet), so the opener button was looked up on a half-built
-                # DOM. Wait for the parser to finish, then give styles/scripts a short
-                # best-effort window; a stalled tracker may still not block us forever.
-                dom_ready = False
-                load_ready = False
-                dcl_timeout = max(1_000, int(bid_cfg.get("dom_ready_timeout_ms") or 20_000))
-                try:
-                    await page.wait_for_load_state("domcontentloaded", timeout=dcl_timeout)
-                    dom_ready = True
-                except PlaywrightTimeoutError:
-                    pass  # inspect the live DOM even if a third-party resource stalls
-                if dom_ready:
+                for state, wait_ms in (("domcontentloaded", 10_000), ("load", 6_000)):
                     try:
-                        await page.wait_for_load_state(
-                            "load", timeout=max(500, int(bid_cfg.get("load_ready_timeout_ms") or 6_000))
-                        )
-                        load_ready = True
+                        await page.wait_for_load_state(state, timeout=wait_ms)
                     except PlaywrightTimeoutError:
-                        pass
-                page_state = await page.evaluate(
-                    """() => ({
-                      ready_state: document.readyState,
-                      body_present: Boolean(document.body),
-                      forms: document.forms.length
-                    })"""
-                )
-                safe_debug["navigation"] = {
-                    "http_status": navigation.status if navigation is not None else None,
-                    "dom_content_loaded": dom_ready,
-                    "load_event": load_ready,
-                    **page_state,
-                    "elapsed_ms": int((time.monotonic() - navigation_started) * 1000),
-                }
-                log.info(
-                    "[BID][BROWSER-NAVIGATION] source=%s id=%s status=%s dom_ready=%s load=%s "
-                    "ready_state=%s forms=%s elapsed_ms=%s",
-                    source_name,
-                    project_id,
-                    navigation.status if navigation is not None else "unknown",
-                    dom_ready,
-                    load_ready,
-                    page_state.get("ready_state"),
-                    page_state.get("forms"),
-                    safe_debug["navigation"]["elapsed_ms"],
-                )
-                if not dom_ready:
-                    safe_debug["pending_requests"] = pending.snapshot()
-                    log.warning(
-                        "[BID][PENDING] source=%s id=%s ready_state=%s waiting_on=%s skipped_third_party=%s",
-                        source_name,
-                        project_id,
-                        page_state.get("ready_state"),
-                        safe_debug["pending_requests"],
-                        pending.skipped,
-                    )
-                trace.step(
-                    "navigation",
-                    http=navigation.status if navigation is not None else None,
-                    dom_ready=dom_ready,
-                    load=load_ready,
-                    ready_state=page_state.get("ready_state"),
-                    forms=page_state.get("forms"),
-                )
+                        log.debug("[BID][BROWSER-LOAD] id=%s state=%s not reached in %sms; continuing", project_id, state, wait_ms)
                 if navigation is not None and navigation.status >= 400:
                     return _failure(
                         f"مرورگر نتوانست صفحه پروژه را باز کند (HTTP {navigation.status}).",
@@ -1441,7 +636,6 @@ async def _submit_once(
                     )
 
                 stage = "page_check"
-                safe_debug["stage"] = stage
                 body_text = await page.locator("body").inner_text(timeout=12_000)
                 lowered = body_text.casefold()
                 logged_markers = [
@@ -1474,22 +668,9 @@ async def _submit_once(
                     text_selector = _attr_selector("name", field_mapping["description"])
                     form_selector = f"form:has({amount_selector}):has({text_selector})"
                 stage = "find_form"
-                safe_debug["stage"] = stage
-                bid_cfg["_debug_form_id"] = form_id
                 form = page.locator(form_selector).first
                 form_ref = form
-                # The form can be injected a moment after "commit"; wait for it instead
-                # of judging a half-built DOM.
-                try:
-                    await form.wait_for(
-                        state="attached",
-                        timeout=max(500, int(bid_cfg.get("form_attach_timeout_ms") or 10_000)),
-                    )
-                except PlaywrightTimeoutError:
-                    pass
-                form_count = await form.count()
-                trace.step("form_lookup", count=form_count)
-                if form_count != 1:
+                if await form.count() != 1:
                     guest_markers = ("ورود با گوگل", "ثبت‌نام رایگان", "ثبت نام رایگان")
                     if any(marker in body_text for marker in guest_markers):
                         return _failure(
@@ -1497,245 +678,70 @@ async def _submit_once(
                             "نشست منقضی شده است. کوکی را در /market تازه کن و /test را اجرا کن.",
                             debug=safe_debug,
                         )
-                    safe_debug["page_state"] = await _page_state(page, form_id)
                     await _dump_debug(page, form, bid_cfg, source_name, project_id, "form-missing")
                     return _failure(
                         "فرم مورد انتظار در صفحه مرورگر پیدا نشد؛ هیچ پیشنهادی ارسال نشد.",
                         debug=safe_debug,
                     )
 
-                # The form may live in a hidden off-canvas. Open it only via
-                # a CTA tied to this project's numeric ID, then require visibility.
+                # Parscoders keeps the proposal form inside a hidden off-canvas.
+                # Open it via the visible site's own CTA before filling it.
+                # The exact trigger markup has changed a few times (button vs a,
+                # class bid-send--button vs generic), so try several selectors.
                 stage = "open_form"
-                safe_debug["stage"] = stage
                 if not await form.is_visible():
-                    cta_diagnostics: dict[str, Any] = {}
+                    cta_candidates = [
+                        "button.bid-send--button"
+                        + _attr_selector("data-project-id", str(project_id))
+                        + ":visible",
+                        "button.bid-send--button:visible",
+                        "a.bid-send--button:visible",
+                        "[data-project-id=" + json.dumps(str(project_id)) + "]:visible",
+                        "button:has-text('ارسال پیشنهاد'):visible",
+                        "a:has-text('ارسال پیشنهاد'):visible",
+                        "[data-href*='/conversation/ajax/bid-send/']:visible",
+                        "button[data-href]:visible",
+                    ]
                     cta = None
-                    # The opener may be rendered by page scripts a little after the form
-                    # exists, so poll instead of giving up on the first (single) look.
-                    cta_deadline = time.monotonic() + max(
-                        0.5, int(bid_cfg.get("cta_discovery_timeout_ms") or 12_000) / 1000
-                    )
-                    cta_attempt = 0
-                    while True:
-                        cta_attempt += 1
-                        last_attempt = time.monotonic() >= cta_deadline
-                        cta = await _find_open_form_cta(
-                            page,
-                            source_name,
-                            str(project_id),
-                            current_url,
-                            form_id=form_id,
-                            diagnostics=cta_diagnostics,
-                            quiet=not last_attempt,
-                        )
-                        trace.step(
-                            "cta_attempt",
-                            n=cta_attempt,
-                            found=cta is not None,
-                            nodes=cta_diagnostics.get("total_nodes"),
-                            visible=cta_diagnostics.get("visible_actionables"),
-                            strong=cta_diagnostics.get("strong_matches"),
-                            weak=cta_diagnostics.get("weak_matches"),
-                        )
-                        if cta is not None or last_attempt:
-                            break
-                        await page.wait_for_timeout(1_000)
-                        if await form.is_visible():  # the page opened it by itself
-                            break
-                    safe_debug["cta_discovery"] = cta_diagnostics
-                    if cta is None and not await form.is_visible():
-                        state = await _page_state(page, form_id)
-                        safe_debug["page_state"] = state
-                        log.error(
-                            "[BID][CTA-NOT-FOUND] source=%s id=%s page_path=%s form_id=%s attempts=%s "
-                            "diagnostics=%s",
-                            source_name,
-                            project_id,
-                            urlsplit(current_url).path,
-                            form_id,
-                            cta_attempt,
-                            {
-                                key: cta_diagnostics.get(key)
-                                for key in (
-                                    "total_nodes",
-                                    "visible_actionables",
-                                    "strong_matches",
-                                    "weak_matches",
-                                    "label_hits",
-                                    "reason",
+                    for sel in cta_candidates:
+                        try:
+                            cand = page.locator(sel).first
+                            if await cand.count() and await cand.is_visible():
+                                cta = cand
+                                log.debug(
+                                    "[BID][BROWSER-CTA] source=%s id=%s cta_selector=%r",
+                                    source_name,
+                                    project_id,
+                                    sel,
                                 )
-                            },
-                        )
-                        log.error(
-                            "[BID][PAGE-STATE] source=%s id=%s state=%s",
-                            source_name,
-                            project_id,
-                            json.dumps(state, ensure_ascii=False, default=str)[:3_500],
-                        )
-                        await _dump_debug(page, form, bid_cfg, source_name, project_id, "project-cta-not-found")
+                                break
+                        except Exception:
+                            continue
+                    if cta is None:
                         return _failure(
-                            "دکمه بازکردن فرم برای همین پروژه پیدا نشد؛ لینک‌های پروژه‌های مرتبط نادیده گرفته شدند.",
+                            "فرم پنهان است اما دکمه اصلی «ارسال پیشنهاد» برای بازکردنش پیدا نشد؛ "
+                            "هیچ پیشنهادی ارسال نشد.",
                             debug=safe_debug,
                         )
-                    if cta is not None and not await form.is_visible():
-                        # Clicking an opener before the site's own scripts ran does nothing (no
-                        # handler is bound yet), and indexes shift while the page is still being
-                        # parsed. So: wait for scripts, re-discover, click, and repeat until a
-                        # time budget runs out. A click is harmless until the form is visible.
-                        open_timeout = max(250, min(30_000, int(bid_cfg.get("form_open_timeout_ms") or 12_000)))
-                        open_budget = max(
-                            open_timeout, int(bid_cfg.get("form_open_budget_ms") or 60_000)
-                        ) / 1000
-                        open_deadline = time.monotonic() + open_budget
-                        opened = False
-                        open_round = 0
-                        reloaded = False
-                        click_errors: list[str] = []
-                        while not opened and time.monotonic() < open_deadline:
-                            open_round += 1
-                            remaining_s = max(0.0, open_deadline - time.monotonic())
-                            scripts_ready = await _wait_scripts_ready(page, min(remaining_s, 15.0))
-                            if not scripts_ready and open_round >= 2 and not reloaded:
-                                # Scripts still not running after a full round: connections of this
-                                # page load are probably broken. One fresh load is cheap, nothing
-                                # was typed or submitted yet.
-                                reloaded = True
-                                safe_debug["reloaded_page"] = True
-                                trace.step("reload", pending=len(pending.snapshot()))
-                                log.warning(
-                                    "[BID][RELOAD] source=%s id=%s reason=scripts_not_running waiting_on=%s",
-                                    source_name,
-                                    project_id,
-                                    pending.snapshot(4),
-                                )
-                                try:
-                                    await page.reload(wait_until="commit", timeout=load_timeout_ms)
-                                    await form.wait_for(state="attached", timeout=10_000)
-                                except Exception as reload_error:  # noqa: BLE001
-                                    trace.step("reload_failed", error_type=type(reload_error).__name__)
-                                scripts_ready = await _wait_scripts_ready(
-                                    page, max(1.0, min(open_deadline - time.monotonic(), 15.0))
-                                )
-                            if await form.is_visible():
-                                opened = True
-                                break
-                            if not scripts_ready and (open_deadline - time.monotonic()) > 12:
-                                # A click now would hit a button without handlers; keep waiting.
-                                trace.step("waiting_scripts", round=open_round)
-                                continue
-                            if open_round > 1 or cta is None:
-                                cta = await _find_open_form_cta(
-                                    page,
-                                    source_name,
-                                    str(project_id),
-                                    current_url,
-                                    form_id=form_id,
-                                    diagnostics=cta_diagnostics,
-                                    quiet=True,
-                                )
-                            selector = str(cta_diagnostics.get("selector") or "")
-                            order = [
-                                int(index)
-                                for index in (cta_diagnostics.get("ordered_indexes") or [])
-                                if str(index).lstrip("-").isdigit()
-                            ]
-                            if selector and order:
-                                openers = [(index, page.locator(selector).nth(index)) for index in order[:3]]
-                            elif cta is not None:  # sources with a single, exact opener locator
-                                openers = [(0, cta)]
-                            else:
-                                await page.wait_for_timeout(1_000)
-                                continue
-                            attempts = openers
-                            for position, (index, opener) in enumerate(attempts, start=1):
-                                if time.monotonic() >= open_deadline:
-                                    break
-                                wait_ms = open_timeout if scripts_ready else min(open_timeout, 3_000)
-                                wait_ms = int(max(250, min(wait_ms, (open_deadline - time.monotonic()) * 1000)))
-                                opened, method, kind = await _click_opener(opener, form, wait_ms)
-                                described = _describe_candidate(cta_diagnostics, index)
-                                trace.step(
-                                    "cta_click",
-                                    round=open_round,
-                                    index=index,
-                                    position=position,
-                                    method=method,
-                                    scripts_ready=scripts_ready,
-                                    opened=opened,
-                                    error_type=kind or None,
-                                    tag=described.get("tag"),
-                                    label=described.get("label"),
-                                )
-                                (log.info if opened else log.warning)(
-                                    "[BID][CTA-CLICK] source=%s id=%s round=%s index=%s try=%s/%s "
-                                    "scripts_ready=%s method=%s opened=%s error_type=%s candidate=%s",
-                                    source_name,
-                                    project_id,
-                                    open_round,
-                                    index,
-                                    position,
-                                    len(attempts),
-                                    scripts_ready,
-                                    method,
-                                    opened,
-                                    kind or "-",
-                                    described,
-                                )
-                                if opened:
-                                    break
-                                click_errors.append(kind)
-                        if not opened:
-                            safe_debug["form_open_timeout_ms"] = open_timeout
-                            safe_debug["form_open_budget_s"] = round(open_budget, 1)
-                            safe_debug["open_rounds"] = open_round
-                            safe_debug["click_errors"] = click_errors[-6:]
-                            safe_debug["pending_requests"] = pending.snapshot()
-                            safe_debug["page_state"] = await _page_state(page, form_id)
-                            log.error(
-                                "[BID][FORM-NOT-OPENED] source=%s id=%s rounds=%s budget_s=%s ready_state=%s "
-                                "waiting_on=%s skipped_third_party=%s",
-                                source_name,
-                                project_id,
-                                open_round,
-                                round(open_budget, 1),
-                                (safe_debug["page_state"] or {}).get("ready_state"),
-                                safe_debug["pending_requests"],
-                                pending.skipped,
-                            )
-                            await _dump_debug(page, form, bid_cfg, source_name, project_id, "form-did-not-open")
-                            still_loading = (safe_debug["page_state"] or {}).get("ready_state") == "loading"
-                            hosts = sorted({row["host"] for row in safe_debug["pending_requests"] if row.get("host")})
-                            hint = (
-                                f" صفحه تا آخر هنوز در حال بارگذاری بود و منتظر این منابع ماند: {', '.join(hosts[:4])}."
-                                if still_loading and hosts
-                                else (" صفحه تا آخر کامل بارگذاری نشد (شبکه کند)." if still_loading else "")
-                            )
-                            return _failure(
-                                "پس از کلیک روی دکمه مخصوص پروژه، پنل ارسال واقعاً باز نشد؛ "
-                                "هیچ فیلدی تغییر نکرد و پیشنهادی ارسال نشد." + hint,
-                                debug=safe_debug,
-                            )
-                    await page.wait_for_timeout(500)
-                if not await form.is_visible():
-                    await _dump_debug(page, form, bid_cfg, source_name, project_id, "form-still-hidden")
-                    return _failure(
-                        "پنل ارسال هنوز مخفی است؛ برای جلوگیری از تغییر فرم نامرئی، ارسال متوقف شد.",
-                        debug=safe_debug,
-                    )
-                try:
-                    await form.scroll_into_view_if_needed(timeout=3_000)
-                except Exception:
-                    pass
-
-                if not await form.is_visible():
-                    await _dump_debug(page, form, bid_cfg, source_name, project_id, "form-hidden-before-fill")
-                    return _failure(
-                        "فرم پیشنهاد پیش از تکمیل دوباره مخفی شد؛ هیچ فیلدی تغییر نکرد.",
-                        debug=safe_debug,
-                    )
-
-                trace.step("form_ready")
+                    await cta.click()
+                    # Off-canvas animation takes ~400ms; wait for form to be visible and stable
+                    try:
+                        await form.wait_for(state="visible", timeout=12_000)
+                    except Exception:
+                        # Fallback: wait a bit and re-check
+                        try:
+                            await page.wait_for_timeout(800)
+                        except Exception:
+                            pass
+                    try:
+                        await page.wait_for_timeout(600)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        await page.wait_for_timeout(400)
+                    except Exception:
+                        pass
 
                 async def fill_field(logical_name: str, value: str) -> None:
                     field_name = field_mapping.get(logical_name)
@@ -1782,7 +788,6 @@ async def _submit_once(
                     valid_days_value = None
 
                 stage = "fill"
-                safe_debug["stage"] = stage
                 current_field = "amount"
                 try:
                     await fill_field("amount", str(int(amount)))
@@ -1817,7 +822,6 @@ async def _submit_once(
                     )
 
                 stage = "validate"
-                safe_debug["stage"] = stage
                 form_valid = await form.evaluate("(el) => el.checkValidity()")
                 if not form_valid:
                     try:
@@ -1921,14 +925,11 @@ async def _submit_once(
                 def on_request(request: Any) -> None:
                     if _is_bid_request(request.url, request.method):
                         request_seen["value"] = True
-                        safe_debug["request_sent"] = True
 
                 def on_response(resp: Any) -> None:
                     if not response_future.done() and _is_bid_request(resp.url, resp.request.method):
                         response_future.set_result(resp)
 
-                stage = "submit"
-                safe_debug["stage"] = stage
                 try:
                     editor_check = await control_message_state(form, field_mapping.get("description", ""))
                 except Exception:  # noqa: BLE001
@@ -1940,7 +941,7 @@ async def _submit_once(
                     editor_check,
                 )
                 baseline_notices = set(await _visible_notices(page))
-                response_timeout = float(bid_cfg.get("response_timeout_seconds") or 35)
+                response_timeout = float(bid_cfg.get("response_timeout_seconds") or 20)
                 page.on("request", on_request)
                 page.on("response", on_response)
                 new_notices: list[str] = []
@@ -1948,7 +949,6 @@ async def _submit_once(
                     # Exactly one real click. Never replay the endpoint directly if
                     # the site does not issue the request.
                     action_clicked = True
-                    safe_debug["request_sent"] = "unknown"
                     await submitter.click()
                     clicked_at = time.monotonic()
                     while not response_future.done():
@@ -1978,9 +978,6 @@ async def _submit_once(
                             timeout=2_000,
                         )
                         status_text = (await page.locator("#bid_status_custom").first.inner_text()).strip()
-                        safe_debug["request_sent"] = True if request_seen["value"] else "unknown"
-                        safe_debug["site_confirmed"] = True
-                        safe_debug["confirmation"] = "site_ui_state"
                         log.info(
                             "[BID][BROWSER-SUBMIT] source=%s id=%s outcome=ui_confirmed_without_response status_text=%r",
                             source_name,
@@ -2000,9 +997,6 @@ async def _submit_once(
                     if not request_seen["value"]:
                         # Definite: no request left the browser, so nothing was registered.
                         safe_debug["request_sent"] = False
-                        safe_debug["response_received"] = False
-                        safe_debug["site_confirmed"] = False
-                        safe_debug["confirmation"] = "browser_did_not_send_request"
                         try:
                             invalid = await form.evaluate(
                                 "(el) => [...el.querySelectorAll(':invalid, .is-invalid')]"
@@ -2049,9 +1043,6 @@ async def _submit_once(
 
                     # A request left the browser but no answer came back: genuinely ambiguous.
                     safe_debug["request_sent"] = "unknown"
-                    safe_debug["response_received"] = False
-                    safe_debug["site_confirmed"] = False
-                    safe_debug["confirmation"] = "request_sent_response_missing"
                     log.warning(
                         "[BID][BROWSER-SUBMIT] source=%s id=%s outcome=request_sent_no_response waited=%.0fs",
                         source_name,
@@ -2069,7 +1060,6 @@ async def _submit_once(
                 response = response_future.result()
 
                 safe_debug["request_sent"] = True
-                safe_debug["response_received"] = True
                 response_text = await response.text()
                 ok, message = html_parser.detect_success(response.status, response_text, bid_cfg)
                 if not ok and response.status < 400:
@@ -2091,8 +1081,6 @@ async def _submit_once(
                         pass
 
                 if not ok:
-                    safe_debug["site_confirmed"] = False
-                    safe_debug["confirmation"] = "server_response_not_successful"
                     # Subscription / daily-limit outranks everything
                     if html_parser.requires_subscription(response_text):
                         sub_snippet = html_parser.subscription_limit_snippet(response_text)
@@ -2146,8 +1134,6 @@ async def _submit_once(
                         payload_debug=safe_debug,
                     )
 
-                safe_debug["site_confirmed"] = True
-                safe_debug["confirmation"] = "server_response_success"
                 log.info(
                     "[BID][BROWSER-SUBMIT] source=%s id=%s status=%s endpoint_path=%s outcome=confirmed_success",
                     source_name,
@@ -2166,15 +1152,10 @@ async def _submit_once(
                     await _dump_debug(page, form_ref, bid_cfg, source_name, project_id, f"timeout-{stage}")
                 raise
     except PlaywrightTimeoutError:
-        safe_debug["stage"] = stage
         safe_debug["request_sent"] = "unknown" if action_clicked else False
-        safe_debug["response_received"] = False
-        safe_debug["site_confirmed"] = False
-        safe_debug["confirmation"] = "unknown_after_click" if action_clicked else "not_submitted"
+        safe_debug["stage"] = stage
         retryable = (not action_clicked) and stage in _RETRYABLE_STAGES
         safe_debug["retryable"] = retryable
-        if retryable:
-            safe_debug["retry_reason"] = f"timeout_before_submit:{stage}"
         log.warning(
             "[BID][BROWSER-SUBMIT] source=%s id=%s outcome=timeout stage=%s clicked=%s will_retry=%s",
             source_name,
@@ -2187,34 +1168,22 @@ async def _submit_once(
         return _failure(
             f"مرورگر در مرحلهٔ «{where}» زمان کافی نداشت (شبکه کند یا سایت دیر پاسخ می‌دهد)؛ "
             + (
-                "هنوز هیچ کلیک یا درخواستی برای ثبت پیشنهاد انجام نشده و یک‌بار با مرورگر تازه دوباره تلاش می‌شود."
+                "پیشنهادی ثبت نشد و یک‌بار با مرورگر تازه دوباره تلاش می‌شود."
                 if retryable
-                else (
-                    "کلیک ارسال انجام شده و نتیجه قطعی نیست؛ وضعیت پروژه را از صفحهٔ سایت بررسی کن."
-                    if action_clicked
-                    else "هیچ کلیکی برای ثبت پیشنهاد انجام نشد و هیچ درخواست ارسالی در کار نیست."
-                )
+                else "کلیک ارسال انجام شده و نتیجه قطعی نیست؛ وضعیت پروژه را از صفحهٔ سایت بررسی کن."
             ),
             pause_source=action_clicked,
             debug=safe_debug,
         )
     except Exception as exc:
-        safe_debug["stage"] = stage
         safe_debug["request_sent"] = "unknown" if action_clicked else False
         # A browser/page that died before any click is safe to retry once on a fresh browser.
-        safe_debug["response_received"] = False
-        safe_debug["site_confirmed"] = False
-        safe_debug["confirmation"] = "unknown_after_click" if action_clicked else "not_submitted"
         safe_debug["retryable"] = (not action_clicked) and type(exc).__name__ == "TargetClosedError"
-        if safe_debug["retryable"]:
-            safe_debug["retry_reason"] = f"browser_closed_before_submit:{stage}"
         log.warning(
-            "[BID][BROWSER-SUBMIT] source=%s id=%s outcome=browser_error stage=%s error_type=%s detail=%r clicked=%s",
+            "[BID][BROWSER-SUBMIT] source=%s id=%s outcome=browser_error error_type=%s clicked=%s",
             source_name,
             project_id,
-            stage,
             type(exc).__name__,
-            str(exc).splitlines()[0][:180] if str(exc) else "",
             action_clicked,
         )
         return _failure(
@@ -2236,19 +1205,15 @@ async def submit_js_managed_form(**kwargs: Any) -> SubmissionResult:
         _browser_lock = PriorityLock()
     # paid plans are served first when several users/sites wait for the one browser
     async with _browser_lock.hold(submit_priority.get()):
-        trace = _Trace(str(kwargs.get("source_name")), str(kwargs.get("project_id")))
-        result = await _submit_once(trace=trace, **kwargs)
+        result = await _submit_once(**kwargs)
         if (result.payload_debug or {}).get("retryable"):
             log.warning(
-                "[BID][BROWSER-RETRY] source=%s id=%s reason=%s",
+                "[BID][BROWSER-RETRY] source=%s id=%s reason=browser_closed_before_click",
                 kwargs.get("source_name"),
                 kwargs.get("project_id"),
-                (result.payload_debug or {}).get("retry_reason", "safe_pre_submit_retry"),
             )
-            trace.step("retry", reason=(result.payload_debug or {}).get("retry_reason", "safe_pre_submit_retry"))
             await asyncio.sleep(1.0)
-            result = await _submit_once(trace=trace, **kwargs)
+            result = await _submit_once(**kwargs)
         if result.payload_debug:
             result.payload_debug.pop("retryable", None)
-        _flush_trace(trace, result, kwargs.get("bid_cfg") or {})
         return result

@@ -42,6 +42,9 @@ from .text import parse_days
 
 log = logging.getLogger(__name__)
 
+_SYSTEMIC_STREAK = 3
+_SYSTEMIC_CATEGORIES = {"submit_button_missing", "form_rejected", "browser_closed", "timeout", "csrf_error"}
+
 #: (user, source, project) -> (consecutive failed submissions, monotonic time until which we skip).
 #: Without this a project whose form is rejected every time is re-generated (LLM) and
 #: re-submitted (browser) on every poll, burning minutes and quota for nothing.
@@ -72,6 +75,13 @@ class RunReport:
     subscription_required: bool = False
     #: the site's wording for the subscription problem (shown to the user)
     subscription_message: str = ""
+    #: the subscription stop is the *daily* bid quota (clears at the daily reset), not an expiry
+    daily_limit: bool = False
+    #: the same non-project-specific failure kept repeating (category); the batch was cut short
+    systemic_failure: str = ""
+    systemic_detail: str = ""
+    #: consecutive same-category failures so far (the next identical one is not announced again)
+    failure_streak: int = 0
     #: human-readable reason -> how many projects were skipped for it
     skip_reasons: dict[str, int] = field(default_factory=dict)
     #: titles of the projects that made it all the way to a proposal
@@ -90,7 +100,7 @@ class RunReport:
     def has_news(self) -> bool:
         # Auth / subscription / JS failures are surfaced by the runner as a
         # dedicated, actionable message rather than a duplicate generic digest.
-        if self.authentication_failed or self.javascript_required or self.subscription_required:
+        if self.authentication_failed or self.javascript_required or self.subscription_required or self.systemic_failure:
             return False
         return bool(self.new or self.submitted or self.failed or self.errors or self.limit_code in ("hour", "day", "month"))
 
@@ -219,9 +229,28 @@ class BidPipeline:
             if discovery is not None:
                 report.ai_pages = int(getattr(discovery, "pages_read", 0) or 0)
                 report.ai_calls = int(getattr(discovery, "llm_calls", 0) or 0)
+            streak_category, streak = "", 0
             for project in projects[: self.max_projects]:
                 try:
-                    await self.process_project(project, report)
+                    plan = await self.process_project(project, report)
+                    streak_category, streak = self._systemic_streak(plan, streak_category, streak)
+                    report.failure_streak = streak
+                    if streak >= _SYSTEMIC_STREAK and not report.subscription_required:
+                        analysis = analyze_error(plan.result.message if plan and plan.result else "")
+                        report.systemic_failure = streak_category
+                        report.systemic_detail = (plan.result.message or "")[:300] if plan and plan.result else ""
+                        report.errors.append(
+                            f"{streak} پیشنهاد پشت‌سرهم با یک علت شکست خورد ({analysis.get('title')}); "
+                            "ادامهٔ این دور متوقف شد تا وقت و سهمیه هدر نرود."
+                        )
+                        obs.event(
+                            "systemic_failure",
+                            logging.ERROR,
+                            category=streak_category,
+                            streak=streak,
+                            detail=report.systemic_detail,
+                        )
+                        break
                 except Exception as exc:  # never let one project kill the batch
                     log.exception("Project %s failed", project.uid)
                     await self._rollback_quietly()
@@ -648,6 +677,7 @@ class BidPipeline:
                 )
         if getattr(result, "subscription_required", False):
             report.subscription_required = True
+            report.daily_limit = (result.payload_debug or {}).get("limit") == "daily"
             report.subscription_message = result.message or "اشتراک به پایان رسیده است."
             report.errors.append(result.message or "اشتراک حساب به پایان رسیده؛ ادامهٔ ارسال ممکن نیست.")
             log.error(
@@ -718,6 +748,15 @@ class BidPipeline:
             or "پس از کلیک، پاسخ" in (result.message or "")
             or "پاسخی نفرستاد" in (result.message or "")
         )
+        repeated = (
+            result.status == SubmissionStatus.FAILED
+            and report.failure_streak >= 1
+            and analyze_error(result.message or "", status_code=result.http_status)["category"] in _SYSTEMIC_CATEGORIES
+        )
+        if report.subscription_required or repeated:
+            # one dedicated message per site problem (app._dispatch_digest) instead of one per project
+            obs.event("notice_suppressed", reason="subscription" if report.subscription_required else "repeat")
+            return plan
         await self.notifiers.dispatch(
             Event(
                 kind=EventKind.BID_SUBMITTED
@@ -739,22 +778,39 @@ class BidPipeline:
         so a flaky provider can never slow the poll loop.
         """
         message = (result.message or "").strip()
-        if not message or analyze_error(message, status_code=result.http_status)["category"] != "unknown":
+        context = (result.payload_debug or {}).get("page_context")
+        category = analyze_error(message, status_code=result.http_status)["category"] if message else ""
+        # a "button missing" failure with a page snapshot is exactly the case where the rules
+        # cannot say *why*; the page text usually can
+        if not message or not (category == "unknown" or (category == "submit_button_missing" and context)):
             return
-        signature = re.sub(r"\d+", "#", message)[:120]
+        signature = re.sub(r"\d+", "#", message)[:120] + "|" + str((context or {}).get("path", ""))
         analysis = _AI_ANALYSIS_CACHE.get(signature)
         if analysis is None:
             analysis = {}
             try:
                 clients = self.generator._clients_ready()
                 if clients:
-                    found = await asyncio.wait_for(analyze_with_llm(message, clients[0][1]), timeout=15)
+                    found = await asyncio.wait_for(analyze_with_llm(message, clients[0][1], context=context), timeout=20)
                     analysis = found or {}
             except Exception as exc:  # noqa: BLE001 - analysis is a nicety, never a failure source
                 log.debug("AI failure analysis skipped: %s", type(exc).__name__)
             _AI_ANALYSIS_CACHE[signature] = analysis
         if analysis:
             result.payload_debug["analysis"] = analysis
+
+    @staticmethod
+    def _systemic_streak(plan: "BidPlan | None", category: str, streak: int) -> tuple[str, int]:
+        """Count consecutive failures that are about the site/browser, not about one project."""
+        result = getattr(plan, "result", None)
+        if result is None or result.status == SubmissionStatus.SUBMITTED:
+            return "", 0
+        if result.status != SubmissionStatus.FAILED:
+            return category, streak
+        found = analyze_error(result.message or "", status_code=result.http_status)["category"]
+        if found not in _SYSTEMIC_CATEGORIES:
+            return "", 0
+        return (found, streak + 1) if found == category else (found, 1)
 
     async def _rollback_quietly(self) -> None:
         """Reset a DB session left in 'rolled back' state by a failed flush."""

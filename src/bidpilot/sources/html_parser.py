@@ -1822,7 +1822,46 @@ _SUBSCRIPTION_PATTERNS = (
     re.compile(r"subscription\s*(?:expired|required)|daily\s*limit|insufficient\s*credit", re.IGNORECASE),
 )
 
+#: The site's own wording when the day's bid quota is used up, e.g.
+#: «تعداد 1 پیشنهاد روزانه شما به پایان رسیده است. لطفا عضویت خود را ارتقاء دهید».
+_DAILY_QUOTA_SENTENCE = re.compile(
+    r"(?:تعداد\s*[\d۰-۹]*\s*)?پیشنهاد(?:ات|های)?\s*روزانه(?:\s*شما)?\s*(?:به\s*)?(?:پایان|اتمام|تمام)",
+    re.IGNORECASE,
+)
+_SUBSCRIPTION_PATTERNS = _SUBSCRIPTION_PATTERNS + (_DAILY_QUOTA_SENTENCE,)
+
+#: Strict subset used on *ordinary pages* (project page, upgrade redirect): generic
+#: wording such as "خرید اشتراک" lives in menus, so only explicit "you are out" sentences count.
+_STRICT_LIMIT_PATTERNS = (
+    _DAILY_QUOTA_SENTENCE,
+    re.compile(r"اشتراک\s*(?:شما)?\s*(?:به\s*)?(?:پایان|اتمام|منقضی|تمام)\s*(?:رسیده|شده|یافته)?", re.IGNORECASE),
+    re.compile(r"سقف\s*ارسال\s*(?:روزانه)?\s*(?:پر|تمام|به\s*پایان)", re.IGNORECASE),
+    re.compile(r"امکان\s*ارسال\s*پیشنهاد\s*ندارید|مجاز\s*به\s*ارسال\s*نیست", re.IGNORECASE),
+    re.compile(r"روزانه\s*فقط\s*(?:یک|1|۱)|روزی\s*(?:یک|1|۱)\s*پیشنهاد", re.IGNORECASE),
+)
+
+
+def strict_limit_notice(html: str) -> tuple[str, bool]:
+    """(snippet, is_daily) when the page *states* the bid quota/subscription is exhausted."""
+    texts = list(extract_response_notices(html) or []) + [_visible_page_text(html)]
+    for text in texts:
+        if not text:
+            continue
+        for pat in _STRICT_LIMIT_PATTERNS:
+            m = pat.search(text)
+            if m:
+                start = max(0, m.start() - 25)
+                snippet = text[start : m.end() + 60].strip()[:220]
+                daily = bool(
+                    _DAILY_QUOTA_SENTENCE.search(snippet)
+                    or any(p.search(snippet) for p in _DAILY_LIMIT_ONLY_PATTERNS)
+                )
+                return snippet, daily
+    return "", False
+
+
 _DAILY_LIMIT_ONLY_PATTERNS = (
+    _DAILY_QUOTA_SENTENCE,
     re.compile(r"روزانه\s*فقط|روزی\s*(?:یک|1|۱)|سقف\s*ارسال|محدودیت\s*روزانه|ظرفیت\s*ارسال", re.IGNORECASE),
     re.compile(r"daily\s*limit", re.IGNORECASE),
 )
@@ -1854,6 +1893,9 @@ def requires_subscription(html: str) -> bool:
 
 def is_daily_limit_error(html: str) -> bool:
     """True when the message is specifically a daily-quota (not full expiry)."""
+    strict, strict_daily = strict_limit_notice(html)
+    if strict:
+        return strict_daily
     snippet = subscription_limit_snippet(html)
     if not snippet:
         return False

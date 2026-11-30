@@ -342,6 +342,50 @@ async def _visible_notices(page: Any) -> list[str]:
         return []
 
 
+async def _page_context(page: Any) -> dict[str, Any]:
+    """Small, secret-free snapshot of what the browser sees (for AI/rule diagnosis)."""
+    ctx: dict[str, Any] = {}
+    try:
+        ctx["path"] = urlsplit(page.url).path[:120]
+        ctx["title"] = (await page.title())[:120]
+    except Exception:  # noqa: BLE001
+        pass
+    ctx["notices"] = [n[:200] for n in (await _visible_notices(page))[:6]]
+    try:
+        text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+        ctx["text_head"] = re.sub(r"\s+", " ", str(text))[:700]
+    except Exception:  # noqa: BLE001
+        pass
+    return ctx
+
+
+async def _site_limit(page: Any) -> tuple[str, bool]:
+    """(snippet, is_daily) when the page itself says the bid quota/subscription is used up."""
+    try:
+        html = await page.content()
+    except Exception:  # noqa: BLE001 - page may be navigating
+        return "", False
+    return html_parser.strict_limit_notice(html)
+
+
+def _limit_result(snippet: str, daily: bool, safe_debug: dict[str, Any]) -> SubmissionResult:
+    if daily:
+        message = (
+            f"⛔ سایت اعلام کرد سهمیهٔ پیشنهاد روزانهٔ حساب شما تمام شده است («{snippet[:140]}»). "
+            "تا ریست روزانه یا ارتقای عضویت پیشنهادی ثبت نمی‌شود."
+        )
+    else:
+        message = (
+            f"⛔ سایت اعلام کرد اشتراک/اعتبار حساب برای ارسال پیشنهاد کافی نیست («{snippet[:140]}»)."
+        )
+    return SubmissionResult(
+        status=SubmissionStatus.FAILED,
+        message=message,
+        subscription_required=True,
+        payload_debug={**safe_debug, "limit": "daily" if daily else "subscription", "site_notice": snippet[:220]},
+    )
+
+
 async def _dump_debug(
     page: Any, form: Any, bid_cfg: dict[str, Any], source: str, project_id: str, reason: str
 ) -> None:
@@ -678,6 +722,7 @@ async def _submit_once(
                             "نشست منقضی شده است. کوکی را در /market تازه کن و /test را اجرا کن.",
                             debug=safe_debug,
                         )
+                    safe_debug["page_context"] = await _page_context(page)
                     await _dump_debug(page, form, bid_cfg, source_name, project_id, "form-missing")
                     return _failure(
                         "فرم مورد انتظار در صفحه مرورگر پیدا نشد؛ هیچ پیشنهادی ارسال نشد.",
@@ -718,17 +763,45 @@ async def _submit_once(
                         except Exception:
                             continue
                     if cta is None:
+                        snippet, daily = await _site_limit(page)
+                        if snippet:
+                            safe_debug["page_context"] = await _page_context(page)
+                            return _limit_result(snippet, daily, safe_debug)
+                        safe_debug["page_context"] = await _page_context(page)
                         return _failure(
                             "فرم پنهان است اما دکمه اصلی «ارسال پیشنهاد» برای بازکردنش پیدا نشد؛ "
                             "هیچ پیشنهادی ارسال نشد.",
                             debug=safe_debug,
                         )
                     await cta.click()
-                    # Off-canvas animation takes ~400ms; wait for form to be visible and stable
-                    try:
-                        await form.wait_for(state="visible", timeout=12_000)
-                    except Exception:
-                        # Fallback: wait a bit and re-check
+                    # The site answers a click in one of two ways: the form opens, or (quota used
+                    # up) it shows/redirects to a notice. Watch for both so a limit is reported as a
+                    # limit instead of "button not found" after a 50 s wasted attempt.
+                    opened = False
+                    deadline = time.monotonic() + 12.0
+                    while time.monotonic() < deadline:
+                        try:
+                            if await form.is_visible():
+                                opened = True
+                                break
+                        except Exception:  # noqa: BLE001 - navigating
+                            pass
+                        snippet, daily = await _site_limit(page)
+                        if snippet:
+                            log.warning(
+                                "[BID][SITE-LIMIT] source=%s id=%s daily=%s notice=%r path=%s",
+                                source_name,
+                                project_id,
+                                daily,
+                                snippet,
+                                urlsplit(page.url).path,
+                            )
+                            safe_debug["page_context"] = await _page_context(page)
+                            await _dump_debug(page, None, bid_cfg, source_name, project_id, "site-limit")
+                            return _limit_result(snippet, daily, safe_debug)
+                        await page.wait_for_timeout(500)
+                    if not opened:
+                        safe_debug["form_opened"] = False
                         try:
                             await page.wait_for_timeout(800)
                         except Exception:
@@ -858,6 +931,11 @@ async def _submit_once(
                         submit_diag,
                     )
                     safe_debug["submit_button"] = submit_diag
+                    snippet, daily = await _site_limit(page)
+                    if snippet:
+                        safe_debug["page_context"] = await _page_context(page)
+                        return _limit_result(snippet, daily, safe_debug)
+                    safe_debug["page_context"] = await _page_context(page)
                     await _dump_debug(page, form, bid_cfg, source_name, project_id, "submit-not-found")
                     return _failure(
                         "دکمهٔ «ارسال پیشنهاد» بعد از پر شدن فرم دیده نشد "
@@ -1023,7 +1101,7 @@ async def _submit_once(
                                 )
                                 + "برای ادامه اشتراک تهیه کنید. جست‌وجو متوقف شد.",
                                 subscription_required=True,
-                                payload_debug=safe_debug,
+                                payload_debug={**safe_debug, "limit": "daily" if daily else "subscription"},
                             )
                         reason = (
                             f"سایت پس از کلیک پیام داد: «{joined}»."
@@ -1109,7 +1187,7 @@ async def _submit_once(
                             message=msg,
                             http_status=response.status,
                             subscription_required=True,
-                            payload_debug=safe_debug,
+                            payload_debug={**safe_debug, "limit": "daily" if daily else "subscription"},
                         )
                     pause = html_parser.requires_javascript(response_text)
                     log.warning(

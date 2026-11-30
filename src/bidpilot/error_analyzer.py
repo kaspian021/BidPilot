@@ -47,10 +47,13 @@ _KNOWN: list[tuple[re.Pattern[str], str, str, str]] = [
         "حساب خود را شارژ کنید یا اشتراک تهیه کنید.",
     ),
     (
-        re.compile(r"سقف.*ارسال|محدودیت.*روزانه|ظرفیت.*ارسال|روزانه.*فقط.*(?:یک|1|۱)", re.IGNORECASE),
+        re.compile(
+            r"سقف.*ارسال|محدودیت.*روزانه|ظرفیت.*ارسال|روزانه.*فقط.*(?:یک|1|۱)|پیشنهاد\s*روزانه.*(?:پایان|اتمام|تمام)",
+            re.IGNORECASE,
+        ),
         "daily_limit",
-        "سقف ارسال روزانه پر شده (حساب رایگان روزی ۱ پیشنهاد).",
-        "فردا دوباره تلاش می‌شود؛ برای ارسال نامحدود اشتراک تهیه کنید.",
+        "سهمیهٔ پیشنهاد روزانهٔ حساب شما در سایت تمام شده است.",
+        "ربات تا ریست روزانه صبر می‌کند و خودش دوباره امتحان می‌کند؛ برای ارسال بیشتر، عضویت خود را در سایت ارتقا بده.",
     ),
     (
         re.compile(r"قبل[اًا].*پیشنهاد", re.IGNORECASE),
@@ -144,33 +147,54 @@ def format_for_user(analysis: dict[str, str], *, with_action: bool = True) -> st
     return title
 
 
-async def analyze_with_llm(raw_message: str, llm_client=None, *, system_prompt: str = "") -> dict[str, str] | None:
-    """Optional: ask the LLM to explain an unknown error in Persian.
+async def analyze_with_llm(
+    raw_message: str,
+    llm_client=None,
+    *,
+    system_prompt: str = "",
+    context: dict | None = None,
+) -> dict[str, str] | None:
+    """Ask the user's own LLM to diagnose a failure from the error text *and* what the page showed.
 
-    This is intentionally separate from the sync heuristic path so the
-    scheduler never blocks on it. Call it only for uncategorized errors
-    when the user explicitly wants AI analysis.
+    ``context`` is the small snapshot taken by the browser (path, title, visible notices, first
+    700 chars of visible text). Secrets never reach it. Returns None on any problem, so the
+    caller falls back to the rule-based text.
     """
     if llm_client is None:
         return None
     try:
+        from .logging_utils import scrub_sensitive
+
+        snapshot = ""
+        if context:
+            snapshot = scrub_sensitive(
+                "صفحهٔ دیده‌شده در مرورگر:\n"
+                f"- مسیر: {context.get('path', '')}\n"
+                f"- عنوان: {context.get('title', '')}\n"
+                f"- پیام‌های نمایان: {' | '.join(context.get('notices') or [])}\n"
+                f"- ابتدای متن صفحه: {context.get('text_head', '')}\n"
+            )
         prompt = (
-            "یک خطای ارسال پیشنهاد از سایت پارس‌کدرز رخ داده است. "
-            "آن را در یک جمله فارسی واضح برای کاربر توضیح بده و یک اقدام پیشنهادی بگو.\n"
-            f"متن خطا: {raw_message[:500]}\n"
-            "خروجی فقط JSON با کلیدهای title و action"
+            "ربات BidPilot هنگام ارسال خودکار پیشنهاد به یک سایت فریلنسری با مشکل روبه‌رو شد. "
+            "با توجه به خطا و آنچه در صفحه دیده شد، علت واقعی را بگو.\n"
+            f"خطای ربات: {raw_message[:500]}\n{snapshot}\n"
+            "قواعد: فقط از شواهد بالا استفاده کن و حدس بی‌پایه نزن؛ اگر شواهد کافی نیست بنویس "
+            "«علت از روی صفحه مشخص نیست». لحن دوستانه و حرفه‌ای، فارسی روان، بدون اصطلاح فنی.\n"
+            "خروجی فقط JSON با کلیدهای: title (علت در یک جمله)، action (کاری که کاربر باید بکند، "
+            "یا «نیازی به اقدام نیست»)، retry (یکی از: auto, later, user)"
         )
-        system = system_prompt or "تو دستیار پشتیبانی فارسی BidPilot هستی."
-        resp = await llm_client.complete(system, prompt, max_tokens=200)
+        system = system_prompt or "تو دستیار پشتیبانی فارسی BidPilot هستی و فقط JSON برمی‌گردانی."
+        resp = await llm_client.complete(system, prompt, max_tokens=300)
         from .jsonparse import parse_json_object
 
         data = parse_json_object(resp.text)
-        if isinstance(data, dict) and "title" in data:
+        if isinstance(data, dict) and data.get("title"):
             return {
                 "category": "llm_analyzed",
-                "title": str(data.get("title", ""))[:200],
-                "message": f"{data.get('title','')} {data.get('action','')}".strip(),
-                "action": str(data.get("action", ""))[:200],
+                "title": str(data.get("title", ""))[:220],
+                "message": f"{data.get('title', '')} {data.get('action', '')}".strip(),
+                "action": str(data.get("action", ""))[:220],
+                "retry": str(data.get("retry", ""))[:10],
                 "raw": raw_message[:300],
             }
     except Exception as exc:

@@ -22,7 +22,7 @@ import random
 import signal
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import obs
@@ -32,6 +32,21 @@ from .models import Event, EventKind
 from .settings_store import SettingsStore, get_store
 
 log = logging.getLogger(__name__)
+
+
+#: Iran has no DST since 2022: a fixed offset avoids needing tzdata on Windows
+_IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+#: even before the expected reset, look again this often (limit may be a rolling window / upgraded plan)
+_DAILY_RECHECK_MAX = 4 * 3600
+#: pause after the same site/browser failure kept repeating (see RunReport.systemic_failure)
+_SYSTEMIC_PAUSE = 15 * 60
+
+
+def seconds_until_daily_reset(now: datetime | None = None) -> int:
+    """Seconds until 00:10 Tehran time (the usual site-side reset), at least 60."""
+    now = (now or datetime.now(timezone.utc)).astimezone(_IRAN_TZ)
+    reset = (now + timedelta(days=1)).replace(hour=0, minute=10, second=0, microsecond=0)
+    return max(60, int((reset - now).total_seconds()))
 
 
 class Scheduler:
@@ -158,7 +173,28 @@ class Scheduler:
             name = str(getattr(report, "source", "") or "")
             if not name:
                 continue
-            if getattr(report, "subscription_required", False):
+            if getattr(report, "subscription_required", False) and getattr(report, "daily_limit", False):
+                # a *daily* quota clears by itself: wait for the reset instead of parking forever
+                wait = min(seconds_until_daily_reset(), _DAILY_RECHECK_MAX)
+                self._paused_until[name] = time.monotonic() + wait
+                obs.event("site_daily_limit", logging.WARNING, source=name, retry_in_s=wait)
+                log.warning(
+                    "[SCHEDULER][PAUSE-DAILY-LIMIT] source=%s the site's daily bid quota is used up; "
+                    "next look in %ss (reset expected %ss from now)",
+                    name,
+                    wait,
+                    seconds_until_daily_reset(),
+                )
+            elif getattr(report, "systemic_failure", ""):
+                self._paused_until[name] = time.monotonic() + _SYSTEMIC_PAUSE
+                obs.event("source_paused", logging.ERROR, source=name, reason=report.systemic_failure, pause_s=_SYSTEMIC_PAUSE)
+                log.error(
+                    "[SCHEDULER][PAUSE-SYSTEMIC] source=%s repeated failure category=%s; paused %ss",
+                    name,
+                    report.systemic_failure,
+                    _SYSTEMIC_PAUSE,
+                )
+            elif getattr(report, "subscription_required", False):
                 self._blocked[name] = "subscription"
                 log.error("[SCHEDULER][PARK-SUBSCRIPTION] source=%s subscription expired / daily limit reached", name)
             elif getattr(report, "authentication_failed", False):

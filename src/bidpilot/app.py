@@ -301,6 +301,40 @@ class Application:
                         ),
                     )
                 )
+            elif getattr(report, "subscription_required", False) and getattr(report, "daily_limit", False):
+                if cooldown and not self._first_time("daily-limit", source, max(cooldown, 6 * 3600)):
+                    continue
+                detail = getattr(report, "subscription_message", "") or "سهمیهٔ پیشنهاد روزانه تمام شده است."
+                await self._send(
+                    Event(
+                        kind=EventKind.ERROR,
+                        title=f"سهمیهٔ روزانهٔ {label} تمام شد",
+                        body=(
+                            f"⏸ سایت «{label}» اعلام کرد سقف پیشنهاد روزانهٔ حساب شما پر شده است.\n"
+                            f"پیام سایت: {detail}\n\n"
+                            "این محدودیت از طرف خود سایت است و ربات نمی‌تواند آن را دور بزند. "
+                            "لازم نیست کاری بکنی: ربات تا ریست روزانه (حدود نیمه‌شب به وقت تهران) صبر می‌کند "
+                            "و بعد خودش دوباره شروع می‌کند.\n"
+                            "اگر می‌خواهی همین حالا ادامه بدهد، عضویت حساب خود را در خود سایت ارتقا بده."
+                        ),
+                    )
+                )
+            elif getattr(report, "systemic_failure", ""):
+                if cooldown and not self._first_time("systemic", source, max(cooldown, 1800)):
+                    continue
+                await self._send(
+                    Event(
+                        kind=EventKind.ERROR,
+                        title=f"مشکل تکراری در ارسال به {label}",
+                        body=(
+                            f"⚠️ چند پیشنهاد پشت‌سرهم در «{label}» با یک علت شکست خورد و ربات برای جلوگیری از هدررفتن "
+                            "وقت، این سایت را ۱۵ دقیقه متوقف کرد.\n"
+                            f"علت: {getattr(report, 'systemic_detail', '') or report.systemic_failure}\n"
+                            "ربات بعد از مکث خودش دوباره تلاش می‌کند. اگر مشکل ماند، فایل "
+                            "data/logs/digest.md را برای بررسی بفرست."
+                        ),
+                    )
+                )
             elif getattr(report, "subscription_required", False):
                 detail = getattr(report, "subscription_message", "") or next(
                     (str(e) for e in report.errors if str(e).strip()), "اشتراک حساب به پایان رسیده است."

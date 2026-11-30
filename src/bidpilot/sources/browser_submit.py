@@ -559,7 +559,31 @@ _PAGE_STATE_JS = r"""
     });
   }
   const bodyText = (document.body && document.body.innerText) || '';
+  const clean = el => (el.innerText || '').replace(/\s+/g, ' ').trim();
+  const notices = [];
+  for (const el of document.querySelectorAll('.alert, [role=alert], .swal2-popup, .modal.show, .toast, .notice')) {
+    if (notices.length >= 6) break;
+    const text = clean(el);
+    if (text && layoutVisible(el)) notices.push(text.slice(0, 160));
+  }
+  const KEYWORDS = /سهمیه|اعتبار|ارتقا|پلن|اشتراک|بسته|تکمیل پروفایل|احراز|قبلا|قبلاً|بسته شده|بسته است|پایان یافته|غیرفعال|مسدود|محدودیت|مجاز نیست|نمی‌توانید|نمیتوانید/;
+  const keywordSnippets = [];
+  for (const el of document.querySelectorAll('main *, .content-wrapper *, .app-content *')) {
+    if (keywordSnippets.length >= 8) break;
+    if (el.children.length > 2 || !layoutVisible(el)) continue;
+    const text = clean(el);
+    if (text && text.length <= 140 && KEYWORDS.test(text) && !keywordSnippets.includes(text)) {
+      keywordSnippets.push(text);
+    }
+  }
+  const actions = [];
+  for (const el of document.querySelectorAll('main button, main a.btn, main .btn, .content-wrapper button, .content-wrapper .btn')) {
+    if (actions.length >= 14) break;
+    const text = clean(el);
+    if (text && text.length <= 40 && layoutVisible(el)) actions.push(el.tagName.toLowerCase() + ':' + text);
+  }
   return {
+    hints: {notices, keyword_snippets: keywordSnippets, actions},
     ready_state: document.readyState,
     title: (document.title || '').slice(0, 80),
     viewport: {w: innerWidth, h: innerHeight},
@@ -585,6 +609,13 @@ async def _page_state(page: Any, form_id: str) -> dict[str, Any]:
         return dict(await page.evaluate(_PAGE_STATE_JS, {"formId": str(form_id or "")}))
     except Exception as exc:  # noqa: BLE001 - diagnostics must never break the run
         return {"error": type(exc).__name__}
+
+
+def _hint_sentence(state: dict[str, Any] | None) -> str:
+    """Why the site might not offer a proposal button (its own notices), for the Telegram error."""
+    hints = (state or {}).get("hints") or {}
+    texts = list(hints.get("notices") or []) + list(hints.get("keyword_snippets") or [])
+    return f" متن سایت: «{texts[0][:120]}»" if texts else ""
 
 
 async def _wait_scripts_ready(page: Any, timeout_s: float) -> bool:
@@ -698,6 +729,7 @@ async def _find_open_form_cta(
                   Number(s.opacity || 1) > 0 && r.width > 0 && r.height > 0;
               };
               const normalize = value => String(value || '').replace(/[‌‏\s]+/g, '').toLowerCase();
+              const NOT_OPENER = /گزارشتخلف|محدود|نامحدود|راهنما|قوانین|تعرفه|سوالات|تاریخچه/;
               const LABEL = /ارسالپیشنهاد|ثبتپیشنهاد|ارائهپیشنهاد|پیشنهاددهید|پیشنهادبدهید|پیشنهادبدید|پیشنهادخود|پیشنهادداده|submitproposal|placebid|sendproposal|sendbid/;
               const strong = [], weak = [], candidates = [], labelHits = [];
               let visibleCount = 0;
@@ -710,7 +742,7 @@ async def _find_open_form_cta(
                   el.getAttribute('value')
                 ].filter(Boolean).join(' '));
                 // Long text means a big container that merely *contains* the words.
-                const labelMatch = label.length <= 60 && LABEL.test(label);
+                const labelMatch = label.length <= 60 && LABEL.test(label) && !NOT_OPENER.test(label);
                 const visible = isVisible(el);
                 if (labelMatch && labelHits.length < 12) {
                   labelHits.push({
@@ -1575,7 +1607,8 @@ async def _submit_once(
                         )
                         await _dump_debug(page, form, bid_cfg, source_name, project_id, "project-cta-not-found")
                         return _failure(
-                            "دکمه بازکردن فرم برای همین پروژه پیدا نشد؛ لینک‌های پروژه‌های مرتبط نادیده گرفته شدند.",
+                            "دکمه بازکردن فرم برای همین پروژه پیدا نشد؛ لینک‌های پروژه‌های مرتبط نادیده گرفته شدند."
+                            + _hint_sentence(state),
                             debug=safe_debug,
                         )
                     if cta is not None and not await form.is_visible():
@@ -1651,7 +1684,8 @@ async def _submit_once(
                             for position, (index, opener) in enumerate(attempts, start=1):
                                 if time.monotonic() >= open_deadline:
                                     break
-                                wait_ms = open_timeout if scripts_ready else min(open_timeout, 3_000)
+                                native_candidate = bool(_describe_candidate(cta_diagnostics, index).get("native")) or not cta_diagnostics.get("candidates")
+                                wait_ms = open_timeout if (scripts_ready and native_candidate) else min(open_timeout, 3_000)
                                 wait_ms = int(max(250, min(wait_ms, (open_deadline - time.monotonic()) * 1000)))
                                 opened, method, kind = await _click_opener(opener, form, wait_ms)
                                 described = _describe_candidate(cta_diagnostics, index)
@@ -1693,6 +1727,12 @@ async def _submit_once(
                             safe_debug["pending_requests"] = pending.snapshot()
                             safe_debug["page_state"] = await _page_state(page, form_id)
                             log.error(
+                                "[BID][PAGE-STATE] source=%s id=%s state=%s",
+                                source_name,
+                                project_id,
+                                json.dumps(safe_debug["page_state"], ensure_ascii=False, default=str)[:3_500],
+                            )
+                            log.error(
                                 "[BID][FORM-NOT-OPENED] source=%s id=%s rounds=%s budget_s=%s ready_state=%s "
                                 "waiting_on=%s skipped_third_party=%s",
                                 source_name,
@@ -1713,7 +1753,8 @@ async def _submit_once(
                             )
                             return _failure(
                                 "پس از کلیک روی دکمه مخصوص پروژه، پنل ارسال واقعاً باز نشد؛ "
-                                "هیچ فیلدی تغییر نکرد و پیشنهادی ارسال نشد." + hint,
+                                "هیچ فیلدی تغییر نکرد و پیشنهادی ارسال نشد." + hint
+                                + _hint_sentence(safe_debug["page_state"]),
                                 debug=safe_debug,
                             )
                     await page.wait_for_timeout(500)

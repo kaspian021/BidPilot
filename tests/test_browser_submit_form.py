@@ -124,6 +124,21 @@ if (mode === 'moving-opener') {
     '#open{display:inline-block;width:240px;height:44px;animation:mv .4s infinite alternate}';
   document.head.appendChild(st);
 }
+if (mode === 'quota-notice') {
+  // Account cannot bid: no opener at all, only a site notice and unrelated menu/report items.
+  document.getElementById('open').remove();
+  const notice = document.createElement('div');
+  notice.className = 'alert alert-warning';
+  notice.textContent = 'سهمیه پیشنهاد شما تمام شده است';
+  document.body.prepend(notice);
+  const junk = document.createElement('div');
+  junk.className = 'heading-elements';
+  junk.textContent = 'گزارش تخلف ارسال پیشنهاد';
+  document.body.appendChild(junk);
+  const menu = document.createElement('li');
+  menu.textContent = 'ارسال پیشنهاد محدود';
+  document.body.appendChild(menu);
+}
 if (mode === 'below-fold') {
   // The opener sits far below the first screen: a viewport-only check would never see it.
   document.getElementById('open').remove();
@@ -679,3 +694,30 @@ async def test_never_stable_opener_is_still_clicked(site, tmp_path):
         pytest.skip("playwright browser unavailable")
     assert result.status is SubmissionStatus.SUBMITTED, result.message
     assert len(RECEIVED) == 1
+
+
+@pytest.mark.asyncio
+async def test_account_without_proposal_button_reports_the_sites_own_notice(site, tmp_path):
+    _require_chromium()
+    bid_cfg = {
+        "valid_days": 7,
+        "cta_discovery_timeout_ms": 1_000,
+        "browser_debug_dir": str(tmp_path / "dbg"),
+        "trace_dir": str(tmp_path / "trace"),
+    }
+    result = await submit_js_managed_form(
+        **_args(
+            site,
+            tmp_path,
+            source_name="parscoders",
+            page_url=f"{site}/project/777?mode=quota-notice",
+            bid_cfg=bid_cfg,
+        )
+    )
+    if "نصب نیست" in result.message or "دسترس نیست" in result.message:
+        pytest.skip("playwright browser unavailable")
+    assert result.status is SubmissionStatus.FAILED
+    assert RECEIVED == []
+    assert "سهمیه پیشنهاد شما تمام شده است" in result.message
+    # report-violation / limited-plan menu items are not openers
+    assert result.payload_debug["cta_discovery"].get("candidates", []) == []

@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from . import obs
 from .config import AppConfig
 from .error_analyzer import analyze_error, analyze_with_llm
 from .filters import ProjectFilter
@@ -176,12 +177,17 @@ class BidPipeline:
         return reports
 
     async def run_source(self, source: Source) -> RunReport:
+        with obs.bind(source=source.name), obs.span("source_run", slow=300, source=source.name):
+            return await self._run_source(source)
+
+    async def _run_source(self, source: Source) -> RunReport:
         report = RunReport(source=source.name)
         try:
             # Never enter live project polling/submission with an unverified session.
             if self.live:
                 try:
-                    session_ok, session_detail = await source.verify_session()
+                    with obs.span("verify_session", slow=15):
+                        session_ok, session_detail = await source.verify_session()
                 except Exception as exc:
                     session_ok = False
                     session_detail = f"بررسی نشست با خطای {type(exc).__name__} متوقف شد."
@@ -205,7 +211,9 @@ class BidPipeline:
                 log.info("[PIPELINE][LIMIT] source=%s code=%s retry_after=%ss (poll skipped)", source.name, early.code, early.retry_after)
                 return report
 
-            projects = await source.fetch_projects()
+            with obs.span("fetch_projects", slow=30) as fp:
+                projects = await source.fetch_projects()
+                fp["count"] = len(projects)
             report.fetched = len(projects)
             discovery = getattr(source, "last_discovery", None)
             if discovery is not None:
@@ -317,6 +325,16 @@ class BidPipeline:
 
     # -------------------------------------------------------------- one item
     async def process_project(self, project: Project, report: RunReport) -> BidPlan | None:
+        with obs.bind(project=project.external_id), obs.span(
+            "project", slow=120, title=str(project.title)[:60], url=project.url
+        ) as sp:
+            plan = await self._process_project(project, report)
+            sp["outcome"] = (
+                getattr(getattr(getattr(plan, "result", None), "status", None), "value", None) or "none"
+            )
+            return plan
+
+    async def _process_project(self, project: Project, report: RunReport) -> BidPlan | None:
         # 1) Filter first; a rejected/observed project is never persisted.
         budget_debug = project.budget.model_dump() if project.budget else None
         raw = project.raw or {}
@@ -547,7 +565,8 @@ class BidPipeline:
         """Steps 5-6: write the proposal, then send it (or dry-run). Runs inside a rate slot."""
         # 5) proposal
         try:
-            proposal = await self.generator.generate(project, amount, delivery)
+            with obs.span("generate_proposal", slow=60):
+                proposal = await self.generator.generate(project, amount, delivery)
         except ProposalError as exc:
             report.skipped += 1
             plan = BidPlan(project=project, amount=amount, rationale=pricing.rationale)
@@ -584,11 +603,22 @@ class BidPipeline:
             return plan
 
         try:
-            result = await self.sources[project.source].submit_bid(project, proposal, amount, delivery)
+            with obs.span("submit_bid", slow=60):
+                result = await self.sources[project.source].submit_bid(project, proposal, amount, delivery)
         except Exception as exc:
             log.exception("Submit crashed for %s", project.uid)
             result = SubmissionResult(status=SubmissionStatus.FAILED, message=f"خطای غیرمنتظره: {exc}")
         plan.result = result
+        obs.event(
+            "bid_result",
+            logging.INFO if result.status == SubmissionStatus.SUBMITTED else logging.WARNING,
+            status=getattr(result.status, "value", str(result.status)),
+            live=self.live,
+            amount=amount,
+            delivery_days=delivery,
+            proposal_chars=len(str(getattr(proposal, "text", proposal) or "")),
+            message=str(result.message or "")[:300],
+        )
         if self.live and any(
             marker in str(result.message or "").casefold()
             for marker in (
@@ -767,6 +797,7 @@ class BidPipeline:
     def _note_skip(self, report: RunReport, reason: str) -> None:
         key = (reason or "دلیل نامشخص").strip()
         report.skip_reasons[key] = report.skip_reasons.get(key, 0) + 1
+        obs.event("project_skipped", reason=key[:200])
 
     async def _emit_skip(self, project: Project, reason: str, report: RunReport | None = None) -> None:
         if report is not None:

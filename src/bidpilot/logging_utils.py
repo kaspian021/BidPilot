@@ -228,17 +228,19 @@ def setup_file_logging(
         handler._bidpilot_file = True  # type: ignore[attr-defined]
         handler.setLevel(level_val)
         fmt = SensitiveFormatter(
-            "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+            "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s  [%(ctx)s]",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
         handler.setFormatter(fmt)
+        from . import obs
+
+        handler.addFilter(obs.ContextFilter())
         root.addHandler(handler)
+        obs.install(logging.INFO, console=False)
         # Lower root level if needed so DEBUG can flow to file
         if root.level > level_val:
             root.setLevel(level_val)
-        # Keep httpx noisy down
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        obs.silence_noisy_loggers()  # aiosqlite alone was 80% of the old log
         logging.getLogger(__name__).info("File logging enabled at %s -> %s (max %d MB x %d)", level, LOG_FILE, MAX_BYTES // 1024 // 1024, BACKUP_COUNT)
     except Exception as exc:
         logging.getLogger(__name__).warning("Could not setup file logging: %s", exc)

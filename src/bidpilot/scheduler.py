@@ -25,6 +25,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from . import obs
 from .app import Application
 from .config import reset_secret_cache
 from .models import Event, EventKind
@@ -198,6 +199,7 @@ class Scheduler:
 
     async def run_forever(self) -> None:
         self._install_signal_handlers()
+        obs.start_watchdog()
         mode = "LIVE" if self.app.config.runtime.live else "DRY-RUN"
         log.info(
             "Scheduler started | mode=%s | sources=%s | every %ss (+/-%ss)",
@@ -209,12 +211,25 @@ class Scheduler:
         if not self.app.config.runtime.live:
             log.warning("DRY-RUN: پیشنهادها ارسال نمی‌شوند. برای ارسال واقعی submit_mode: live را بگذارید.")
 
+        cycle_no = 0
         while not self._stop.is_set():
             started = datetime.now(timezone.utc)
             all_paused = False
+            cycle_no += 1
+            cycle_started = time.monotonic()
+            cycle_ctx = obs.bind(run=obs.run_id(), cycle=f"{cycle_no}")
+            cycle_ctx.__enter__()
             try:
                 await self.reload_if_settings_changed()
                 active = self._active_sources()
+                obs.event(
+                    "cycle_start",
+                    n=cycle_no,
+                    mode="live" if self.app.config.runtime.live else "dry-run",
+                    active=active,
+                    paused={k: round(v - time.monotonic()) for k, v in self._paused_until.items() if v > time.monotonic()},
+                    blocked=dict(self._blocked),
+                )
                 if active == []:
                     all_paused = True
                     log.warning(
@@ -230,6 +245,20 @@ class Scheduler:
                     await self._emit_report(reports)
                 for report in reports:
                     log.info(report.summary())
+                    obs.event(
+                        "source_report",
+                        source=getattr(report, "source", ""),
+                        **{
+                            k: getattr(report, k, 0)
+                            for k in ("fetched", "new", "duplicates", "submitted", "dry_run", "skipped", "failed")
+                        },
+                        skip_reasons=dict(getattr(report, "skip_reasons", {}) or {}),
+                        errors=list(getattr(report, "errors", []) or [])[:5],
+                        llm_error=getattr(report, "llm_error", None),
+                        auth_failed=getattr(report, "authentication_failed", False),
+                        js_required=getattr(report, "javascript_required", False),
+                        subscription_required=getattr(report, "subscription_required", False),
+                    )
                     for error in report.errors:
                         log.warning("cycle error: %s", error)
                 self._park_failed_sources(reports)
@@ -238,6 +267,8 @@ class Scheduler:
                     reason = "STOP-SUBSCRIPTION" if "subscription" in self._blocked.values() else "STOP-AUTH"
                     log.error("[SCHEDULER][%s] no usable marketplace left (%s); stopping polling", reason, self._blocked)
                     self.request_stop()
+                    obs.event("cycle_end", n=cycle_no, ms=int((time.monotonic() - cycle_started) * 1000), ok=False, stopped=reason)
+                    cycle_ctx.__exit__(None, None, None)
                     break
                 # JavaScript interstitials pause the offending source only;
                 # they are usually transient anti-bot pages and must not kill
@@ -246,6 +277,7 @@ class Scheduler:
             except Exception as exc:  # keep the daemon alive no matter what
                 self.consecutive_errors += 1
                 log.exception("Cycle failed (%s in a row)", self.consecutive_errors)
+                obs.event("cycle_error", logging.ERROR, error=f"{type(exc).__name__}: {exc}", in_a_row=self.consecutive_errors)
                 await self.app.notifiers.dispatch(  # type: ignore[union-attr]
                     Event(kind=EventKind.ERROR, title="خطا در چرخه‌ی اجرا", body=str(exc))
                 )
@@ -255,6 +287,20 @@ class Scheduler:
                 delay = min(delay * (2**self.consecutive_errors), 3_600)
             elapsed = (datetime.now(timezone.utc) - started).total_seconds()
             sleep_for = max(5.0, delay - elapsed)
+            obs.event(
+                "cycle_end",
+                n=cycle_no,
+                ms=int((time.monotonic() - cycle_started) * 1000),
+                ok=not self.consecutive_errors,
+                next_in_s=round(sleep_for),
+            )
+            cycle_ctx.__exit__(None, None, None)
+            try:
+                from .digest import write_digest
+
+                await asyncio.get_running_loop().run_in_executor(None, write_digest)
+            except Exception:  # pragma: no cover - never break the loop
+                pass
             if all_paused:
                 # Wake up exactly when the first paused source may retry
                 # instead of sleeping a whole extra poll interval past it.
@@ -267,4 +313,6 @@ class Scheduler:
             except asyncio.TimeoutError:
                 pass
 
+        obs.event("scheduler_stopped", cycles=cycle_no)
+        obs.stop_watchdog()
         log.info("Scheduler stopped.")

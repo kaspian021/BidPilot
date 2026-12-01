@@ -1226,7 +1226,11 @@ class HtmlMarketSource(Source):
                 message=message,
                 http_status=response.status_code,
                 subscription_required=True,
-                payload_debug={"action": action, "fields": sorted(payload)},
+                payload_debug={
+                    "action": action,
+                    "fields": sorted(payload),
+                    "limit": "daily" if daily else "subscription",
+                },
             )
 
         _ok_preview, _ = parser.detect_success(response.status_code, response.text, bid_cfg)

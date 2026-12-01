@@ -50,6 +50,11 @@ f.addEventListener('input', refresh); f.addEventListener('change', refresh);
 function refresh(){ document.getElementById('msg_submit_btn').disabled = !f.checkValidity(); }
 const mode = new URLSearchParams(location.search).get('mode') || 'plain';
 let ifr = null;
+if (mode === 'daily-open') {
+  // the real site: clicking the opener when the day's quota is used up only shows this notice
+  document.getElementById('open').onclick = () => showNotice('alert alert-danger',
+    'تعداد 1 پیشنهاد روزانه شما به پایان رسیده است. لطفا عضویت خود را ارتقاء دهید و یا بعدا اقدام به ثبت پیشنهاد کنید.');
+}
 if (mode === 'iframe') {
   // TinyMCE-like: the real editor lives in an iframe and is copied to the textarea on submit only.
   document.getElementById('editor').style.display = 'none';
@@ -271,3 +276,19 @@ async def test_slow_page_names_the_stage_and_retries_once_before_any_click(site,
     assert result.payload_debug["stage"] == "page_load"
     assert sum(1 for hit in HITS if hit.startswith("/slow/")) == 2  # one automatic retry, no more
     assert RECEIVED == []
+
+
+@pytest.mark.asyncio
+async def test_daily_quota_notice_after_opening_is_reported_as_a_daily_limit(site, tmp_path):
+    _require_chromium()
+    result = await submit_js_managed_form(
+        **_args(site, tmp_path, page_url=f"{site}/project/777?mode=daily-open")
+    )
+    if "نصب نیست" in result.message:
+        pytest.skip("playwright browser unavailable")
+    assert result.status is SubmissionStatus.FAILED
+    assert result.subscription_required is True
+    assert result.payload_debug["limit"] == "daily"
+    assert "سهمیهٔ پیشنهاد روزانه" in result.message
+    assert RECEIVED == []
+    assert list((tmp_path / "dbg").glob("*site-limit.png"))

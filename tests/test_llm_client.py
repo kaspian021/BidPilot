@@ -354,3 +354,23 @@ async def test_truncated_reasoning_is_not_retried_on_the_same_model(sleeps):
     assert calls["n"] == 2
     assert sleeps == []
     await client.aclose()
+
+
+async def test_daily_quota_fails_fast_without_retrying():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(429, text='{"error":{"message":"Rate limit exceeded: free-models-per-day"}}')
+
+    from bidpilot.proposals import llm_client
+
+    llm_client.reset_token_budgets()
+    client = make_client(handler, max_retries=3)
+    with pytest.raises(LLMError):
+        await client.complete("s", "u")
+    assert len(calls) == 1  # no 4s/12s retries
+    with pytest.raises(LLMError, match="سهمیه"):
+        await client.complete("s", "u")
+    assert len(calls) == 1  # blocked locally, no request at all
+    llm_client.reset_token_budgets()

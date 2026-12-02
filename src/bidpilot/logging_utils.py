@@ -202,7 +202,13 @@ def setup_file_logging(
         pass
 
     if not enabled:
-        # Ensure directory exists even when disabled (for stats)
+        # Logging off means *off*: no file handlers, and everything diagnostic that was written
+        # earlier (text log, events.jsonl, digest, browser screenshots/HTML) is removed. Users,
+        # settings, credentials and the shared site data are never touched.
+        from . import obs
+
+        obs.enable_events(False)
+        purge_diagnostics()
         try:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(LOG_DIR, 0o700)
@@ -236,7 +242,7 @@ def setup_file_logging(
 
         handler.addFilter(obs.ContextFilter())
         root.addHandler(handler)
-        obs.install(logging.INFO, console=False)
+        obs.install(logging.INFO, console=False, events=True)
         # Lower root level if needed so DEBUG can flow to file
         if root.level > level_val:
             root.setLevel(level_val)
@@ -321,6 +327,34 @@ def tail_logs(n: int = 50, level: str | None = None, grep: str | None = None) ->
         return lines[-n:]
     except Exception:
         return []
+
+
+DEBUG_DIR = Path("data/browser_debug")
+
+
+def purge_diagnostics() -> dict[str, int]:
+    """Delete log/diagnostic *files only* (never the database, settings or vault)."""
+    removed = {"logs": 0, "debug": 0}
+    targets = [p for pattern in ("bidpilot.log*", "events.jsonl*", "digest.md") for p in LOG_DIR.glob(pattern)]
+    targets += list(LEGACY_LOG_FILE.parent.glob(LEGACY_LOG_FILE.name + "*"))
+    for p in targets:
+        try:
+            p.unlink()
+            removed["logs"] += 1
+        except OSError:
+            pass
+    for ext in ("*.png", "*.html"):
+        for p in DEBUG_DIR.glob(ext):
+            try:
+                p.unlink()
+                removed["debug"] += 1
+            except OSError:
+                pass
+    try:
+        DEBUG_DIR.rmdir()  # only succeeds when empty
+    except OSError:
+        pass
+    return removed
 
 
 def clear_logs(store: SettingsStore | None = None) -> dict[str, Any]:

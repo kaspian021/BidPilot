@@ -48,6 +48,16 @@ from .discovery import (
 log = logging.getLogger(__name__)
 
 
+def _diagnostics_on() -> bool:
+    """Screenshots/HTML of failed submissions are written only while admin logging is on."""
+    try:
+        from ..logging_utils import is_logging_enabled
+
+        return is_logging_enabled()
+    except Exception:  # pragma: no cover
+        return False
+
+
 def load_yaml_settings(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -1093,7 +1103,7 @@ class HtmlMarketSource(Source):
                             proposal_text=proposal.text,
                             amount=amount,
                             delivery_days=delivery_days,
-                            bid_cfg=bid_cfg,
+                            bid_cfg={**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
                             auth_cfg=self.settings.get("auth") or {},
                         )
                     message = (

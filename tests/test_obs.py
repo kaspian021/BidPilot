@@ -88,3 +88,42 @@ def test_digest_groups_problems_and_outcomes(events_path):
     assert "2× field_fill_failed field=amount (count=#)" in text
     assert "budget too low" in text
     assert "fetch_projects" in text
+
+
+def test_turning_logging_off_removes_diagnostics_but_keeps_real_data(tmp_path, monkeypatch):
+    from bidpilot import logging_utils as lu
+    from bidpilot.settings_store import SettingsStore
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(lu, "LOG_DIR", tmp_path / "data/logs")
+    monkeypatch.setattr(lu, "LOG_FILE", tmp_path / "data/logs/bidpilot.log")
+    monkeypatch.setattr(lu, "LEGACY_LOG_FILE", tmp_path / "data/bidpilot.log")
+    monkeypatch.setattr(lu, "DEBUG_DIR", tmp_path / "data/browser_debug")
+    monkeypatch.setattr(obs, "EVENTS_FILE", tmp_path / "data/logs/events.jsonl")
+    (tmp_path / "data/logs").mkdir(parents=True)
+    (tmp_path / "data/browser_debug").mkdir()
+    keep = {
+        tmp_path / "data/settings.json": "{}",
+        tmp_path / "data/bidpilot.db": "db",
+        tmp_path / "data/vault.bin": "secret",
+    }
+    for path, text in keep.items():
+        path.write_text(text)
+    gone = [
+        tmp_path / "data/logs/bidpilot.log",
+        tmp_path / "data/logs/bidpilot.log.1",
+        tmp_path / "data/logs/events.jsonl",
+        tmp_path / "data/logs/digest.md",
+        tmp_path / "data/bidpilot.log",
+        tmp_path / "data/browser_debug/x-submit-not-found.png",
+        tmp_path / "data/browser_debug/x-submit-not-found.html",
+    ]
+    for path in gone:
+        path.write_text("x")
+    store = SettingsStore(tmp_path / "data/settings.json")
+    lu.setup_file_logging(store, enabled=False)
+    assert not any(p.exists() for p in gone)
+    assert all(p.read_text() == text for p, text in keep.items())
+    assert not any(getattr(h, "_bidpilot_events", False) for h in logging.getLogger().handlers)
+    obs.event("after_off")
+    assert not (tmp_path / "data/logs/events.jsonl").exists()

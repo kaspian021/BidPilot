@@ -50,6 +50,13 @@ f.addEventListener('input', refresh); f.addEventListener('change', refresh);
 function refresh(){ document.getElementById('msg_submit_btn').disabled = !f.checkValidity(); }
 const mode = new URLSearchParams(location.search).get('mode') || 'plain';
 let ifr = null;
+if (mode === 'late-scripts') {
+  // slow network: the opener's click handler is attached only after the first ~2.5 s
+  const o = document.getElementById('open');
+  const real = o.onclick; o.onclick = null;
+  setTimeout(() => { o.onclick = real; }, 2500);
+}
+if (mode === 'never-opens') { document.getElementById('open').onclick = () => {}; }
 if (mode === 'daily-open') {
   // the real site: clicking the opener when the day's quota is used up only shows this notice
   document.getElementById('open').onclick = () => showNotice('alert alert-danger',
@@ -292,3 +299,26 @@ async def test_daily_quota_notice_after_opening_is_reported_as_a_daily_limit(sit
     assert "سهمیهٔ پیشنهاد روزانه" in result.message
     assert RECEIVED == []
     assert list((tmp_path / "dbg").glob("*site-limit.png"))
+
+
+@pytest.mark.asyncio
+async def test_first_click_before_the_page_scripts_are_ready_is_retried(site, tmp_path):
+    _require_chromium()
+    result = await submit_js_managed_form(**_args(site, tmp_path, page_url=f"{site}/project/777?mode=late-scripts"))
+    if "نصب نیست" in result.message:
+        pytest.skip("playwright browser unavailable")
+    assert result.status is SubmissionStatus.SUBMITTED, result.message
+    assert len(RECEIVED) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_form_that_never_opens_is_not_filled_while_hidden(site, tmp_path):
+    _require_chromium()
+    result = await submit_js_managed_form(**_args(site, tmp_path, page_url=f"{site}/project/777?mode=never-opens"))
+    if "نصب نیست" in result.message:
+        pytest.skip("playwright browser unavailable")
+    assert result.status is SubmissionStatus.FAILED
+    assert result.payload_debug["transient"] is True
+    assert result.payload_debug["form_open_attempts"] == 3
+    assert "باز نشد" in result.message
+    assert RECEIVED == []

@@ -43,7 +43,7 @@ from .text import parse_days
 log = logging.getLogger(__name__)
 
 _SYSTEMIC_STREAK = 3
-_SYSTEMIC_CATEGORIES = {"submit_button_missing", "form_rejected", "browser_closed", "timeout", "csrf_error"}
+_SYSTEMIC_CATEGORIES = {"form_not_opened", "submit_button_missing", "form_rejected", "browser_closed", "timeout", "csrf_error"}
 
 #: (user, source, project) -> (consecutive failed submissions, monotonic time until which we skip).
 #: Without this a project whose form is rejected every time is re-generated (LLM) and
@@ -592,10 +592,19 @@ class BidPipeline:
 
     async def _propose_and_submit(self, project: Project, report: RunReport, pricing, amount: int, delivery: int) -> BidPlan:
         """Steps 5-6: write the proposal, then send it (or dry-run). Runs inside a rate slot."""
-        # 5) proposal
+        # 5) proposal — a text already paid for (user's LLM tokens) is reused when the *site* failed
+        # transiently last time (page too slow, form did not open) instead of being regenerated.
+        cache = self.__dict__.setdefault("_proposal_cache", {})
+        cached = cache.get(project.uid)
+        if cached and cached[1] == amount and cached[2] == delivery and time.monotonic() - cached[3] < 2700:
+            proposal = cached[0]
+            obs.event("proposal_reused", uid=project.uid, age_s=int(time.monotonic() - cached[3]))
+        else:
+            cached = None
         try:
-            with obs.span("generate_proposal", slow=60):
-                proposal = await self.generator.generate(project, amount, delivery)
+            if cached is None:
+                with obs.span("generate_proposal", slow=60):
+                    proposal = await self.generator.generate(project, amount, delivery)
         except ProposalError as exc:
             report.skipped += 1
             plan = BidPlan(project=project, amount=amount, rationale=pricing.rationale)
@@ -638,6 +647,12 @@ class BidPipeline:
             log.exception("Submit crashed for %s", project.uid)
             result = SubmissionResult(status=SubmissionStatus.FAILED, message=f"خطای غیرمنتظره: {exc}")
         plan.result = result
+        if result.status == SubmissionStatus.FAILED and (result.payload_debug or {}).get("transient"):
+            cache[project.uid] = (proposal, amount, delivery, time.monotonic())
+            if len(cache) > 50:
+                cache.pop(next(iter(cache)))
+        else:
+            cache.pop(project.uid, None)
         obs.event(
             "bid_result",
             logging.INFO if result.status == SubmissionStatus.SUBMITTED else logging.WARNING,

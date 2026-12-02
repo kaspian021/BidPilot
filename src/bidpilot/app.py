@@ -432,5 +432,10 @@ def configure_logging(level: str = "INFO") -> None:
     level_value = getattr(logging, str(level or "INFO").upper(), logging.INFO)
     logging.getLogger().setLevel(min(level_value, logging.DEBUG))
     from . import obs
+    from .logging_utils import is_logging_enabled
 
-    obs.install(level_value)
+    try:
+        events = is_logging_enabled()
+    except Exception:  # pragma: no cover - unreadable settings must not stop startup
+        events = False
+    obs.install(level_value, events=events)

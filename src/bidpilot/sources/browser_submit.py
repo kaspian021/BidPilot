@@ -342,6 +342,18 @@ async def _visible_notices(page: Any) -> list[str]:
         return []
 
 
+_OPEN_ATTEMPTS = 3
+
+
+async def _settle_page(page: Any) -> None:
+    """Wait until the page's scripts have run (slow/filtered networks load them late)."""
+    for state, timeout in (("load", 15_000), ("networkidle", 6_000)):
+        try:
+            await page.wait_for_load_state(state, timeout=timeout)
+        except Exception:  # noqa: BLE001 - a chatty page never reaches networkidle; that is fine
+            pass
+
+
 async def _page_context(page: Any) -> dict[str, Any]:
     """Small, secret-free snapshot of what the browser sees (for AI/rule diagnosis)."""
     ctx: dict[str, Any] = {}
@@ -773,39 +785,58 @@ async def _submit_once(
                             "هیچ پیشنهادی ارسال نشد.",
                             debug=safe_debug,
                         )
-                    await cta.click()
                     # The site answers a click in one of two ways: the form opens, or (quota used
                     # up) it shows/redirects to a notice. Watch for both so a limit is reported as a
-                    # limit instead of "button not found" after a 50 s wasted attempt.
+                    # limit. On a slow network the first click can land before the page's scripts are
+                    # attached (the form then never opens): settle the page and click again instead
+                    # of filling a hidden form and failing 50 s later.
                     opened = False
-                    deadline = time.monotonic() + 12.0
-                    while time.monotonic() < deadline:
-                        try:
-                            if await form.is_visible():
-                                opened = True
-                                break
-                        except Exception:  # noqa: BLE001 - navigating
-                            pass
-                        snippet, daily = await _site_limit(page)
-                        if snippet:
-                            log.warning(
-                                "[BID][SITE-LIMIT] source=%s id=%s daily=%s notice=%r path=%s",
+                    attempts = 0
+                    for attempts in range(1, _OPEN_ATTEMPTS + 1):
+                        if attempts > 1:
+                            log.info(
+                                "[BID][CTA-RETRY] source=%s id=%s attempt=%s (form did not open; waiting for the page scripts)",
                                 source_name,
                                 project_id,
-                                daily,
-                                snippet,
-                                urlsplit(page.url).path,
+                                attempts,
                             )
-                            safe_debug["page_context"] = await _page_context(page)
-                            await _dump_debug(page, None, bid_cfg, source_name, project_id, "site-limit")
-                            return _limit_result(snippet, daily, safe_debug)
-                        await page.wait_for_timeout(500)
+                            await _settle_page(page)
+                        await cta.click()
+                        deadline = time.monotonic() + 9.0
+                        while time.monotonic() < deadline:
+                            try:
+                                if await form.is_visible():
+                                    opened = True
+                                    break
+                            except Exception:  # noqa: BLE001 - navigating
+                                pass
+                            snippet, daily = await _site_limit(page)
+                            if snippet:
+                                log.warning(
+                                    "[BID][SITE-LIMIT] source=%s id=%s daily=%s notice=%r path=%s",
+                                    source_name,
+                                    project_id,
+                                    daily,
+                                    snippet,
+                                    urlsplit(page.url).path,
+                                )
+                                safe_debug["page_context"] = await _page_context(page)
+                                await _dump_debug(page, None, bid_cfg, source_name, project_id, "site-limit")
+                                return _limit_result(snippet, daily, safe_debug)
+                            await page.wait_for_timeout(500)
+                        if opened:
+                            break
+                    safe_debug["form_open_attempts"] = attempts
                     if not opened:
                         safe_debug["form_opened"] = False
-                        try:
-                            await page.wait_for_timeout(800)
-                        except Exception:
-                            pass
+                        safe_debug["transient"] = True
+                        safe_debug["page_context"] = await _page_context(page)
+                        await _dump_debug(page, form, bid_cfg, source_name, project_id, "form-not-opened")
+                        return _failure(
+                            f"فرم پیشنهاد بعد از {attempts} بار کلیک روی «ارسال پیشنهاد» باز نشد؛ "
+                            "صفحهٔ سایت کامل بارگذاری نشده بود. هیچ پیشنهادی ارسال نشد.",
+                            debug=safe_debug,
+                        )
                     try:
                         await page.wait_for_timeout(600)
                     except Exception:

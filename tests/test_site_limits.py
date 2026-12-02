@@ -86,3 +86,55 @@ async def test_ai_diagnosis_gets_the_page_snapshot_and_no_secrets():
     )
     assert out["title"] == "سقف روزانه پر شده" and out["retry"] == "later"
     assert "پیام سایت" in seen["prompt"] and "hunter2xx" not in seen["prompt"]
+
+
+async def test_a_paid_for_proposal_is_reused_after_a_transient_site_failure():
+    from types import SimpleNamespace
+
+    from bidpilot.models import Budget, Project
+    from bidpilot.pipeline import RunReport
+
+    calls = {"generate": 0, "submit": 0}
+
+    class Gen:
+        last_llm_error = ""
+
+        async def generate(self, project, amount, delivery):
+            calls["generate"] += 1
+            from bidpilot.models import Proposal
+
+            return Proposal(text="متن پیشنهاد")
+
+    class Src:
+        async def submit_bid(self, project, proposal, amount, delivery):
+            calls["submit"] += 1
+            if calls["submit"] == 1:
+                return SubmissionResult(
+                    status=SubmissionStatus.FAILED,
+                    message="فرم پیشنهاد بعد از 3 بار کلیک باز نشد",
+                    payload_debug={"transient": True},
+                )
+            return SubmissionResult(status=SubmissionStatus.SUBMITTED, message="ok")
+
+    class Notifiers:
+        async def dispatch(self, event):
+            return None
+
+    pipe = BidPipeline.__new__(BidPipeline)
+    pipe.generator, pipe.live, pipe.sources, pipe.notifiers = Gen(), True, {"s": Src()}, Notifiers()
+    pipe.user_chat_id = ""
+    project = Project(source="s", external_id="1", title="t", description="d", url="http://x/1", budget=Budget(min=1, max=2))
+    pricing = SimpleNamespace(rationale="r")
+
+    first = await pipe._propose_and_submit(project, RunReport(source="s"), pricing, 100, 5)
+    assert first.result.status == SubmissionStatus.FAILED
+    second = await pipe._propose_and_submit(project, RunReport(source="s"), pricing, 100, 5)
+    assert second.result.status == SubmissionStatus.SUBMITTED
+    assert calls == {"generate": 1, "submit": 2}  # the LLM was paid for once
+
+
+def test_form_not_opened_is_classified_and_counts_as_systemic():
+    from bidpilot.pipeline import _SYSTEMIC_CATEGORIES
+
+    found = analyze_error("فرم پیشنهاد بعد از 3 بار کلیک روی «ارسال پیشنهاد» باز نشد")["category"]
+    assert found == "form_not_opened" and found in _SYSTEMIC_CATEGORIES

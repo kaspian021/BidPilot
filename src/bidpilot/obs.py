@@ -419,6 +419,7 @@ def install(
     events_file: Path | None = None,
     console: bool = True,
     hooks: bool = True,
+    events: bool = True,
 ) -> None:
     """Idempotently set up context filter, console format, JSONL events file, noise control."""
     global _installed
@@ -447,18 +448,8 @@ def install(
                     root.removeHandler(other)
             root.addHandler(handler)
 
-    path = events_file or EVENTS_FILE
-    if not any(getattr(h, "_bidpilot_events", False) for h in root.handlers):
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            jh = RotatingFileHandler(path, maxBytes=EVENTS_MAX_BYTES, backupCount=EVENTS_BACKUPS, encoding="utf-8")
-            jh._bidpilot_events = True  # type: ignore[attr-defined]
-            jh.setLevel(logging.DEBUG)
-            jh.setFormatter(JsonlFormatter())
-            jh.addFilter(_NoiseFilter())
-            root.addHandler(jh)
-        except Exception as exc:  # pragma: no cover
-            logging.getLogger(__name__).warning("events.jsonl unavailable: %s", exc)
+    if events:
+        enable_events(True, events_file)
     if hooks and not _installed:
         _install_excepthooks()
     if not _installed:
@@ -470,6 +461,33 @@ def install(
             platform=sys.platform,
             run=_run_id(),
         )
+
+
+def enable_events(enabled: bool, events_file: Path | None = None) -> None:
+    """Attach/detach the events.jsonl handler (follows the admin "logging" switch)."""
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        if getattr(h, "_bidpilot_events", False):
+            if enabled:
+                return
+            root.removeHandler(h)
+            try:
+                h.close()  # Windows cannot delete an open file
+            except Exception:  # pragma: no cover
+                pass
+    if not enabled:
+        return
+    path = events_file or EVENTS_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        jh = RotatingFileHandler(path, maxBytes=EVENTS_MAX_BYTES, backupCount=EVENTS_BACKUPS, encoding="utf-8")
+        jh._bidpilot_events = True  # type: ignore[attr-defined]
+        jh.setLevel(logging.DEBUG)
+        jh.setFormatter(JsonlFormatter())
+        jh.addFilter(_NoiseFilter())
+        root.addHandler(jh)
+    except Exception as exc:  # pragma: no cover
+        logging.getLogger(__name__).warning("events.jsonl unavailable: %s", exc)
 
 
 class _NoiseFilter(logging.Filter):

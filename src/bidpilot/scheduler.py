@@ -333,8 +333,10 @@ class Scheduler:
             cycle_ctx.__exit__(None, None, None)
             try:
                 from .digest import write_digest
+                from .logging_utils import is_logging_enabled
 
-                await asyncio.get_running_loop().run_in_executor(None, write_digest)
+                if is_logging_enabled(self._store):
+                    await asyncio.get_running_loop().run_in_executor(None, write_digest)
             except Exception:  # pragma: no cover - never break the loop
                 pass
             if all_paused:

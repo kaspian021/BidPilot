@@ -1307,6 +1307,27 @@ async def _submit_once(
         )
 
 
+def browser_slot() -> Any:
+    """Serialise browser work with the regular submit flow (one Chromium at a time)."""
+    global _browser_lock
+    if _browser_lock is None:
+        _browser_lock = PriorityLock()
+    return _browser_lock.hold(submit_priority.get())
+
+
+async def launch_browser(playwright: Any) -> Any:
+    """Chromium, else an installed Edge/Chrome; ``None`` if nothing can start."""
+    try:
+        return await playwright.chromium.launch(headless=True)
+    except Exception:  # noqa: BLE001 - CDN-managed build may be missing in some regions
+        for channel in ("msedge", "chrome"):
+            try:
+                return await playwright.chromium.launch(channel=channel, headless=True)
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
 async def submit_js_managed_form(**kwargs: Any) -> SubmissionResult:
     """Run the browser workflow serially; retry once only if Chromium died before any click."""
     global _browser_lock

@@ -3158,23 +3158,34 @@ class BotService:
         self.store.set("admin.pending_broadcast", text)
 
     async def _cmd_profile(self, chat_id: str) -> None:
-        """Resume a failed per-user import before starting a new profile flow."""
+        """Resume this user's queued import without exposing another user's legacy error."""
         from .per_user import get_user
         from .profile_import import pending_import
 
-        pending = pending_import(self.store, chat_id=chat_id) or pending_import(self.store)
-        error = str(
-            get_user(self.store, chat_id, "profile.import_error")
-            or self.store.get("profile.import_error")
-            or ""
-        )
-        if pending and error:
+        user_pending = pending_import(self.store, chat_id=chat_id)
+        if user_pending is not None:
+            pending = user_pending
+            error = str(get_user(self.store, chat_id, "profile.import_error") or "")
+        else:
+            pending = pending_import(self.store)
+            error = str(self.store.get("profile.import_error") or "") if pending else ""
+
+        if pending is not None:
             kind = "فایل PDF" if pending["type"] == "file" else "همان لینک"
+            if error:
+                message = (
+                    "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\\n"
+                    f"<pre>{escape(error[:400])}</pre>\\n"
+                    f"{kind} هنوز نگه داشته شده است؛ می‌توانی بدون ارسال دوباره، تلاش کنی."
+                )
+            else:
+                message = (
+                    f"📥 {kind} هنوز در صف واردسازی است؛ "
+                    "می‌توانی بدون ارسال دوباره، پردازش آن را ادامه بدهی."
+                )
             await self.send(
                 chat_id,
-                "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\n"
-                f"<pre>{escape(error[:400])}</pre>\n"
-                f"{kind} هنوز نگه داشته شده است؛ می‌توانی بدون ارسال دوباره، تلاش کنی.",
+                message,
                 {
                     "inline_keyboard": [
                         [{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}],

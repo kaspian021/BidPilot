@@ -227,7 +227,7 @@ class SiteAnalysis(BaseModel):
             if (
                 len(value) >= 10
                 and len(value) <= 80
-                and not re.search(r"(password|cookie|token)\\s*[=:]", value, re.I)
+                and not re.search(r"(password|cookie|token)\s*[=:]", value, re.I)
             ):
                 result.append(value)
         return result

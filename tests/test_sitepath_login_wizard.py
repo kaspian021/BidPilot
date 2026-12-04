@@ -110,7 +110,6 @@ def test_sms_two_step_flow_asks_for_the_code_second():
     assert run(go()).status == "ok" and deleted == [1, 2]
 
 
-
 def test_user_can_choose_between_ai_detected_site_login_methods():
     password_method = LoginMethodOption(
         id="password",

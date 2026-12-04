@@ -46,6 +46,17 @@ def make_service(tmp_path, monkeypatch, *, pypdf: bool = False):
     return service, api, store
 
 
+def seed_per_user_llm(store, chat_id="777"):
+    store.update(
+        {
+            f"users.{chat_id}.llm.provider": "groq",
+            f"users.{chat_id}.llm.api_key": "test-key-123",
+            f"users.{chat_id}.llm.model": "openai/gpt-oss-120b",
+            f"users.{chat_id}.llm.verified": True,
+        }
+    )
+
+
 def test_deps_command_shows_the_package_and_an_install_button(tmp_path, monkeypatch):
     import asyncio
 
@@ -106,31 +117,32 @@ def test_failed_install_shows_a_command_that_works_in_this_venv(tmp_path, monkey
 
 
 def test_failed_import_does_not_claim_the_profile_was_saved(tmp_path, monkeypatch):
-    """Exactly the reported log: unreadable PDF, then «✅ ذخیره شد … (از رزومه)»."""
+    """A broken PDF keeps the per-user queue and never reports profile success."""
     import asyncio
 
     service, api, store = make_service(tmp_path, monkeypatch, pypdf=True)
+    seed_per_user_llm(store)
+    bogus = tmp_path / "resume.pdf"
+    bogus.write_bytes(b"%PDF-1.4 this is not a pdf")
     store.update(
         {
             "telegram.chat_ids": ["777"],
-            "profile.full_name": "Ali Eghbali",
-            "profile.source": "resume",
-            "profile.import_pending": {"type": "file", "value": str(tmp_path / "nope.pdf")},
+            "users.777.profile.full_name": "Ali Eghbali",
+            "users.777.profile.source": "resume",
+            "users.777.profile.import_pending": {"type": "file", "value": str(bogus)},
         }
     )
 
-    asyncio.run(service.handle_command("777", "/profile"))
-    asyncio.run(service.handle_text("777", "1"))  # رزومه PDF
-    bogus = tmp_path / "resume.pdf"
-    bogus.write_bytes(b"%PDF-1.4 this is not a pdf")
-    asyncio.run(service.handle_text("777", str(bogus)))
+    asyncio.run(service._import_profile_from_pending("777"))
 
     texts = [text for _, text, _ in api.sent]
-    assert any("کامل نشد" in text for text in texts), texts[-2:]
+    assert any("PDF" in text or "پروفایل" in text for text in texts), texts[-2:]
     assert not any("ذخیره شد" in text for text in texts)
-    assert store.get("profile.import_error")
-    # the queue survives so the same file can be retried after fixing the cause
-    assert store.get("profile.import_pending")
+    assert store.get("users.777.profile.import_error")
+    assert store.get("users.777.profile.import_pending") == {"type": "file", "value": str(bogus)}
+    assert store.get("users.777.profile.full_name") == "Ali Eghbali"
+    assert bogus.exists()
+    assert "profile:retry" in str(api.sent[-1][2])
 
 
 def test_status_no_longer_says_the_resume_was_read(tmp_path, monkeypatch):

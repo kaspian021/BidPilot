@@ -44,19 +44,6 @@ def good_analysis(**overrides):
     return SiteAnalysis.model_validate(data)
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "http://example.org",
-        "https://localhost",
-        "https://service.internal",
-        "https://127.0.0.1",
-        "https://10.0.0.8",
-        "https://example.org/admin",
-        "https://user:pass@example.org",
-        "https://example.org/?next=/",
-    ],
-)
 def test_public_trust_screening_reports_only_fetched_transparency_pages():
     signals, risks = derive_public_trust_report(
         [
@@ -193,6 +180,19 @@ async def test_custom_site_registration_rejects_external_or_get_login_forms():
     ) is None
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.org",
+        "https://localhost",
+        "https://service.internal",
+        "https://127.0.0.1",
+        "https://10.0.0.8",
+        "https://example.org/admin",
+        "https://user:pass@example.org",
+        "https://example.org/?next=/",
+    ],
+)
 def test_site_url_rejects_non_public_or_non_origin_urls(url):
     with pytest.raises(ValueError):
         validate_site_url(url)

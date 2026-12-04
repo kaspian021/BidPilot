@@ -333,3 +333,31 @@ def test_legacy_approved_site_is_migrated_to_read_only(tmp_path):
     assert migrated["bid_enabled"] is False
     assert migrated["config"]["bid"]["enabled"] is False
     assert migrated["config"]["bid"]["browser_submit"] is False
+
+
+@pytest.mark.asyncio
+async def test_custom_marketplace_user_override_cannot_unlock_live_bidding():
+    custom_cls = type(
+        "ReadOnlyCustomMarket",
+        (HtmlMarketSource,),
+        {
+            "_bidpilot_custom_marketplace": True,
+            "default_settings": {
+                "bid": {
+                    "enabled": False,
+                    "disabled_reason": "فعال‌سازی مدیر انجام نشده است.",
+                    "browser_submit": False,
+                    "form_selectors": [],
+                    "fields": {},
+                    "success_text_contains": [],
+                }
+            },
+        },
+    )
+    source = object.__new__(custom_cls)
+    source.settings = {"bid": {"enabled": True}}
+    sentinel = object()
+    source.fail = lambda _message: sentinel
+
+    result = await HtmlMarketSource.submit_bid(source, None, None, 100, 3)
+    assert result is sentinel

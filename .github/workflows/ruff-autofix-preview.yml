@@ -134,30 +134,43 @@ jobs:
               (
                   "tests/test_obs.py",
                   '        f = Path(rel); f.parent.mkdir(parents=True, exist_ok=True); f.write_text("x")',
-                  '        f = Path(rel)\\n        f.parent.mkdir(parents=True, exist_ok=True)\\n        f.write_text("x")',
+                  [
+                      "        f = Path(rel)",
+                      "        f.parent.mkdir(parents=True, exist_ok=True)",
+                      '        f.write_text("x")',
+                  ],
               ),
               (
                   "tests/test_obs.py",
                   '        f.parent.mkdir(parents=True, exist_ok=True); f.write_text("keep")',
-                  '        f.parent.mkdir(parents=True, exist_ok=True)\\n        f.write_text("keep")',
+                  [
+                      "        f.parent.mkdir(parents=True, exist_ok=True)",
+                      '        f.write_text("keep")',
+                  ],
               ),
               (
                   "tests/test_sitepath_manager.py",
                   "    asyncio.run(h.bid()); asyncio.run(h.bid())",
-                  "    asyncio.run(h.bid())\\n    asyncio.run(h.bid())",
+                  [
+                      "    asyncio.run(h.bid())",
+                      "    asyncio.run(h.bid())",
+                  ],
               ),
               (
                   "tests/test_sitepath_store.py",
                   '    store.mark_relearn("ponisha"); store.mark_relearn("ponisha")',
-                  '    store.mark_relearn("ponisha")\\n    store.mark_relearn("ponisha")',
+                  [
+                      '    store.mark_relearn("ponisha")',
+                      '    store.mark_relearn("ponisha")',
+                  ],
               ),
           ]
-          for path, old, new in semicolon_edits:
+          for path, old, new_lines in semicolon_edits:
               p = Path(path)
               text = p.read_text(encoding="utf-8")
               if text.count(old) != 1:
                   raise SystemExit(f"{path}: expected one semicolon statement: {old}")
-              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              p.write_text(text.replace(old, "\\n".join(new_lines), 1), encoding="utf-8")
           PY
       - name: Validate generated Python before formatting
         run: |

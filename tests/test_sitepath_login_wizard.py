@@ -224,7 +224,7 @@ def test_stale_shared_route_sends_hourglass_and_reanalyzes_before_requesting_sec
     assert result is None
     assert stickers == ["sent"]
     assert "مسیر ورود" in " ".join(sent)
-    assert "ایمیل" in sent[-1]
+    assert "شماره موبایل" in sent[-1]
 
 
 def test_three_failures_and_captcha_fall_back_to_cookie():

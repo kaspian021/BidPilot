@@ -736,8 +736,13 @@ async def import_from_url(
 PENDING_KEY = "profile.import_pending"
 
 
-def pending_import(store: SettingsStore, chat_id: str | int | None = None) -> dict[str, Any] | None:
-    """A resume/URL answer waiting to be analysed (set by the wizard)."""
+def pending_import(
+    store: SettingsStore,
+    chat_id: str | int | None = None,
+    *,
+    include_global: bool = True,
+) -> dict[str, Any] | None:
+    """Return a queued import, preferring per-user state and optionally including legacy global state."""
     # Per-user first
     if chat_id is not None:
         from .per_user import get_user
@@ -748,6 +753,8 @@ def pending_import(store: SettingsStore, chat_id: str | int | None = None) -> di
             kind = str(pending.get("type") or "").strip()
             if value and kind in {"file", "url"}:
                 return {"type": kind, "value": value}
+    if not include_global:
+        return None
     pending = store.get(PENDING_KEY)
     if not isinstance(pending, dict):
         return None

@@ -78,6 +78,24 @@ def test_site_metadata_round_trips_without_touching_path_versions(tmp_path):
     assert store.active("ponisha")[0] == version
 
 
+
+def test_route_claim_is_exclusive_and_manual_only_disables_automatic_replay(tmp_path):
+    from bidpilot.sitepath.login_manager import LoginPathManager
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    store = PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
+    manager = LoginPathManager(store)
+    assert manager.mark_relearning("ponisha", owner_id="first", reason="initial")
+    assert not manager.mark_relearning("ponisha", owner_id="second", reason="race")
+    assert manager.state("ponisha")["relogin_owner"] == "first"
+    manager.mark_manual_only(
+        "ponisha", reason="external_identity_provider", owner_id="first"
+    )
+    assert manager.state("ponisha")["login_state"] == "manual_only"
+    assert manager.is_available("ponisha")
+    assert manager.stored("ponisha") is None
+
+
 def test_corrupt_file_is_treated_as_empty(tmp_path):
     (tmp_path / "ponisha.json").write_text("{broken", encoding="utf-8")
     assert PlaybookStore(tmp_path).active("ponisha") is None

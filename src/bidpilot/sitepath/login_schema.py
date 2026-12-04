@@ -199,9 +199,7 @@ class LoginPath(BaseModel):
             raise ValueError("active login method is not in the discovered options")
         for option in self.methods:
             if not any(
-                item.kind in ("identifier", "otp")
-                for phase in option.phases
-                for item in phase.inputs
+                item.kind in ("identifier", "otp") for phase in option.phases for item in phase.inputs
             ):
                 raise ValueError(f"login method {option.id} needs an identifier or OTP")
         if _SECRET_LIKE.search(self.model_dump_json(exclude={"user_note"})):

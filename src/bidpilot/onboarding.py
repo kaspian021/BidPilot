@@ -496,17 +496,22 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             key_fn=_cred_key("method"),
             choices=[
                 Choice(
+                    "auto",
+                    "ورود هوشمند در مرورگر ایزوله (پیشنهادی)",
+                    "BidPilot فرم را در مرورگر جداگانه تحلیل می‌کند؛ رمز و کد فقط برای همان نشست استفاده می‌شوند. اگر سایت کپچا یا ورود خارجی داشت، اتصال دستی نشست در دسترس است.",
+                ),
+                Choice(
                     "credentials",
-                    "نام کاربری و رمز عبور",
-                    "ربات خودش لاگین می‌کند؛ اگر سایت کپچا داشت، از روش کوکی استفاده کن.",
+                    "نام کاربری و رمز عبور (روش قدیمی)",
+                    "فقط برای سایت‌های سازگار؛ رمز پس از ورود موفق و تأییدشده رمزنگاری می‌شود.",
                 ),
                 Choice(
                     "cookie",
-                    "کوکی نشست (ساده‌تر و مطمئن‌تر)",
-                    "از مرورگر، بعد از لاگین، مقدار PHPSESSID را کپی کن.",
+                    "اتصال دستی نشست",
+                    "در مرورگر خودت وارد شو و کوکی نشست را در صورت نیاز وارد کن.",
                 ),
             ],
-            default="cookie",
+            default="auto",
             when=_needs_account,
         ),
         Question(
@@ -515,7 +520,7 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             stage="market",
             key_fn=_cred_key("username"),
             help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _needs_account(s) and site_method(s) != "cookie",
+            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
         ),
         Question(
             key="credentials",
@@ -523,7 +528,7 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             kind="secret",
             stage="market",
             key_fn=_cred_key("password"),
-            when=lambda s: _needs_account(s) and site_method(s) != "cookie",
+            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
         ),
         Question(
             key="credentials",

@@ -81,6 +81,36 @@ class LoginPhase(BaseModel):
         return check_selector(v)
 
 
+class LoginMethodOption(BaseModel):
+    """One independently detected login method offered by a marketplace."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,32}$")
+    label: str = Field(min_length=2, max_length=70)
+    description: str = Field(default="", max_length=180)
+    phases: list[LoginPhase] = Field(min_length=1, max_length=MAX_PHASES)
+    logged_in_markers: list[str] = Field(default_factory=list, max_length=6)
+    user_note: str = Field(default="", max_length=240)
+    expects_more: bool = False
+
+    @field_validator("label", "description", "logged_in_markers")
+    @classmethod
+    def _safe_text(cls, value: Any) -> Any:
+        values = value if isinstance(value, list) else [value]
+        for item in values:
+            if item and not _LABEL_OK.match(str(item)):
+                raise ValueError("unsafe login method text")
+        return value
+
+    @field_validator("user_note")
+    @classmethod
+    def _safe_note(cls, value: str) -> str:
+        if value and (_SECRET_LIKE.search(value) or not _LABEL_OK.match(value)):
+            raise ValueError("unsafe login method note")
+        return value
+
+
 class LoginPath(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -88,6 +118,9 @@ class LoginPath(BaseModel):
     #: Same-host path of the login page, e.g. "/login".
     login_path: str = Field(max_length=200)
     phases: list[LoginPhase] = Field(min_length=1, max_length=MAX_PHASES)
+    #: Distinct methods discovered on the same login page (password, SMS, email, etc.).
+    methods: list[LoginMethodOption] = Field(default_factory=list, max_length=4)
+    active_method_id: str = ""
     #: Texts that appear only when logged in (all optional, any match counts).
     logged_in_markers: list[str] = Field(default_factory=list, max_length=6)
     #: Shown to the user before asking, e.g. "کد تأیید به موبایلت پیامک می‌شود".
@@ -137,6 +170,18 @@ class LoginPath(BaseModel):
                 raise ValueError(f"phase {index + 1} repeats an input kind")
         if not any(i.kind in ("identifier", "otp") for p in self.phases for i in p.inputs):
             raise ValueError("a login needs an identifier or a one-time code")
+        option_ids = [option.id for option in self.methods]
+        if len(option_ids) != len(set(option_ids)):
+            raise ValueError("login method ids must be unique")
+        if self.active_method_id and self.active_method_id not in option_ids:
+            raise ValueError("active login method is not in the discovered options")
+        for option in self.methods:
+            if not any(
+                item.kind in ("identifier", "otp")
+                for phase in option.phases
+                for item in phase.inputs
+            ):
+                raise ValueError(f"login method {option.id} needs an identifier or OTP")
         if _SECRET_LIKE.search(self.model_dump_json(exclude={"user_note"})):
             raise ValueError("login path contains secret-like text")
         return self

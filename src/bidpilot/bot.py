@@ -4484,7 +4484,7 @@ class BotService:
 
                 manager = get_login_manager()
                 state = manager.state(site)
-                if result.reason in {"captcha", "external_auth"}:
+                if result.reason in {"captcha", "external_auth", "unsafe_form"}:
                     manager.mark_manual_only(
                         site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
                     )

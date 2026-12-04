@@ -224,7 +224,7 @@ class SiteAnalysis(BaseModel):
         result = []
         for value in values:
             value = re.sub(r"\s+", " ", str(value)).strip()
-            if value and len(value) <= 80 and not re.search(r"(password|cookie|token)\s*[=:]", value, re.I):
+            if len(value) >= 10 and len(value) <= 80 and not re.search(r"(password|cookie|token)\s*[=:]", value, re.I):
                 result.append(value)
         return result
 
@@ -349,9 +349,15 @@ class SiteRegistryStore:
     def _load(self) -> list[dict[str, Any]]:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, list) else []
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                "فایل رجیستری سایت‌ها قابل‌خواندن نیست؛ برای جلوگیری از حذف داده‌ها عملیات متوقف شد."
+            ) from exc
+        if not isinstance(raw, list):
+            raise RuntimeError("ساختار فایل رجیستری سایت‌ها معتبر نیست؛ عملیات نوشتن متوقف شد.")
+        return raw
 
     def _save(self, records: list[dict[str, Any]]) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -450,6 +456,9 @@ class SiteRegistryStore:
                     continue
                 if record.get("status") != "approved":
                     raise ValueError("ابتدا باید انتشار سایت توسط مدیر تأیید شود.")
+                approved_by = str(record.get("approved_by") or "")
+                if approved_by and str(admin_id) == approved_by:
+                    raise ValueError("فعال‌سازی ارسال زنده باید پس از آزمون، توسط مدیر دوم انجام شود.")
                 analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
                 if not analysis.bid_ready:
                     raise ValueError(
@@ -721,7 +730,6 @@ def _validate_bid_form(
                     proposal.name == "input"
                     and str(proposal.get("type") or "text").lower() in {"text", "search"}
                 )
-                or proposal.has_attr("contenteditable")
             ):
                 continue
             if submit is None or submit.name not in {"button", "input"}:

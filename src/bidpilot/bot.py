@@ -4374,7 +4374,9 @@ class BotService:
                     state.get("login_state") == "relearning"
                     and str(state.get("relogin_owner") or "") == str(chat_id)
                 ):
-                    manager.mark_paused(site, reason=f"login_not_proven:{result.status}")
+                    manager.mark_paused(
+                        site, reason=f"login_not_proven:{result.status}", owner_id=chat_id
+                    )
             except Exception:  # noqa: BLE001 - fail closed in the site readiness check
                 pass
             try:

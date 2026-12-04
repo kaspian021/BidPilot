@@ -15,7 +15,7 @@ import asyncio
 import logging
 import time
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 from ..models import SubmissionResult, SubmissionStatus
 from ..sources import browser_submit as bs
@@ -42,7 +42,13 @@ def _result(
     extra: dict[str, Any] | None = None,
     **flags: Any,
 ) -> SubmissionResult:
-    status = SubmissionStatus.DRY_RUN if dry and ok else SubmissionStatus.SUBMITTED if ok else SubmissionStatus.FAILED
+    status = (
+        SubmissionStatus.DRY_RUN
+        if dry and ok
+        else SubmissionStatus.SUBMITTED
+        if ok
+        else SubmissionStatus.FAILED
+    )
     debug = {"engine": "playbook", "path_problem": path_problem, **(extra or {})}
     return SubmissionResult(status=status, message=message, payload_debug=debug, **flags)
 
@@ -122,7 +128,11 @@ async def _run_steps(page: Any, playbook: Playbook, debug: dict[str, Any]) -> Su
 async def _confirmed(page: Any, playbook: Playbook, before_url: str) -> str | None:
     success = playbook.success
     try:
-        if success.url_contains and page.url != before_url and any(t in page.url for t in success.url_contains):
+        if (
+            success.url_contains
+            and page.url != before_url
+            and any(t in page.url for t in success.url_contains)
+        ):
             return "url"
         if success.text_contains:
             text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
@@ -172,7 +182,9 @@ async def run_playbook(
             async with async_playwright() as playwright:
                 browser = await bs.launch_browser(playwright)
                 if browser is None:
-                    return bs._failure("مرورگر در دسترس نیست؛ پیشنهاد ثبت نشد.", pause_source=True, debug=debug)
+                    return bs._failure(
+                        "مرورگر در دسترس نیست؛ پیشنهاد ثبت نشد.", pause_source=True, debug=debug
+                    )
                 try:
                     options: dict[str, Any] = {"locale": "fa-IR"}
                     if user_agent.strip():
@@ -185,10 +197,19 @@ async def run_playbook(
                     page = await context.new_page()
                     page.set_default_timeout(12_000)
                     target = urljoin(base_url, playbook.start_path) if playbook.start_path else page_url
-                    nav = await page.goto(target, wait_until="commit", timeout=int(float(bid_cfg.get("page_load_timeout_seconds") or 30) * 1000))
+                    nav = await page.goto(
+                        target,
+                        wait_until="commit",
+                        timeout=int(float(bid_cfg.get("page_load_timeout_seconds") or 30) * 1000),
+                    )
                     await bs._settle_page(page)
                     if nav is not None and nav.status >= 400:
-                        return _result(False, f"صفحهٔ سایت باز نشد (HTTP {nav.status}).", extra={**debug, "transient": True}, http_status=nav.status)
+                        return _result(
+                            False,
+                            f"صفحهٔ سایت باز نشد (HTTP {nav.status}).",
+                            extra={**debug, "transient": True},
+                            http_status=nav.status,
+                        )
                     if bs._origin(str(page.url)) != bs._origin(base_url):
                         return _result(False, "صفحه به دامنهٔ دیگری هدایت شد؛ متوقف شد.", extra=debug)
                     body = (await page.locator("body").inner_text(timeout=12_000)).casefold()
@@ -197,7 +218,12 @@ async def run_playbook(
                     if logged and not any(m in body for m in logged) and any(m in body for m in login):
                         return _result(False, "ورود در نشست مرورگر تأیید نشد؛ کوکی را تازه کن.", extra=debug)
                     if any(word in body for word in _CHALLENGE_WORDS):
-                        return _result(False, "سایت کپچا یا صفحهٔ محدودیت نشان داد؛ دور زده نمی‌شود.", extra=debug, javascript_required=True)
+                        return _result(
+                            False,
+                            "سایت کپچا یا صفحهٔ محدودیت نشان داد؛ دور زده نمی‌شود.",
+                            extra=debug,
+                            javascript_required=True,
+                        )
                     snippet, daily = await bs._site_limit(page)
                     if snippet:
                         return bs._limit_result(snippet, daily, debug)
@@ -211,7 +237,9 @@ async def run_playbook(
                         if spec is None or name not in values:
                             continue
                         try:
-                            await page.locator(spec.selector).first.wait_for(state="attached", timeout=_VISIBLE_WAIT_MS)
+                            await page.locator(spec.selector).first.wait_for(
+                                state="attached", timeout=_VISIBLE_WAIT_MS
+                            )
                             await _fill(page, name, spec, values[name])
                         except Exception as exc:  # noqa: BLE001
                             snippet, daily = await bs._site_limit(page)
@@ -231,7 +259,9 @@ async def run_playbook(
                             raise RuntimeError("submit disabled")
                     except Exception as exc:  # noqa: BLE001
                         return _result(
-                            False, "دکمهٔ ارسال طبق مسیر ذخیره‌شده پیدا نشد.", path_problem=True,
+                            False,
+                            "دکمهٔ ارسال طبق مسیر ذخیره‌شده پیدا نشد.",
+                            path_problem=True,
                             extra={**debug, "error_type": type(exc).__name__},
                         )
                     if dry_run:
@@ -243,7 +273,15 @@ async def run_playbook(
                     while time.monotonic() < deadline:
                         how = await _confirmed(page, playbook, before_url)
                         if how:
-                            return _result(True, "پیشنهاد با مسیر ذخیره‌شدهٔ سایت ثبت شد.", extra={**debug, "confirmed_by": how, "ms": int((time.monotonic() - started) * 1000)})
+                            return _result(
+                                True,
+                                "پیشنهاد با مسیر ذخیره‌شدهٔ سایت ثبت شد.",
+                                extra={
+                                    **debug,
+                                    "confirmed_by": how,
+                                    "ms": int((time.monotonic() - started) * 1000),
+                                },
+                            )
                         snippet, daily = await bs._site_limit(page)
                         if snippet:
                             return bs._limit_result(snippet, daily, debug)
@@ -252,7 +290,8 @@ async def run_playbook(
                     # The site answered with its own words -> content problem, not a broken path.
                     return _result(
                         False,
-                        "ثبت پیشنهاد تأیید نشد" + (f": «{notices[0]}»" if notices else "؛ نشانهٔ موفقیت دیده نشد."),
+                        "ثبت پیشنهاد تأیید نشد"
+                        + (f": «{notices[0]}»" if notices else "؛ نشانهٔ موفقیت دیده نشد."),
                         path_problem=not notices,
                         extra={**debug, "site_notices": notices, "submitted_click": True},
                     )
@@ -260,5 +299,11 @@ async def run_playbook(
                     await browser.close()
         except Exception as exc:  # noqa: BLE001
             log.warning("[PLAYBOOK] run failed site=%s error_type=%s", playbook.site, type(exc).__name__)
-            transient = isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "Timeout" in type(exc).__name__
-            return _result(False, f"اجرای مسیر با خطای مرورگر متوقف شد ({type(exc).__name__}).", extra={**debug, "transient": transient})
+            transient = (
+                isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "Timeout" in type(exc).__name__
+            )
+            return _result(
+                False,
+                f"اجرای مسیر با خطای مرورگر متوقف شد ({type(exc).__name__}).",
+                extra={**debug, "transient": transient},
+            )

@@ -30,13 +30,25 @@ from dataclasses import dataclass
 # Folded comparison only (never stored): Arabic ي/ك, ZWNJ, tatweel and
 # diacritics count as "same letter" when *finding* a name, so a model that
 # returned «محمد» with Arabic ي is snapped back to the resume's exact «محمد».
-_FOLD = str.maketrans({"ي": "ی", "ك": "ک", "ة": "ه", "ؤ": "و", "إ": "ا", "أ": "ا", "ٰ": "", "ـ": "", "‌": " ", "‏": ""})
+_FOLD = str.maketrans(
+    {"ي": "ی", "ك": "ک", "ة": "ه", "ؤ": "و", "إ": "ا", "أ": "ا", "ٰ": "", "ـ": "", "‌": " ", "‏": ""}
+)
 _DIACRITICS = re.compile(r"[\u064b-\u0652\u0670]")
 _INTRO_RE = re.compile(r"من\s+([^\n،,.؛:]{1,60}?)\s+هستم")
 _SIGNATURE_MARKERS = ("با احترام", "با سپاس", "ارادتمند")
 _ROLE_WORDS = (
-    "برنامه‌نویس", "برنامه نویس", "توسعه‌دهنده", "توسعه دهنده", "مهندس",
-    "طراح", "فریلنسر", "متخصص", "مشاور", "developer", "engineer", "designer",
+    "برنامه‌نویس",
+    "برنامه نویس",
+    "توسعه‌دهنده",
+    "توسعه دهنده",
+    "مهندس",
+    "طراح",
+    "فریلنسر",
+    "متخصص",
+    "مشاور",
+    "developer",
+    "engineer",
+    "designer",
 )
 
 
@@ -135,7 +147,7 @@ def _fix_intro(text: str, profile, ident: Identity) -> str:
             replacement = f"من {ident.first_name}، {captured} هستم"
         else:  # some other name (typo / transliteration / invented): replace it
             replacement = f"من {ident.first_name} هستم"
-        return text[: match.start()] + replacement + text[match.end():]
+        return text[: match.start()] + replacement + text[match.end() :]
     if ident.first_name in opening:
         return text
     # no introduction at all: insert the canonical one after the greeting line

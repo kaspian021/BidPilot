@@ -131,7 +131,9 @@ async def _selectors_exist(page: Any, selectors: list[str]) -> str:
     return ""
 
 
-async def describe_login_page(page: Any, llm: Any, site: str, *, origin: str = "learned", hint: str = "") -> LoginLearnOutcome:
+async def describe_login_page(
+    page: Any, llm: Any, site: str, *, origin: str = "learned", hint: str = ""
+) -> LoginLearnOutcome:
     """Turn the *currently open* login page into a validated LoginPath (2 attempts)."""
     out = LoginLearnOutcome()
     if await has_captcha(page):
@@ -140,7 +142,9 @@ async def describe_login_page(page: Any, llm: Any, site: str, *, origin: str = "
     feedback = ""
     for attempt in (1, 2):
         try:
-            answer = await _ask(llm, f"{_PAGE_PROMPT}\n{('Site note: ' + hint) if hint else ''}\n{feedback}", page)
+            answer = await _ask(
+                llm, f"{_PAGE_PROMPT}\n{('Site note: ' + hint) if hint else ''}\n{feedback}", page
+            )
         except Exception as exc:  # noqa: BLE001
             out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
             return out
@@ -155,7 +159,9 @@ async def describe_login_page(page: Any, llm: Any, site: str, *, origin: str = "
             answer.setdefault("login_path", urlsplit(str(page.url)).path or "/login")
             path = parse_login_path({**answer, "origin": origin}, site=site)
             pre = [c for ph in path.phases[:1] for c in ph.pre_clicks]
-            missing = await _selectors_exist(page, [i.selector for i in path.phases[0].inputs] + [path.phases[0].submit_selector] + pre)
+            missing = await _selectors_exist(
+                page, [i.selector for i in path.phases[0].inputs] + [path.phases[0].submit_selector] + pre
+            )
             if missing:
                 raise ValueError(f"selector {missing!r} matches nothing on the page")
             out.path = path

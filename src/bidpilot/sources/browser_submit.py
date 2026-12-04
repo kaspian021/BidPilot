@@ -387,14 +387,16 @@ def _limit_result(snippet: str, daily: bool, safe_debug: dict[str, Any]) -> Subm
             "تا ریست روزانه یا ارتقای عضویت پیشنهادی ثبت نمی‌شود."
         )
     else:
-        message = (
-            f"⛔ سایت اعلام کرد اشتراک/اعتبار حساب برای ارسال پیشنهاد کافی نیست («{snippet[:140]}»)."
-        )
+        message = f"⛔ سایت اعلام کرد اشتراک/اعتبار حساب برای ارسال پیشنهاد کافی نیست («{snippet[:140]}»)."
     return SubmissionResult(
         status=SubmissionStatus.FAILED,
         message=message,
         subscription_required=True,
-        payload_debug={**safe_debug, "limit": "daily" if daily else "subscription", "site_notice": snippet[:220]},
+        payload_debug={
+            **safe_debug,
+            "limit": "daily" if daily else "subscription",
+            "site_notice": snippet[:220],
+        },
     )
 
 
@@ -465,7 +467,9 @@ async def _block_page_noise(context: Any) -> None:
 
     async def handler(route: Any) -> None:
         request = route.request
-        if request.resource_type in _NOISE_RESOURCE_TYPES or any(host in request.url for host in _TRACKER_HOSTS):
+        if request.resource_type in _NOISE_RESOURCE_TYPES or any(
+            host in request.url for host in _TRACKER_HOSTS
+        ):
             await route.abort()
         else:
             await route.continue_()
@@ -670,7 +674,12 @@ async def _submit_once(
                     try:
                         await page.wait_for_load_state(state, timeout=wait_ms)
                     except PlaywrightTimeoutError:
-                        log.debug("[BID][BROWSER-LOAD] id=%s state=%s not reached in %sms; continuing", project_id, state, wait_ms)
+                        log.debug(
+                            "[BID][BROWSER-LOAD] id=%s state=%s not reached in %sms; continuing",
+                            project_id,
+                            state,
+                            wait_ms,
+                        )
                 if navigation is not None and navigation.status >= 400:
                     return _failure(
                         f"مرورگر نتوانست صفحه پروژه را باز کند (HTTP {navigation.status}).",
@@ -697,7 +706,9 @@ async def _submit_once(
                 logged_markers = [
                     str(item).casefold() for item in (auth_cfg.get("logged_in_markers") or []) if item
                 ]
-                login_markers = [str(item).casefold() for item in (auth_cfg.get("login_markers") or []) if item]
+                login_markers = [
+                    str(item).casefold() for item in (auth_cfg.get("login_markers") or []) if item
+                ]
                 if (
                     logged_markers
                     and not any(marker in lowered for marker in logged_markers)
@@ -887,7 +898,9 @@ async def _submit_once(
                         and not str(await vd_field.evaluate("el => el.value || ''")).strip()
                     ):
                         cfg_valid = str(bid_cfg.get("valid_days") or bid_cfg.get("validDays") or "7").strip()
-                        valid_days_value = cfg_valid if cfg_valid.isdigit() and 1 <= int(cfg_valid) <= 90 else "7"
+                        valid_days_value = (
+                            cfg_valid if cfg_valid.isdigit() and 1 <= int(cfg_valid) <= 90 else "7"
+                        )
                 except Exception:  # noqa: BLE001
                     valid_days_value = None
 
@@ -1066,7 +1079,9 @@ async def _submit_once(
                             break
                         if elapsed >= 2.5 and not request_seen["value"]:
                             # Nothing left the browser: the page itself is telling us why.
-                            new_notices = [n for n in await _visible_notices(page) if n not in baseline_notices]
+                            new_notices = [
+                                n for n in await _visible_notices(page) if n not in baseline_notices
+                            ]
                             if new_notices:
                                 break
                         await asyncio.sleep(0.35)

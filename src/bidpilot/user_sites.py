@@ -123,7 +123,9 @@ def toggle_user_site(store: SettingsStore, chat_id: str | int, site: str, ent: E
         return ToggleResult(True, "added", new, site, needs_account=not site_ready(store, chat_id, site))
     if cap == 1:
         set_user_sites(store, chat_id, [site])
-        return ToggleResult(True, "switched", [site], site, needs_account=not site_ready(store, chat_id, site))
+        return ToggleResult(
+            True, "switched", [site], site, needs_account=not site_ready(store, chat_id, site)
+        )
     return ToggleResult(False, "refused_limit", current, site)
 
 

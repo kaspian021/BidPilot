@@ -19,7 +19,6 @@ shown back to the user before it is used.
 
 from __future__ import annotations
 
-import hashlib
 import io
 import logging
 import re
@@ -249,7 +248,14 @@ def html_text(html: str, *, max_chars: int = MAX_TEXT_CHARS) -> str:
     return normalise_text(soup.get_text("\n", strip=True))[:max_chars]
 
 
-async def fetch_url_text(url: str, *, timeout: float = 25.0, proxy: str = "", store: SettingsStore | None = None, chat_id: str | int | None = None) -> str:
+async def fetch_url_text(
+    url: str,
+    *,
+    timeout: float = 25.0,
+    proxy: str = "",
+    store: SettingsStore | None = None,
+    chat_id: str | int | None = None,
+) -> str:
     """Read a public page (portfolio, GitHub profile) as plain text."""
     target = normalise_url(url)
     parsed = urlparse(target)
@@ -266,6 +272,7 @@ async def fetch_url_text(url: str, *, timeout: float = 25.0, proxy: str = "", st
         if not resolved_proxy and chat_id is not None:
             try:
                 from .per_user import get_user
+
                 resolved_proxy = str(get_user(store, chat_id, "network.proxy") or "").strip()
             except Exception:
                 pass
@@ -286,15 +293,21 @@ async def fetch_url_text(url: str, *, timeout: float = 25.0, proxy: str = "", st
             response = await client.get(target)
         except httpx.HTTPError as exc:
             detail = str(exc).strip() or f"{type(exc).__name__} بدون جزئیات برای {target}"
-            raise ProfileImportError(f"لینک باز نشد: {detail}. آیا لینک عمومی است؟ اگر در ایران هستی با /proxy پروکسی (مثلاً http://127.0.0.1:10809) تنظیم کن.") from exc
+            raise ProfileImportError(
+                f"لینک باز نشد: {detail}. آیا لینک عمومی است؟ اگر در ایران هستی با /proxy پروکسی (مثلاً http://127.0.0.1:10809) تنظیم کن."
+            ) from exc
         except Exception as exc:  # pragma: no cover
             detail = str(exc).strip() or f"{type(exc).__name__} برای {target}"
             raise ProfileImportError(f"لینک باز نشد: {detail}") from exc
 
     if response.status_code >= 400:
         if response.status_code in {403, 404}:
-            raise ProfileImportError(f"صفحه با خطای HTTP {response.status_code} پاسخ داد (آدرس: {target}). لینک عمومی است؟ اگر در ایران هستی با /proxy پروکسی تنظیم کن.")
-        raise ProfileImportError(f"صفحه با خطای HTTP {response.status_code} پاسخ داد (آدرس: {target}). لینک عمومی است؟")
+            raise ProfileImportError(
+                f"صفحه با خطای HTTP {response.status_code} پاسخ داد (آدرس: {target}). لینک عمومی است؟ اگر در ایران هستی با /proxy پروکسی تنظیم کن."
+            )
+        raise ProfileImportError(
+            f"صفحه با خطای HTTP {response.status_code} پاسخ داد (آدرس: {target}). لینک عمومی است؟"
+        )
     text = html_text(response.text)
     if len(text) < 30:
         raise ProfileImportError(
@@ -408,7 +421,9 @@ async def analyse_text(
             msg = str(exc)
             # Groq retired qwen/qwen3-32b on 2026-07-17 — guide to current models
             if "model_not_found" in msg.lower() or "does not exist" in msg.lower() or "مدل یافت نشد" in msg:
-                result.warnings.append(f"تحلیل با هوش مصنوعی انجام نشد ({msg}) — این مدل منسوخ شده. با /llm مدل به‌روز مثل openai/gpt-oss-120b یا openai/gpt-oss-20b را انتخاب کن؛ از روش جایگزین استفاده شد.")
+                result.warnings.append(
+                    f"تحلیل با هوش مصنوعی انجام نشد ({msg}) — این مدل منسوخ شده. با /llm مدل به‌روز مثل openai/gpt-oss-120b یا openai/gpt-oss-20b را انتخاب کن؛ از روش جایگزین استفاده شد."
+                )
             else:
                 result.warnings.append(f"تحلیل با هوش مصنوعی انجام نشد ({msg})؛ از روش جایگزین استفاده شد.")
             payload = None
@@ -623,7 +638,9 @@ async def _provider_from_settings(store: SettingsStore) -> tuple[LLMProvider | N
     return (chain[0] if chain else None), cfg.llm
 
 
-async def _provider_for_user(store: SettingsStore, chat_id: str | int | None = None) -> tuple[LLMProvider | None, Any]:
+async def _provider_for_user(
+    store: SettingsStore, chat_id: str | int | None = None
+) -> tuple[LLMProvider | None, Any]:
     """Per-user provider — uses that user's own API key/model, never global.
 
     If chat_id is given and that user has a verified LLM config, it is used
@@ -674,7 +691,8 @@ async def import_from_pdf(
     # We still record filename for UX but not the path.
     # Old behavior wrote resume-{stamp}-{digest}.pdf to data/uploads - removed.
     if chat_id is not None:
-        from .per_user import update_user, delete_user
+        from .per_user import delete_user, update_user
+
         # Clear any old stored path if exists (cleanup)
         try:
             delete_user(store, chat_id, "profile.resume_path")
@@ -699,7 +717,9 @@ async def import_from_pdf(
     return result
 
 
-async def import_from_url(url: str, *, store: SettingsStore, kind: str | None = None, chat_id: str | int | None = None) -> ImportedProfile:
+async def import_from_url(
+    url: str, *, store: SettingsStore, kind: str | None = None, chat_id: str | int | None = None
+) -> ImportedProfile:
     target = normalise_url(url)
     resolved_kind = kind or ("github" if _GITHUB_RE.match(target) else "portfolio")
     # Pass store/chat_id so fetch can use proxy if configured
@@ -721,6 +741,7 @@ def pending_import(store: SettingsStore, chat_id: str | int | None = None) -> di
     # Per-user first
     if chat_id is not None:
         from .per_user import get_user
+
         pending = get_user(store, chat_id, PENDING_KEY)
         if isinstance(pending, dict):
             value = str(pending.get("value") or "").strip()
@@ -740,6 +761,7 @@ def pending_import(store: SettingsStore, chat_id: str | int | None = None) -> di
 def clear_pending_import(store: SettingsStore, chat_id: str | int | None = None) -> None:
     if chat_id is not None:
         from .per_user import delete_user
+
         delete_user(store, chat_id, PENDING_KEY)
     store.delete(PENDING_KEY)
 
@@ -748,6 +770,7 @@ def clear_import_error(store: SettingsStore, chat_id: str | int | None = None) -
     """A successful import (or a fresh manual entry) forgets the last failure."""
     if chat_id is not None:
         from .per_user import delete_user
+
         delete_user(store, chat_id, "profile.import_error")
     store.delete("profile.import_error")
 
@@ -767,7 +790,9 @@ async def run_pending_import(
         path = Path(pending["value"]).expanduser()
         if not path.is_file():
             raise ProfileImportError(f"فایل پیدا نشد: {path}")
-        result = await import_from_pdf(path.read_bytes(), store=store, filename=path.name, save_dir=save_dir, chat_id=chat_id)
+        result = await import_from_pdf(
+            path.read_bytes(), store=store, filename=path.name, save_dir=save_dir, chat_id=chat_id
+        )
     else:
         result = await import_from_url(pending["value"], store=store, chat_id=chat_id)
 
@@ -776,7 +801,9 @@ async def run_pending_import(
     return result
 
 
-def save_profile_fields(store: SettingsStore, fields: dict[str, Any], *, source: str, chat_id: str | int | None = None) -> dict[str, Any]:
+def save_profile_fields(
+    store: SettingsStore, fields: dict[str, Any], *, source: str, chat_id: str | int | None = None
+) -> dict[str, Any]:
     """Persist extracted fields (never clobbering a value the user typed later).
 
     When chat_id is given, fields are stored under users.{chat_id}.* so the
@@ -784,7 +811,7 @@ def save_profile_fields(store: SettingsStore, fields: dict[str, Any], *, source:
     """
     written: dict[str, Any] = {}
     if chat_id is not None:
-        from .per_user import update_user, set_user
+        from .per_user import set_user, update_user
 
         updates: dict[str, Any] = {}
         for key, value in (fields or {}).items():
@@ -796,6 +823,7 @@ def save_profile_fields(store: SettingsStore, fields: dict[str, Any], *, source:
         new_full = str(updates.get("profile.full_name") or "")
         if new_full:
             from .per_user import get_user as _gu
+
             old_sig = str(_gu(store, chat_id, "profile.signature") or "")
             if old_sig and new_full not in old_sig:
                 updates["profile.signature"] = None
@@ -825,6 +853,7 @@ def save_profile_fields(store: SettingsStore, fields: dict[str, Any], *, source:
         updates["profile.import_error"] = None  # a good import clears the last failure
         store.update(updates)
     from .config import reset_secret_cache
+
     reset_secret_cache()
     return written
 

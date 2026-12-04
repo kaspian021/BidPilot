@@ -6,8 +6,14 @@ from bidpilot.notifications.formatting import _bid_block
 def test_new_failure_messages_are_recognised():
     no_request = analyze_error("پیشنهاد ثبت نشد. سایت پس از کلیک پیام داد: «مدت کوتاه است».")
     assert no_request["category"] == "form_rejected"
-    assert analyze_error("درخواست ثبت پیشنهاد فرستاده شد ولی سایت پاسخی نداد (تایم‌اوت شبکه).")["category"] == "timeout"
-    assert analyze_error("sqlite3.OperationalError: table bids has no column named user_chat_id")["category"] == "local_db"
+    assert (
+        analyze_error("درخواست ثبت پیشنهاد فرستاده شد ولی سایت پاسخی نداد (تایم‌اوت شبکه).")["category"]
+        == "timeout"
+    )
+    assert (
+        analyze_error("sqlite3.OperationalError: table bids has no column named user_chat_id")["category"]
+        == "local_db"
+    )
 
 
 def test_failed_bid_message_in_telegram_carries_cause_and_action():
@@ -29,7 +35,9 @@ def test_ai_analysis_stored_on_the_result_is_preferred():
     result = SubmissionResult(
         status=SubmissionStatus.FAILED,
         message="چیزی عجیب",
-        payload_debug={"analysis": {"category": "llm_analyzed", "title": "سایت فرم را نپذیرفت", "action": "دستی بفرست"}},
+        payload_debug={
+            "analysis": {"category": "llm_analyzed", "title": "سایت فرم را نپذیرفت", "action": "دستی بفرست"}
+        },
     )
     block = _bid_block(BidPlan(project=project, amount=1, result=result))
     assert "سایت فرم را نپذیرفت" in block and "دستی بفرست" in block

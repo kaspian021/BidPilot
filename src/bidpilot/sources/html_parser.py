@@ -1817,7 +1817,10 @@ _SUBSCRIPTION_PATTERNS = (
     re.compile(r"سقف\s*ارسال|محدودیت\s*(?:روزانه|ارسال)|ظرفیت\s*ارسال", re.IGNORECASE),
     re.compile(r"امکان\s*ارسال\s*پیشنهاد\s*ندارید|مجاز\s*به\s*ارسال\s*نیست", re.IGNORECASE),
     re.compile(r"برای\s*ارسال\s*پیشنهاد\s*بیشتر|برای\s*ادامه\s*اشتراک", re.IGNORECASE),
-    re.compile(r"روزانه\s*فقط\s*(?:یک|1|۱)|روزی\s*(?:یک|1|۱)\s*پیشنهاد|تعداد\s*پیشنهاد\s*روزانه|حد\s*نصاب\s*روزانه", re.IGNORECASE),
+    re.compile(
+        r"روزانه\s*فقط\s*(?:یک|1|۱)|روزی\s*(?:یک|1|۱)\s*پیشنهاد|تعداد\s*پیشنهاد\s*روزانه|حد\s*نصاب\s*روزانه",
+        re.IGNORECASE,
+    ),
     re.compile(r"حساب\s*(?:ویژه|کاربری).*?(?:به پایان|منقضی|تمام)|نیاز\s*به\s*خرید\s*اشتراک", re.IGNORECASE),
     re.compile(r"subscription\s*(?:expired|required)|daily\s*limit|insufficient\s*credit", re.IGNORECASE),
 )
@@ -1834,7 +1837,9 @@ _SUBSCRIPTION_PATTERNS = _SUBSCRIPTION_PATTERNS + (_DAILY_QUOTA_SENTENCE,)
 #: wording such as "خرید اشتراک" lives in menus, so only explicit "you are out" sentences count.
 _STRICT_LIMIT_PATTERNS = (
     _DAILY_QUOTA_SENTENCE,
-    re.compile(r"اشتراک\s*(?:شما)?\s*(?:به\s*)?(?:پایان|اتمام|منقضی|تمام)\s*(?:رسیده|شده|یافته)?", re.IGNORECASE),
+    re.compile(
+        r"اشتراک\s*(?:شما)?\s*(?:به\s*)?(?:پایان|اتمام|منقضی|تمام)\s*(?:رسیده|شده|یافته)?", re.IGNORECASE
+    ),
     re.compile(r"سقف\s*ارسال\s*(?:روزانه)?\s*(?:پر|تمام|به\s*پایان)", re.IGNORECASE),
     re.compile(r"امکان\s*ارسال\s*پیشنهاد\s*ندارید|مجاز\s*به\s*ارسال\s*نیست", re.IGNORECASE),
     re.compile(r"روزانه\s*فقط\s*(?:یک|1|۱)|روزی\s*(?:یک|1|۱)\s*پیشنهاد", re.IGNORECASE),

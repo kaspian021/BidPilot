@@ -7,7 +7,10 @@ from bidpilot.sitepath.store import PlaybookStore
 def good(**over):
     data = {
         "site": "ponisha",
-        "steps": [{"op": "click", "selector": "a.send-proposal"}, {"op": "wait_visible", "selector": "form#bid"}],
+        "steps": [
+            {"op": "click", "selector": "a.send-proposal"},
+            {"op": "wait_visible", "selector": "form#bid"},
+        ],
         "fields": {
             "amount": {"selector": "input[name=amount]"},
             "days": {"selector": "input[name=days]"},
@@ -56,7 +59,8 @@ def test_store_versions_stats_rollback_and_cap(tmp_path):
     assert store.record("ponisha", 2, True) == 0
     assert store.rollback("ponisha") == 1 and store.active("ponisha")[0] == 1
     assert store.can_relearn("ponisha", 2)
-    store.mark_relearn("ponisha"); store.mark_relearn("ponisha")
+    store.mark_relearn("ponisha")
+    store.mark_relearn("ponisha")
     assert not store.can_relearn("ponisha", 2)
     assert store.sites() == ["ponisha"]
 
@@ -72,8 +76,18 @@ def test_login_manager_saves_only_proven_paths_and_relearns_broken_ones(tmp_path
     from bidpilot.sitepath.login_schema import parse_login_path
 
     def path(sel):
-        return parse_login_path({"login_path": "/login", "phases": [{"inputs": [
-            {"kind": "identifier", "label": "نام کاربری", "selector": sel}], "submit_selector": "#go"}]}, site="s")
+        return parse_login_path(
+            {
+                "login_path": "/login",
+                "phases": [
+                    {
+                        "inputs": [{"kind": "identifier", "label": "نام کاربری", "selector": sel}],
+                        "submit_selector": "#go",
+                    }
+                ],
+            },
+            site="s",
+        )
 
     mgr = LoginPathManager(PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path))
 

@@ -29,12 +29,12 @@ import logging
 import re
 import time
 from collections import deque
-
-from .. import obs
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+
+from .. import obs
 
 log = logging.getLogger(__name__)
 
@@ -280,7 +280,9 @@ class LLMClient:
         started = time.monotonic()
         fields = {"model": self.model, "prompt_chars": len(system) + len(user)}
         try:
-            response = await self._complete(system, user, max_tokens=max_tokens, response_format=response_format)
+            response = await self._complete(
+                system, user, max_tokens=max_tokens, response_format=response_format
+            )
         except Exception as exc:
             obs.event(
                 "llm_call",
@@ -414,7 +416,12 @@ class LLMClient:
                 return result
             except (httpx.HTTPError, LLMError, ValueError) as exc:
                 last_error = exc
-                if isinstance(exc, EmptyCompletionError) and exc.truncated and wants < 3_200 and not escalated:
+                if (
+                    isinstance(exc, EmptyCompletionError)
+                    and exc.truncated
+                    and wants < 3_200
+                    and not escalated
+                ):
                     escalated = True
                     # a reasoning model ate the output budget: give it room and go
                     # again — this is not a network retry, so it has its own counter
@@ -444,7 +451,9 @@ class LLMClient:
                     if time.monotonic() - started + sleep_for > self.total_timeout:
                         break
                     log.warning(
-                        "LLM call failed (%s); retrying in %.1fs", str(exc).strip() or type(exc).__name__, sleep_for
+                        "LLM call failed (%s); retrying in %.1fs",
+                        str(exc).strip() or type(exc).__name__,
+                        sleep_for,
                     )
                     await asyncio.sleep(sleep_for)
                     attempt += 1

@@ -10,9 +10,10 @@ import json
 import os
 import tempfile
 import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .schema import Playbook, PlaybookError, parse_playbook
 
@@ -118,7 +119,9 @@ class PlaybookStore:
             if activate:
                 data["active"] = next_version
             # keep the active one, its parent, and the newest few
-            keep = {data.get("active")} | {e.get("previous") for e in data["versions"] if e.get("version") == data.get("active")}
+            keep = {data.get("active")} | {
+                e.get("previous") for e in data["versions"] if e.get("version") == data.get("active")
+            }
             ordered = sorted(data["versions"], key=lambda e: e["version"])
             while len(ordered) > _KEEP_VERSIONS:
                 victim = next((e for e in ordered if e["version"] not in keep), None)

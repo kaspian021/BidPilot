@@ -1,7 +1,12 @@
 import pytest
 
 from bidpilot.config import AppConfig, get_secrets
-from bidpilot.site_registry import SiteAnalysis, SiteRegistryStore, reset_site_registry_cache, validate_site_url
+from bidpilot.site_registry import (
+    SiteAnalysis,
+    SiteRegistryStore,
+    reset_site_registry_cache,
+    validate_site_url,
+)
 from bidpilot.sources import available_sources, create_source, get_source_class
 
 

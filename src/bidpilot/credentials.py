@@ -198,7 +198,9 @@ def site_credentials(
             )
         if not is_owner_chat(store, chat):
             # never borrow somebody else's login: report "no account yet"
-            return SiteCredentials(site=site, method=method_default if method_default in METHODS else "cookie")
+            return SiteCredentials(
+                site=site, method=method_default if method_default in METHODS else "cookie"
+            )
     prefix = f"credentials.{site}"
 
     method = _clean(store.get(f"{prefix}.method")) or method_default
@@ -324,9 +326,7 @@ def invalidate_credentials_verification(
         )
 
 
-def discard_unverified_password(
-    store: SettingsStore, site: str, *, chat_id: str | int | None = None
-) -> bool:
+def discard_unverified_password(store: SettingsStore, site: str, *, chat_id: str | int | None = None) -> bool:
     """Drop a password whose login test failed (username is kept for a retry).
 
     Implements "we only *store* the password once we have proved it works":
@@ -363,7 +363,11 @@ def save_verified_site_credentials(
     elif chat_id is not None and str(chat_id).strip():
         # owner: keep the per-user copy when one exists, else the global account
         per = f"users.{str(chat_id).strip()}.credentials.{site}"
-        prefix = per if any(store.get(f"{per}.{f}") for f in ("method", "cookie", "username")) else f"credentials.{site}"
+        prefix = (
+            per
+            if any(store.get(f"{per}.{f}") for f in ("method", "cookie", "username"))
+            else f"credentials.{site}"
+        )
     else:
         prefix = f"credentials.{site}"
     updates: dict[str, Any] = {}
@@ -374,7 +378,9 @@ def save_verified_site_credentials(
             updates[f"{prefix}.{key}"] = values[key]
     updates[f"{prefix}.verified"] = True
     updates[f"{prefix}.verified_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    updates[f"{prefix}.verified_method"] = method or values.get("method") or store.get(f"{prefix}.method") or "credentials"
+    updates[f"{prefix}.verified_method"] = (
+        method or values.get("method") or store.get(f"{prefix}.method") or "credentials"
+    )
     store.update(updates)
 
 

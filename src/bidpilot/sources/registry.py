@@ -60,7 +60,6 @@ def _load_custom() -> None:
     _load_builtin()
     try:
         from ..site_registry import get_site_registry
-
         from .html_market import HtmlMarketSource
 
         for record in get_site_registry().approved():

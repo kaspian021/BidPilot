@@ -96,7 +96,9 @@ def build_prompts(
         max_chars=config.max_chars,
     )
     if hide_price:
-        system += "\n- قیمت را در متن ذکر نکن — فقط روی توانایی و راه‌حل تمرکز کن. قیمت جداگانه در فرم وارد می‌شود."
+        system += (
+            "\n- قیمت را در متن ذکر نکن — فقط روی توانایی و راه‌حل تمرکز کن. قیمت جداگانه در فرم وارد می‌شود."
+        )
     # The user's own voice always beats the generic profile tone.
     effective_tone = (config.tone or profile.tone or "حرفه‌ای، صمیمی، بدون اغراق").strip()
     style = (config.style_instructions or "").strip()

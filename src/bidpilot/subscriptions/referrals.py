@@ -22,13 +22,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import timedelta, timezone, datetime
+from datetime import timedelta
 
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import UserAccountRow, ReferralRow, utcnow
-from .plans import get_plan
+from .models import ReferralRow, UserAccountRow, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +71,9 @@ class ReferralManager:
         code = generate_referral_code(str(chat_id))
         # Handle rare collision by appending 1 char
         for attempt in range(3):
-            stmt = select(UserAccountRow).where(UserAccountRow.referral_code == code, UserAccountRow.telegram_chat_id != str(chat_id))
+            stmt = select(UserAccountRow).where(
+                UserAccountRow.referral_code == code, UserAccountRow.telegram_chat_id != str(chat_id)
+            )
             exists = (await self.session.execute(stmt)).scalars().first()
             if not exists:
                 break
@@ -107,12 +108,18 @@ class ReferralManager:
         if invitee_user and getattr(invitee_user, "referred_by", None):
             return False
         # duplicate referral row?
-        dup = (await self.session.execute(select(ReferralRow).where(ReferralRow.invitee_chat_id == invitee))).scalars().first()
+        dup = (
+            (await self.session.execute(select(ReferralRow).where(ReferralRow.invitee_chat_id == invitee)))
+            .scalars()
+            .first()
+        )
         if dup:
             return False
         # create user for invitee if missing (so referred_by persists)
         if not invitee_user:
-            invitee_user = UserAccountRow(telegram_chat_id=invitee, plan_id="free", referral_code=generate_referral_code(invitee))
+            invitee_user = UserAccountRow(
+                telegram_chat_id=invitee, plan_id="free", referral_code=generate_referral_code(invitee)
+            )
             self.session.add(invitee_user)
             await self.session.flush()
         invitee_user.referred_by = str(inviter.telegram_chat_id)
@@ -131,7 +138,9 @@ class ReferralManager:
     async def mark_setup_complete(self, chat_id: str | int) -> list[dict]:
         """When invitee finishes setup (profile+market), mark referral qualified and grant rewards."""
         invitee = str(chat_id)
-        stmt = select(ReferralRow).where(ReferralRow.invitee_chat_id == invitee, ReferralRow.status == "pending")
+        stmt = select(ReferralRow).where(
+            ReferralRow.invitee_chat_id == invitee, ReferralRow.status == "pending"
+        )
         row = (await self.session.execute(stmt)).scalars().first()
         if not row:
             return []
@@ -154,7 +163,9 @@ class ReferralManager:
         clear "your friend finished setup" message to the inviter.
         """
         invitee = str(chat_id)
-        stmt = select(ReferralRow).where(ReferralRow.invitee_chat_id == invitee, ReferralRow.status == "pending")
+        stmt = select(ReferralRow).where(
+            ReferralRow.invitee_chat_id == invitee, ReferralRow.status == "pending"
+        )
         row = (await self.session.execute(stmt)).scalars().first()
         if not row:
             return None
@@ -178,7 +189,9 @@ class ReferralManager:
             return []
         # grant bonus days to inviter
         inviter_id = row.inviter_chat_id
-        granted = await self._grant_days(inviter_id, plan_id, PURCHASE_BONUS_DAYS, f"دعوت موفق: خرید {plan_id} توسط دوست")
+        granted = await self._grant_days(
+            inviter_id, plan_id, PURCHASE_BONUS_DAYS, f"دعوت موفق: خرید {plan_id} توسط دوست"
+        )
         # also count as milestone progress (purchases also qualify)
         if row.status == "pending":
             row.status = "qualified"
@@ -191,7 +204,11 @@ class ReferralManager:
     async def check_and_grant_milestones(self, inviter_chat_id: str) -> list[dict]:
         """Count qualified invites and grant unclaimed milestones."""
         cid = str(inviter_chat_id)
-        cnt_stmt = select(func.count()).select_from(ReferralRow).where(ReferralRow.inviter_chat_id == cid, ReferralRow.status.in_(["qualified", "purchased"]))
+        cnt_stmt = (
+            select(func.count())
+            .select_from(ReferralRow)
+            .where(ReferralRow.inviter_chat_id == cid, ReferralRow.status.in_(["qualified", "purchased"]))
+        )
         total = int((await self.session.execute(cnt_stmt)).scalar_one())
         # find milestones not yet granted
         # We'll track granted milestones via a simple tableless: check if user already had that many days?
@@ -202,6 +219,7 @@ class ReferralManager:
         granted_list: list[int] = []
         try:
             import json
+
             raw = getattr(user, "granted_milestones", None) or "[]"
             granted_list = json.loads(raw) if isinstance(raw, str) else list(raw)
         except Exception:
@@ -215,6 +233,7 @@ class ReferralManager:
                 new_grants.append(m)
         if new_grants:
             import json
+
             user.granted_milestones = json.dumps(granted_list, ensure_ascii=False)
             await self.session.flush()
         return new_grants
@@ -224,7 +243,6 @@ class ReferralManager:
         user = await self._get_user(str(chat_id))
         if not user:
             return []
-        from datetime import timezone
         now = utcnow()
         # decide target plan: if user's current plan is lower rank than reward, upgrade
         rank = {"free": 0, "starter": 1, "pro": 2, "elite": 3}
@@ -245,14 +263,33 @@ class ReferralManager:
 
     async def stats(self, chat_id: str | int) -> dict:
         cid = str(chat_id)
-        total_q = select(func.count()).select_from(ReferralRow).where(ReferralRow.inviter_chat_id == cid, ReferralRow.status.in_(["qualified", "purchased"]))
-        total_pend = select(func.count()).select_from(ReferralRow).where(ReferralRow.inviter_chat_id == cid, ReferralRow.status == "pending")
+        total_q = (
+            select(func.count())
+            .select_from(ReferralRow)
+            .where(ReferralRow.inviter_chat_id == cid, ReferralRow.status.in_(["qualified", "purchased"]))
+        )
+        total_pend = (
+            select(func.count())
+            .select_from(ReferralRow)
+            .where(ReferralRow.inviter_chat_id == cid, ReferralRow.status == "pending")
+        )
         total = int((await self.session.execute(total_q)).scalar_one())
         pending = int((await self.session.execute(total_pend)).scalar_one())
         # next milestone
         nxt = next((m for m in MILESTONES if total < m["count"]), None)
         # recent invites
-        recent = (await self.session.execute(select(ReferralRow).where(ReferralRow.inviter_chat_id == cid).order_by(ReferralRow.created_at.desc()).limit(5))).scalars().all()
+        recent = (
+            (
+                await self.session.execute(
+                    select(ReferralRow)
+                    .where(ReferralRow.inviter_chat_id == cid)
+                    .order_by(ReferralRow.created_at.desc())
+                    .limit(5)
+                )
+            )
+            .scalars()
+            .all()
+        )
         code, link = await self.invite_link(cid)
         return {
             "total_qualified": total,

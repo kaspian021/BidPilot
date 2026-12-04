@@ -164,7 +164,9 @@ class Automation:
         ent = await resolve_entitlements(cfg.database_url, chat_id)
         kept, paused = ent.allowed_sites(user_sites(self.store, chat_id))
         if paused:
-            log.info("[AUTOMATION][PLAN-SITES] chat=%s plan=%s paused_by_plan=%s", chat_id, ent.plan_id, paused)
+            log.info(
+                "[AUTOMATION][PLAN-SITES] chat=%s plan=%s paused_by_plan=%s", chat_id, ent.plan_id, paused
+            )
         return kept, ent
 
     async def start(self, chat_id: str | int | None = None) -> tuple[bool, str]:
@@ -277,7 +279,9 @@ class Automation:
                 "با ارتقا (/plans) یا دعوت دوستان (/invite) خودکار شروع می‌شود."
             )
         month = "نامحدود" if ent.monthly_unlimited else str(ent.per_month)
-        lines.append(f"📊 پلن «{ent.plan_title}»: {ent.per_hour} پیشنهاد در ساعت · {ent.per_day} در روز · {month} در ماه")
+        lines.append(
+            f"📊 پلن «{ent.plan_title}»: {ent.per_hour} پیشنهاد در ساعت · {ent.per_day} در روز · {month} در ماه"
+        )
         return "\n".join(lines)
 
     async def _run_scheduler(self) -> None:
@@ -368,7 +372,9 @@ class Automation:
             lines.append("🌐 سایت‌ها: " + "، ".join(self._label(n) for n in sites))
         ent = getattr(app, "_last_entitlements", None) or self._ent
         if ent is not None:
-            lines.append(f"{ent.plan_badge} پلن «{ent.plan_title}» · {ent.per_hour} در ساعت · {ent.max_sites} سایت همزمان")
+            lines.append(
+                f"{ent.plan_badge} پلن «{ent.plan_title}» · {ent.per_hour} در ساعت · {ent.max_sites} سایت همزمان"
+            )
         lines.append(
             f"🔎 {summary.fetched} پروژه | 📨 {summary.submitted} ارسال | 🧪 {summary.dry_run} آزمایشی"
         )

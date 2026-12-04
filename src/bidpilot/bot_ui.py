@@ -16,7 +16,7 @@ from __future__ import annotations
 import html
 from datetime import datetime
 
-from .subscriptions.plans import Plan, all_plans, get_plan
+from .subscriptions.plans import Plan, all_plans
 
 BRAND = "BidPilot"
 TAGLINE = "دستیار هوشمند پیشنهاددهی فریلنسرها"
@@ -42,11 +42,14 @@ ICON = {
     "gem": "💠",
 }
 
+
 def esc(s: str) -> str:
     return html.escape(s or "")
 
+
 def hr() -> str:
     return "───────────────"
+
 
 def progress_bar(done: int, total: int, width: int = 10) -> str:
     if total <= 0:
@@ -58,6 +61,7 @@ def progress_bar(done: int, total: int, width: int = 10) -> str:
     pct = int(ratio * 100)
     return f"{bar}  {pct}٪"
 
+
 def badge_for_plan(plan: Plan) -> str:
     # High-quality colorful badges — consistent palette
     mp = {
@@ -68,8 +72,10 @@ def badge_for_plan(plan: Plan) -> str:
     }
     return mp.get(plan.id, "⭐") if not plan.badge else plan.badge
 
+
 def price_per_day_fa(plan: Plan) -> str:
     return plan.price_per_day.replace("تومان/روز", "هزار تومان / روز")
+
 
 def svg_note() -> str:
     return (
@@ -77,10 +83,15 @@ def svg_note() -> str:
         "برای هدر گرافیکی، از بنر PNG (ساخته‌شده از SVG) به صورت عکس با کپشن استفاده می‌کنیم."
     )
 
+
 # ── main menu ──────────────────────────────────────────────────────
 def main_menu_text(first_name: str | None = None, plan_title: str | None = None) -> str:
     name = esc(first_name) if first_name else "همراه عزیز"
-    plan_line = f"پلن فعال شما: <b>{esc(plan_title)}</b>" if plan_title else "حساب شما آماده است — از همین‌جا شروع کنید"
+    plan_line = (
+        f"پلن فعال شما: <b>{esc(plan_title)}</b>"
+        if plan_title
+        else "حساب شما آماده است — از همین‌جا شروع کنید"
+    )
     return (
         f"<b>{BRAND}</b> — <i>{esc(TAGLINE)}</i>\n"
         f"{hr()}\n"
@@ -96,6 +107,7 @@ def main_menu_text(first_name: str | None = None, plan_title: str | None = None)
         f"• <b>پلن‌ها</b> — وقتی آماده رشد بودید\n"
         f"\n<i>بدون .env، بدون پیچیدگی — همه‌چیز امن در همین تلگرام.</i>"
     )
+
 
 def main_menu_keyboard(is_live: bool = False) -> dict:
     live_label = "⏸ توقف رصد" if is_live else "⏸ توقف"
@@ -123,6 +135,7 @@ def main_menu_keyboard(is_live: bool = False) -> dict:
         ]
     }
 
+
 def status_card(status_text: str, plan: Plan | None = None, usage: dict | None = None) -> str:
     header = f"<b>📊 داشبورد</b> — <i>{BRAND}</i>\n{hr()}\n"
     plan_box = ""
@@ -140,6 +153,7 @@ def status_card(status_text: str, plan: Plan | None = None, usage: dict | None =
             )
         plan_box += f"{hr()}\n"
     return header + plan_box + status_text + f"\n\n<i>{FOOTER}</i>"
+
 
 def profile_intro_text(step: str = "1/2", stage: str = "پروفایل و نمونه‌کار") -> str:
     return (
@@ -163,9 +177,10 @@ def profile_intro_text(step: str = "1/2", stage: str = "پروفایل و نمو
         f"<i>حریم خصوصی: فایل شما فقط برای ساختن پروفایل خوانده می‌شود.</i>"
     )
 
+
 def plans_overview_text() -> str:
     lines = [
-        f"<b>پلن‌ها</b> — <i>هر کاربر، حساب و سقف مستقل</i>",
+        "<b>پلن‌ها</b> — <i>هر کاربر، حساب و سقف مستقل</i>",
         f"<i>{esc(TAGLINE)}</i>",
         hr(),
         "",
@@ -187,8 +202,9 @@ def plans_overview_text() -> str:
         feats = " · ".join(esc(f) for f in plan.features[:3])
         lines.append(f"  {feats}\n")
     lines.append(f"{hr()}")
-    lines.append("پلن رایگان برای آشنایی عالی‌ست؛ وقتی حجم گرفت، ارتقا یک‌لمسه است.\n" f"<i>{FOOTER}</i>")
+    lines.append(f"پلن رایگان برای آشنایی عالی‌ست؛ وقتی حجم گرفت، ارتقا یک‌لمسه است.\n<i>{FOOTER}</i>")
     return "\n".join(lines)
+
 
 def plans_keyboard() -> dict:
     rows = []
@@ -201,6 +217,7 @@ def plans_keyboard() -> dict:
     rows.append([{"text": "🧾 پرداخت‌های من", "callback_data": "payments:history"}])
     rows.append([{"text": "↩️ بازگشت به منو", "callback_data": "cmd:home"}])
     return {"inline_keyboard": rows}
+
 
 def plan_detail_text(plan: Plan) -> str:
     header = (
@@ -227,6 +244,7 @@ def plan_detail_text(plan: Plan) -> str:
         )
     return header + limits + "\n" + feats + note + f"\n\n<i>{FOOTER}</i>"
 
+
 def plan_detail_keyboard(plan: Plan) -> dict:
     if plan.is_free():
         return {
@@ -238,15 +256,22 @@ def plan_detail_keyboard(plan: Plan) -> dict:
         }
     return {
         "inline_keyboard": [
-            [{"text": f"💳 پرداخت {plan.formatted_price} — انتخاب درگاه امن", "callback_data": f"pay_pick:{plan.id}"}],
+            [
+                {
+                    "text": f"💳 پرداخت {plan.formatted_price} — انتخاب درگاه امن",
+                    "callback_data": f"pay_pick:{plan.id}",
+                }
+            ],
             [{"text": "🎁 یا با دعوت دوستان رایگان بگیرید", "callback_data": "cmd:invite"}],
             [{"text": "📋 مقایسه پلن‌ها", "callback_data": "plans:compare"}],
             [{"text": "↩️ بازگشت", "callback_data": "cmd:plans"}],
         ]
     }
 
+
 def gateway_picker_text(plan: Plan) -> str:
-    from .subscriptions.gateways import GATEWAYS_META, GATEWAY_ORDER
+    from .subscriptions.gateways import GATEWAY_ORDER, GATEWAYS_META
+
     lines = [
         f"<b>پرداخت امن</b> — <i>{esc(plan.title)} · {esc(plan.formatted_price)}</i>",
         f"<i>{plan.period_days} روزه · {esc(price_per_day_fa(plan))}</i>",
@@ -261,12 +286,16 @@ def gateway_picker_text(plan: Plan) -> str:
         lines.append(f"<b>{esc(m.label_fa)}</b> — <i>{esc(m.label)}</i>")
         lines.append(f"  {esc(m.description)}")
         lines.append(f"  <i>احراز: {level} · {esc(m.website)}</i>\n")
-    lines.append(f"<i>پیشنهاد ما برای شروع بی‌دردسر: <b>زیبال</b> — احراز فقط با موبایل و شبا، فعال‌سازی زیر ۲ ساعت.</i>")
+    lines.append(
+        "<i>پیشنهاد ما برای شروع بی‌دردسر: <b>زیبال</b> — احراز فقط با موبایل و شبا، فعال‌سازی زیر ۲ ساعت.</i>"
+    )
     lines.append(f"{hr()}\n<i>{FOOTER} · پرداخت‌ها با رمزنگاری شاپرک محافظت می‌شوند</i>")
     return "\n".join(lines)
 
+
 def gateway_picker_keyboard(plan_id: str) -> dict:
-    from .subscriptions.gateways import GATEWAYS_META, GATEWAY_ORDER
+    from .subscriptions.gateways import GATEWAY_ORDER, GATEWAYS_META
+
     rows = []
     for gid in GATEWAY_ORDER:
         m = GATEWAYS_META[gid]
@@ -275,15 +304,22 @@ def gateway_picker_keyboard(plan_id: str) -> dict:
     rows.append([{"text": "↩️ بازگشت", "callback_data": f"plan:{plan_id}"}])
     return {"inline_keyboard": rows}
 
+
 def compare_table_text() -> str:
-    lines = [f"<b>مقایسه پلن‌ها</b> — <i>ظرفیت به زبان ساده</i>", hr(), ""]
+    lines = ["<b>مقایسه پلن‌ها</b> — <i>ظرفیت به زبان ساده</i>", hr(), ""]
     header = "ویژگی" + "".join(f"  |  {esc(p.title)}" for p in all_plans())
     lines.append(f"<pre>{header}</pre>")
     lines.append(hr())
     rows = [
         ("در ساعت", [str(p.limits.max_bids_per_hour) for p in all_plans()]),
         ("در روز", [str(p.limits.max_bids_per_day) for p in all_plans()]),
-        ("در ماه", [str(p.limits.max_bids_per_month if p.limits.max_bids_per_month < 999999 else "∞") for p in all_plans()]),
+        (
+            "در ماه",
+            [
+                str(p.limits.max_bids_per_month if p.limits.max_bids_per_month < 999999 else "∞")
+                for p in all_plans()
+            ],
+        ),
         ("سایت همزمان", [str(p.limits.max_active_sites) for p in all_plans()]),
         ("پروژه در هر دور", [str(p.limits.max_projects_per_poll) for p in all_plans()]),
         ("فاصله ایمن", [f"{p.limits.min_seconds_between_bids} ثانیه" for p in all_plans()]),
@@ -294,22 +330,26 @@ def compare_table_text() -> str:
     lines.append(f"\n<i>برای خرید، روی نام هر پلن بزنید — پرداخت با درگاه امن شاپرک.</i>\n<i>{FOOTER}</i>")
     return "\n".join(lines)
 
+
 def payment_created_text(plan: Plan, payment_url: str, authority: str, gateway: str = "zarinpal") -> str:
     from .subscriptions.gateways import GATEWAYS_META
+
     g = GATEWAYS_META.get(gateway, GATEWAYS_META["zarinpal"])
     return (
         f"<b>پرداخت · {esc(plan.title)}</b> — <i>{esc(plan.formatted_price)}</i>\n"
         f"{hr()}\n"
         f"لینک پرداخت امن شما با <b>{esc(g.label_fa)}</b> ساخته شد.\n"
         f"پرداخت را تکمیل کنید و سپس <b>بررسی پرداخت</b> را بزنید تا پلن فوراً فعال شود.\n\n"
-        f"🔗 <a href=\"{payment_url}\">{esc(payment_url)}</a>\n"
+        f'🔗 <a href="{payment_url}">{esc(payment_url)}</a>\n'
         f"کد پیگیری: <code>{esc(authority)}</code>\n"
         f"درگاه: {esc(g.label_fa)} · {esc(g.kyc_level)}\n\n"
         f"<i>هنوز حساب درگاه ندارید؟ این لینک شبیه‌سازی‌شده است تا پیش از فعال‌سازی، تجربه کامل را ببینید.</i>"
     )
 
+
 def payment_keyboard(authority: str, payment_url: str, gateway: str = "zarinpal") -> dict:
     from .subscriptions.gateways import GATEWAYS_META
+
     g = GATEWAYS_META.get(gateway, GATEWAYS_META["zarinpal"])
     return {
         "inline_keyboard": [
@@ -320,8 +360,11 @@ def payment_keyboard(authority: str, payment_url: str, gateway: str = "zarinpal"
         ]
     }
 
+
 def payment_verified_text(plan: Plan, ref_id: str, expires: datetime | None) -> str:
-    exp_line = f"\nاعتبار تا · <b>{expires.strftime('%Y/%m/%d %H:%M') if expires else '—'}</b>" if expires else ""
+    exp_line = (
+        f"\nاعتبار تا · <b>{expires.strftime('%Y/%m/%d %H:%M') if expires else '—'}</b>" if expires else ""
+    )
     return (
         f"<b>پرداخت تایید شد ✨</b>\n"
         f"{hr()}\n"
@@ -332,6 +375,7 @@ def payment_verified_text(plan: Plan, ref_id: str, expires: datetime | None) -> 
         f"• {plan.limits.max_bids_per_day} در روز\n\n"
         f"<i>سپاس از اعتمادتان — {FOOTER}</i>"
     )
+
 
 def referral_card(
     code: str,
@@ -344,30 +388,35 @@ def referral_card(
     milestones: list[dict] | None = None,
 ) -> str:
     from .subscriptions.referrals import MILESTONES as _MS
+
     ms = milestones or _MS
     lines = [
-        f"<b>🎁 باشگاه دعوت</b> — <i>دوستانتان را بیاورید، پلن هدیه بگیرید</i>",
+        "<b>🎁 باشگاه دعوت</b> — <i>دوستانتان را بیاورید، پلن هدیه بگیرید</i>",
         hr(),
-        f"هر دوستی که با لینک شما بیاید و اتصال به پارس‌کدرز را کامل کند، برای شما <b>روز هدیه</b> می‌سازد.\n"
-        f"بدون خرید، بدون قرعه‌کشی — کاملاً شفاف.",
+        "هر دوستی که با لینک شما بیاید و اتصال به پارس‌کدرز را کامل کند، برای شما <b>روز هدیه</b> می‌سازد.\n"
+        "بدون خرید، بدون قرعه‌کشی — کاملاً شفاف.",
         f"{hr()}",
-        f"<b>لینک اختصاصی شما</b>",
+        "<b>لینک اختصاصی شما</b>",
         f"<code>{esc(link)}</code>",
         f"<i>کد: {esc(code)} · @{esc(bot_username or 'BidPilotIranbot')}</i>",
         "",
-        f"<b>پیشرفت شما</b>",
+        "<b>پیشرفت شما</b>",
         f"تاییدشده: <b>{total_qualified}</b> · در انتظار تکمیل: {pending}",
     ]
     if next_milestone:
         need = next_milestone["count"] - total_qualified
         bar = progress_bar(total_qualified, next_milestone["count"])
-        lines.append(f"هدف بعدی: {next_milestone['emoji']} <b>{esc(next_milestone['title'])}</b> — {need} نفر دیگر مانده")
+        lines.append(
+            f"هدف بعدی: {next_milestone['emoji']} <b>{esc(next_milestone['title'])}</b> — {need} نفر دیگر مانده"
+        )
         lines.append(f"{bar}  {total_qualified} / {next_milestone['count']}")
     else:
         if total_qualified >= (ms[-1]["count"] if ms else 20):
-            lines.append(f"تمام سطوح تکمیل شد ✨ هر خرید دوست = +۷ روز هدیه، بدون سقف.")
+            lines.append("تمام سطوح تکمیل شد ✨ هر خرید دوست = +۷ روز هدیه، بدون سقف.")
         else:
-            lines.append(progress_bar(total_qualified, ms[-1]["count"]) + f"  {total_qualified} / {ms[-1]['count']}")
+            lines.append(
+                progress_bar(total_qualified, ms[-1]["count"]) + f"  {total_qualified} / {ms[-1]['count']}"
+            )
     lines.append("")
     lines.append("<b>سطوح هدیه</b>")
     for m in ms:
@@ -375,25 +424,33 @@ def referral_card(
         lines.append(f"{done} {m['emoji']} {m['count']} نفر → {esc(m['title'])}")
     lines.append(f"{hr()}")
     lines.append(
-        f"<i>نکته: اگر دوست دعوت‌شده پلن پولی بخرد، شما <b>+۷ روز از همان پلن</b> هدیه می‌گیرید — "
-        f"این پاداش جدای سطوح بالاست.</i>"
+        "<i>نکته: اگر دوست دعوت‌شده پلن پولی بخرد، شما <b>+۷ روز از همان پلن</b> هدیه می‌گیرید — "
+        "این پاداش جدای سطوح بالاست.</i>"
     )
     if recent:
         lines.append("")
         lines.append("<b>دعوت‌های اخیر</b>")
         for r in recent[:5]:
-            st_icon = {"pending": "○", "qualified": "✅", "purchased": "💎"}.get(getattr(r, "status", ""), "•")
+            st_icon = {"pending": "○", "qualified": "✅", "purchased": "💎"}.get(
+                getattr(r, "status", ""), "•"
+            )
             uname = esc(getattr(r, "invitee_username", "") or getattr(r, "invitee_chat_id", "") or "—")
             if uname.isdigit() and len(uname) > 4:
                 uname = uname[:3] + "···" + uname[-2:]
-            status_fa = {"pending": "در انتظار", "qualified": "تاییدشده", "purchased": "خرید کرده"}.get(getattr(r, "status", ""), getattr(r, "status", ""))
+            status_fa = {"pending": "در انتظار", "qualified": "تاییدشده", "purchased": "خرید کرده"}.get(
+                getattr(r, "status", ""), getattr(r, "status", "")
+            )
             lines.append(f"{st_icon} {uname} — <i>{esc(status_fa)}</i>")
     lines.append(f"\n{hr()}\n<i>{FOOTER}</i>")
     return "\n".join(lines)
 
+
 def referral_keyboard(link: str, code: str) -> dict:
     import urllib.parse
-    share_text = urllib.parse.quote(f"من با BidPilot پیشنهادهای فریلنسری رو خودکار می‌فرستم — تو هم بیا و پلن رایگان بگیر:\n{link}")
+
+    share_text = urllib.parse.quote(
+        f"من با BidPilot پیشنهادهای فریلنسری رو خودکار می‌فرستم — تو هم بیا و پلن رایگان بگیر:\n{link}"
+    )
     tg_share = f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={share_text}"
     return {
         "inline_keyboard": [
@@ -404,6 +461,7 @@ def referral_keyboard(link: str, code: str) -> dict:
             [{"text": "↩️ منو", "callback_data": "cmd:home"}],
         ]
     }
+
 
 def help_text() -> str:
     return (
@@ -429,10 +487,12 @@ def help_text() -> str:
         f"<i>{SUPPORT}</i>"
     )
 
+
 def welcome_back_text(name: str | None, plan_title: str | None = None) -> str:
     n = f" {esc(name)}" if name else ""
     p = f" · <b>{esc(plan_title)}</b>" if plan_title else ""
     return f"خوش برگشتید{n} ✨{p}\n<i>{FOOTER}</i>\n\nمنوی اصلی آماده است — از دکمه‌های زیر ادامه دهید."
+
 
 def error_text(title: str, detail: str = "", hint: str = "") -> str:
     parts = [f"<b>{esc(title)}</b>", hr()]

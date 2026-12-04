@@ -3962,10 +3962,10 @@ class BotService:
                 chat_id, "✅ پروفایل ذخیره شد.\nحالا تنظیمات تکمیلی (سایت، لحن، قیمت‌گذاری) را انجام می‌دهیم."
             )
             try:
-                from .onboarding import user_marketplace_questions, user_style_questions
+                from .onboarding import marketplace_login_site_questions, user_style_questions
 
                 qs = []
-                qs.extend(user_marketplace_questions(self.store, chat_id))
+                qs.extend(marketplace_login_site_questions(self.store, chat_id))
                 qs.extend(user_style_questions(self.store, chat_id))
                 qs.extend(user_pricing_questions(self.store, chat_id))
                 await self.send(
@@ -3982,13 +3982,18 @@ class BotService:
             return
         if flow.name == "user_market_style_pricing":
             await self.send(chat_id, "✅ تنظیمات تکمیلی ذخیره شد.")
-            if await self._maybe_smart_login(chat_id):
-                return
-            # this flow also collected the marketplace account, so it owes the
-            # same proof as /market: test the login, keep the password only
-            # when the test passes (verified + encrypted), discard it otherwise
-            if not await self._post_setup(chat_id):
+            from .per_user import get_user
+
+            site = str(
+                get_user(self.store, chat_id, "marketplace.login_site")
+                or get_user(self.store, chat_id, "marketplace.name")
+                or ""
+            ).strip().lower()
+            if not site:
+                await self.send(chat_id, "⚠️ سایت انتخاب نشده؛ برای اتصال سایت /market را بزن.")
                 await self._show_dashboard(chat_id)
+                return
+            await self._connect_marketplace_site(chat_id, site)
             return
         if flow.mark_complete:
             mark_setup_complete(self.store, complete=not missing_steps(self.store, include_recommended=False))
@@ -4060,6 +4065,11 @@ class BotService:
             entitlements = await self._entitlements(chat_id)
             selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
             set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
+            from .credentials import site_credentials
+
+            existing = site_credentials(site, self.store, chat_id=chat_id)
+            if existing.verified_ready and await self._post_setup(chat_id, site=site):
+                return
             await self._start_smart_login(chat_id, site)
             return
         if flow.name == "market_login_cookie":
@@ -4070,7 +4080,8 @@ class BotService:
             for field in ("verified", "verified_at", "verified_method"):
                 set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
             await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
-            await self._post_setup(chat_id, site=site)
+            if not await self._post_setup(chat_id, site=site):
+                await self._start_smart_login(chat_id, site)
             return
         if flow.name == "market":
             if await self._maybe_smart_login(chat_id):
@@ -4280,6 +4291,24 @@ class BotService:
             await self.send(chat_id, f"⚠️ بررسی سایت انجام نشد: {escape(str(exc)[:300])}")
 
     # ---------------------------------------------------- AI-guided site login
+    async def _connect_marketplace_site(self, chat_id: str, site: str) -> bool:
+        """Select one marketplace and reuse this user's proven session where possible."""
+        from .credentials import site_credentials
+        from .user_sites import set_user_sites, user_sites
+
+        site = str(site).strip().lower()
+        if site == "mock":
+            await self.send(chat_id, "✅ سایت آزمایشی به حساب کاربری نیاز ندارد.")
+            return True
+        entitlements = await self._entitlements(chat_id)
+        selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
+        set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
+        existing = site_credentials(site, self.store, chat_id=chat_id)
+        if existing.verified_ready and await self._post_setup(chat_id, site=site):
+            return True
+        await self._start_smart_login(chat_id, site)
+        return True
+
     async def _maybe_smart_login(self, chat_id: str) -> bool:
         """Start the site-specific login wizard when the selected site's method is auto."""
         from .per_user import get_user

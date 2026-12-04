@@ -1545,9 +1545,13 @@ def logs_cmd(
     elif mode == "errors":
         bad = [r for r in rows if r.get("level") in ("ERROR", "CRITICAL", "WARNING")]
         for r in bad[-lines:]:
-            typer.echo(f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or r.get('error') or r.get('reason') or ''} {r.get('ctx') or ''}")
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or r.get('error') or r.get('reason') or ''} {r.get('ctx') or ''}"
+            )
     elif mode == "tail":
         for r in rows[-lines:]:
-            typer.echo(f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or ''} {r.get('ctx') or ''}")
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or ''} {r.get('ctx') or ''}"
+            )
     else:
         typer.echo(build_digest(rows))

@@ -48,8 +48,15 @@ def make(script, known=False):
         deleted.append(mid)
 
     session = FakeSession(script)
-    wiz = LoginWizard(site="s", label="سایت", base_url="https://x.test", login_url="https://x.test/login",
-                      manager=FakeManager(session, known), send=send, delete_message=delete)
+    wiz = LoginWizard(
+        site="s",
+        label="سایت",
+        base_url="https://x.test",
+        login_url="https://x.test/login",
+        manager=FakeManager(session, known),
+        send=send,
+        delete_message=delete,
+    )
     return wiz, session, sent, deleted
 
 
@@ -58,11 +65,13 @@ def run(coro):
 
 
 def test_password_login_with_one_wrong_attempt_and_secret_deletion():
-    wiz, session, sent, deleted = make([
-        LoginOutcome("need_input", inputs=[ID, PW], user_note="با رمز وارد می‌شویم"),
-        LoginOutcome("bad_login", message="رمز اشتباه است"),
-        LoginOutcome("ok", cookie_header="sess=1"),
-    ])
+    wiz, session, sent, deleted = make(
+        [
+            LoginOutcome("need_input", inputs=[ID, PW], user_note="با رمز وارد می‌شویم"),
+            LoginOutcome("bad_login", message="رمز اشتباه است"),
+            LoginOutcome("ok", cookie_header="sess=1"),
+        ]
+    )
 
     async def go():
         assert await wiz.start() is None
@@ -81,11 +90,13 @@ def test_password_login_with_one_wrong_attempt_and_secret_deletion():
 
 
 def test_sms_two_step_flow_asks_for_the_code_second():
-    wiz, session, sent, deleted = make([
-        LoginOutcome("need_input", inputs=[ID], user_note="کد پیامک می‌شود"),
-        LoginOutcome("need_input", inputs=[OTP]),
-        LoginOutcome("ok", cookie_header="sess=2"),
-    ])
+    wiz, session, sent, deleted = make(
+        [
+            LoginOutcome("need_input", inputs=[ID], user_note="کد پیامک می‌شود"),
+            LoginOutcome("need_input", inputs=[OTP]),
+            LoginOutcome("ok", cookie_header="sess=2"),
+        ]
+    )
 
     async def go():
         await wiz.start()

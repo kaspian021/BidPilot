@@ -44,13 +44,14 @@ def _fernet(key: bytes):
         from cryptography.fernet import Fernet, InvalidToken  # noqa: F401
     except ImportError as exc:  # pragma: no cover - dependency is declared
         raise VaultError(
-            "بسته‌ی cryptography نصب نیست؛ ذخیره‌ی امن رمزها ممکن نیست. "
-            "نصب: pip install cryptography"
+            "بسته‌ی cryptography نصب نیست؛ ذخیره‌ی امن رمزها ممکن نیست. نصب: pip install cryptography"
         ) from exc
     try:
         return Fernet(key)
     except Exception as exc:
-        raise VaultError("کلید رمزنگاری خزانه معتبر نیست (BIDPILOT_VAULT_KEY یا فایل .vault.key را بررسی کن).") from exc
+        raise VaultError(
+            "کلید رمزنگاری خزانه معتبر نیست (BIDPILOT_VAULT_KEY یا فایل .vault.key را بررسی کن)."
+        ) from exc
 
 
 def key_file_path(settings_path: str | Path | None) -> Path:
@@ -125,7 +126,7 @@ def decrypt_text(value: str, settings_path: str | Path | None = None) -> str:
     from cryptography.fernet import InvalidToken
 
     try:
-        plain = _fernet(load_or_create_key(settings_path)).decrypt(value[len(PREFIX):].encode("ascii"))
+        plain = _fernet(load_or_create_key(settings_path)).decrypt(value[len(PREFIX) :].encode("ascii"))
     except InvalidToken as exc:
         raise VaultError(
             "رمزگشایی یکی از مقادیر محرمانه ناموفق بود؛ کلید خزانه (.vault.key یا "

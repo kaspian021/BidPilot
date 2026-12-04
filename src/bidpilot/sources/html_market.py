@@ -771,7 +771,9 @@ class HtmlMarketSource(Source):
         if state is True:
             log.info("[BID] %s:%s — قبلاً پیشنهاد داده‌ایم ✓", self.name, project.external_id)
         else:
-            log.debug("[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome)
+            log.debug(
+                "[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome
+            )
         return state
 
     # --------------------------------------------------------- detail pages
@@ -1029,7 +1031,9 @@ class HtmlMarketSource(Source):
         from ..sitepath import get_manager
 
         detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
-        page_url = urljoin(self.base_url, detail_path.format(external_id=project.external_id, url=project.url))
+        page_url = urljoin(
+            self.base_url, detail_path.format(external_id=project.external_id, url=project.url)
+        )
         try:
             if not self.credentials_present():
                 await self.login()
@@ -1220,7 +1224,10 @@ class HtmlMarketSource(Source):
                             proposal_text=proposal.text,
                             amount=amount,
                             delivery_days=delivery_days,
-                            bid_cfg={**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
+                            bid_cfg={
+                                **bid_cfg,
+                                "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on()),
+                            },
                             auth_cfg=self.settings.get("auth") or {},
                         )
                     message = (

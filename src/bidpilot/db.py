@@ -176,6 +176,7 @@ class Database:
                     cursor.execute("PRAGMA busy_timeout=30000")
                 finally:
                     cursor.close()
+
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False, class_=AsyncSession)
 
     @staticmethod

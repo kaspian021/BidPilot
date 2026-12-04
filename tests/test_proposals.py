@@ -340,7 +340,9 @@ def test_sanitize_llm_text_strips_markdown_and_leaked_reasoning():
 
 
 def test_template_with_a_very_long_title_still_fits_a_tight_limit():
-    project = make_project().model_copy(update={"title": "طراحی، توسعه و پیاده‌سازی وب‌سایت اختصاصی و وب‌اپلیکیشن یکپارچه " * 3})
+    project = make_project().model_copy(
+        update={"title": "طراحی، توسعه و پیاده‌سازی وب‌سایت اختصاصی و وب‌اپلیکیشن یکپارچه " * 3}
+    )
     generator = ProposalGenerator(make_config(max_chars=700))
     proposal = generator.generate_from_template(project, 1_000_000, 14)
     assert len(proposal.text) <= generator.settings.max_chars

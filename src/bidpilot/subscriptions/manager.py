@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .gateways import PaymentRequest as GatewayPaymentRequest
 from .models import PaymentRow, SubscriptionRecord, UserAccountRow, utcnow
-from .plans import PLANS, Plan, all_plans, get_plan
-from .gateways import PaymentRequest as GatewayPaymentRequest, get_gateway
-from .zarinpal import PaymentRequest, ZarinpalClient, ZarinpalConfig  # keep alias for compat
+from .plans import Plan, get_plan
+from .zarinpal import ZarinpalClient, ZarinpalConfig  # keep alias for compat
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +36,9 @@ class SubscriptionManager:
 
     # ---- user accounts ----
 
-    async def get_or_create_user(self, chat_id: str | int, *, username: str | None = None, first_name: str | None = None) -> UserAccountRow:
+    async def get_or_create_user(
+        self, chat_id: str | int, *, username: str | None = None, first_name: str | None = None
+    ) -> UserAccountRow:
         cid = str(chat_id)
         stmt = select(UserAccountRow).where(UserAccountRow.telegram_chat_id == cid)
         row = (await self.session.execute(stmt)).scalars().first()
@@ -106,11 +107,19 @@ class SubscriptionManager:
 
     # ---- plans / purchase ----
 
-    async def create_payment(self, chat_id: str | int, plan_id: str, *, mobile: str | None = None, email: str | None = None, gateway: str = "zibal") -> tuple[PaymentRow, str]:
+    async def create_payment(
+        self,
+        chat_id: str | int,
+        plan_id: str,
+        *,
+        mobile: str | None = None,
+        email: str | None = None,
+        gateway: str = "zibal",
+    ) -> tuple[PaymentRow, str]:
         plan = get_plan(plan_id)
         if plan.is_free():
             raise ValueError("پلن رایگان نیاز به پرداخت ندارد")
-        user = await self.get_or_create_user(chat_id)
+        await self.get_or_create_user(chat_id)
         payment = PaymentRow(
             user_chat_id=str(chat_id),
             plan_id=plan.id,
@@ -157,7 +166,9 @@ class SubscriptionManager:
         result = await gw.create(req)
         if not result.ok:
             payment.status = "failed"
-            payment.zarinpal_response = json.dumps({"error": result.message, "code": result.code}, ensure_ascii=False)
+            payment.zarinpal_response = json.dumps(
+                {"error": result.message, "code": result.code}, ensure_ascii=False
+            )
             await self.session.flush()
             raise RuntimeError(result.message)
         if str(result.authority or "").startswith(SIMULATED_PREFIX) and not self.allow_simulated:
@@ -170,7 +181,9 @@ class SubscriptionManager:
             )
         payment.authority = result.authority
         payment.status = "sent"
-        payment.zarinpal_response = json.dumps({"authority": result.authority, "payment_url": result.payment_url}, ensure_ascii=False)
+        payment.zarinpal_response = json.dumps(
+            {"authority": result.authority, "payment_url": result.payment_url}, ensure_ascii=False
+        )
         await self.session.flush()
         return payment, result.payment_url or ""
 
@@ -181,7 +194,12 @@ class SubscriptionManager:
             raise ValueError("Authority پیدا نشد — شاید پرداخت از جای دیگری بوده")
         if payment.status == "verified":
             # already verified
-            sub_stmt = select(SubscriptionRecord).where(SubscriptionRecord.user_chat_id == payment.user_chat_id).order_by(SubscriptionRecord.id.desc()).limit(1)
+            sub_stmt = (
+                select(SubscriptionRecord)
+                .where(SubscriptionRecord.user_chat_id == payment.user_chat_id)
+                .order_by(SubscriptionRecord.id.desc())
+                .limit(1)
+            )
             sub = (await self.session.execute(sub_stmt)).scalars().first()
             return payment, sub
 
@@ -206,7 +224,9 @@ class SubscriptionManager:
         verify = await client.verify(authority, payment.amount_toman)
         if not verify.ok:
             payment.status = "failed"
-            payment.zarinpal_response = json.dumps({"verify_code": verify.code, "message": verify.message}, ensure_ascii=False)
+            payment.zarinpal_response = json.dumps(
+                {"verify_code": verify.code, "message": verify.message}, ensure_ascii=False
+            )
             await self.session.flush()
             raise RuntimeError(verify.message)
 
@@ -214,7 +234,15 @@ class SubscriptionManager:
         payment.status = "verified"
         payment.ref_id = verify.ref_id
         payment.verified_at = utcnow()
-        payment.zarinpal_response = json.dumps({"ref_id": verify.ref_id, "code": verify.code, "message": verify.message, "card_pan": verify.card_pan}, ensure_ascii=False)
+        payment.zarinpal_response = json.dumps(
+            {
+                "ref_id": verify.ref_id,
+                "code": verify.code,
+                "message": verify.message,
+                "card_pan": verify.card_pan,
+            },
+            ensure_ascii=False,
+        )
         await self.session.flush()
 
         # activate subscription
@@ -241,17 +269,23 @@ class SubscriptionManager:
         )
         self.session.add(sub)
         await self.session.flush()
-        log.info("Activated %s for %s until %s (ref %s)", plan.id, payment.user_chat_id, expires, verify.ref_id)
+        log.info(
+            "Activated %s for %s until %s (ref %s)", plan.id, payment.user_chat_id, expires, verify.ref_id
+        )
         return payment, sub
 
     async def list_payments(self, chat_id: str | int, limit: int = 10) -> list[PaymentRow]:
-        stmt = select(PaymentRow).where(PaymentRow.user_chat_id == str(chat_id)).order_by(PaymentRow.id.desc()).limit(limit)
+        stmt = (
+            select(PaymentRow)
+            .where(PaymentRow.user_chat_id == str(chat_id))
+            .order_by(PaymentRow.id.desc())
+            .limit(limit)
+        )
         return list((await self.session.execute(stmt)).scalars())
 
     async def usage_stats(self, chat_id: str | int) -> dict:
         user, plan = await self.effective_plan(chat_id)
         # monthly bids count
-        from ..repositories import Repository
         # We can count via direct query on BidRow filtered by chat? But BidRow has no chat_id yet.
         # For now count global bids per user is not tracked per chat; we estimate 0
         # TODO: add BidRow.user_chat_id column in next migration

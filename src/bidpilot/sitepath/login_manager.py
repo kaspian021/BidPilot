@@ -49,7 +49,15 @@ class LoginPathManager:
         if path is not None:
             login_url = urljoin(base_url, path.login_path)
         return (
-            LoginSession(site=site, base_url=base_url, login_url=login_url, path=path, llm=llm, user_agent=user_agent, hint=hint),
+            LoginSession(
+                site=site,
+                base_url=base_url,
+                login_url=login_url,
+                path=path,
+                llm=llm,
+                user_agent=user_agent,
+                hint=hint,
+            ),
             active[0] if active else None,
         )
 
@@ -60,7 +68,9 @@ class LoginPathManager:
                 relearn = self.store.active(site) is not None  # a stored path that kept failing
                 if relearn:
                     self.store.mark_relearn(site)
-                new = self.store.save_new(site, outcome.path.model_copy(update={"origin": "relearned" if relearn else "learned"}))
+                new = self.store.save_new(
+                    site, outcome.path.model_copy(update={"origin": "relearned" if relearn else "learned"})
+                )
                 self.store.record(site, new, True)
                 obs.event("login_path_saved", site=site, version=new, method=outcome.path.method)
             else:
@@ -89,8 +99,10 @@ def site_login_target(site: str) -> tuple[str, str]:
 
     cls = get_source_class(site)
     defaults = getattr(cls, "default_settings", None)
-    settings = defaults if isinstance(defaults, dict) else load_yaml_settings(
-        getattr(cls, "config_file", Path("config.yaml"))
+    settings = (
+        defaults
+        if isinstance(defaults, dict)
+        else load_yaml_settings(getattr(cls, "config_file", Path("config.yaml")))
     )
     base_url = str(settings.get("base_url") or getattr(cls, "default_base_url", "") or "").rstrip("/")
     auth = settings.get("auth") or {}

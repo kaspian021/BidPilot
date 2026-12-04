@@ -18,7 +18,9 @@ from .obs import EVENTS_FILE
 DIGEST_FILE = Path("data/logs/digest.md")
 
 
-def read_events(path: Path | None = None, *, limit: int = 20000, last_run_only: bool = False) -> list[dict[str, Any]]:
+def read_events(
+    path: Path | None = None, *, limit: int = 20000, last_run_only: bool = False
+) -> list[dict[str, Any]]:
     path = path or EVENTS_FILE
     files = [Path(f"{path}.{i}") for i in (3, 2, 1)] + [path]
     rows: list[dict[str, Any]] = []
@@ -77,7 +79,13 @@ def build_digest(rows: list[dict[str, Any]], *, max_items: int = 12) -> str:
             for k in ("fetched", "new", "submitted", "dry_run", "skipped", "failed"):
                 per_source[src][k] += int(c.get(k) or 0)
     if per_source:
-        out += ["", "## خلاصه‌ی منابع", "", "| منبع | دریافت | جدید | ارسال‌شده | آزمایشی | ردشده | ناموفق |", "|---|---|---|---|---|---|---|"]
+        out += [
+            "",
+            "## خلاصه‌ی منابع",
+            "",
+            "| منبع | دریافت | جدید | ارسال‌شده | آزمایشی | ردشده | ناموفق |",
+            "|---|---|---|---|---|---|---|",
+        ]
         for src, c in per_source.items():
             out.append(
                 f"| {src} | {c['fetched']} | {c['new']} | {c['submitted']} | {c['dry_run']} | {c['skipped']} | {c['failed']} |"
@@ -87,8 +95,15 @@ def build_digest(rows: list[dict[str, Any]], *, max_items: int = 12) -> str:
     bids = [r for r in rows if r.get("event") == "bid_result"]
     if bids:
         by_status = Counter(str(b.get("status")) for b in bids)
-        out += ["", "## نتیجه‌ی ارسال پیشنهادها", "", ", ".join(f"{k}={v}" for k, v in by_status.most_common())]
-        reasons = Counter(signature(b.get("message", "")) for b in bids if str(b.get("status")) != "submitted")
+        out += [
+            "",
+            "## نتیجه‌ی ارسال پیشنهادها",
+            "",
+            ", ".join(f"{k}={v}" for k, v in by_status.most_common()),
+        ]
+        reasons = Counter(
+            signature(b.get("message", "")) for b in bids if str(b.get("status")) != "submitted"
+        )
         if reasons:
             out += ["", "علت‌های ناموفق (پرتکرارترین):"]
             for msg, n in reasons.most_common(max_items):
@@ -101,7 +116,11 @@ def build_digest(rows: list[dict[str, Any]], *, max_items: int = 12) -> str:
         out += [f"- {n}× {why}" for why, n in skips.most_common(max_items)]
 
     # --- problems
-    problems = [r for r in rows if r.get("level") in ("ERROR", "CRITICAL") or r.get("event") in ("loop_stall", "crash")]
+    problems = [
+        r
+        for r in rows
+        if r.get("level") in ("ERROR", "CRITICAL") or r.get("event") in ("loop_stall", "crash")
+    ]
     if problems:
         groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for p in problems:
@@ -109,9 +128,11 @@ def build_digest(rows: list[dict[str, Any]], *, max_items: int = 12) -> str:
             groups[f"{p.get('event')}: {signature(body)}"].append(p)
         out += ["", "## مشکل‌ها (گروه‌بندی‌شده)", ""]
         for key, items in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:max_items]:
-            first, last = items[0], items[-1]
+            last = items[-1]
             ctx = last.get("ctx") or {}
-            where = " ".join(f"{k}={v}" for k, v in ctx.items() if k in ("source", "project", "stage", "cycle"))
+            where = " ".join(
+                f"{k}={v}" for k, v in ctx.items() if k in ("source", "project", "stage", "cycle")
+            )
             out.append(f"- **{len(items)}×** {key}  \n  آخرین بار: `{last.get('ts')}` {where}")
             detail = last.get("trace") or last.get("stack") or last.get("exc")
             if detail:
@@ -123,12 +144,22 @@ def build_digest(rows: list[dict[str, Any]], *, max_items: int = 12) -> str:
         if r.get("event") == "span" and r.get("ms") is not None:
             spans[str(r.get("span"))].append(int(r["ms"]))
     if spans:
-        out += ["", "## زمان مراحل (ms)", "", "| مرحله | تعداد | میانگین | p95 | بیشینه | ناموفق |", "|---|---|---|---|---|---|"]
-        failed = Counter(str(r.get("span")) for r in rows if r.get("event") == "span" and r.get("ok") is False)
+        out += [
+            "",
+            "## زمان مراحل (ms)",
+            "",
+            "| مرحله | تعداد | میانگین | p95 | بیشینه | ناموفق |",
+            "|---|---|---|---|---|---|",
+        ]
+        failed = Counter(
+            str(r.get("span")) for r in rows if r.get("event") == "span" and r.get("ok") is False
+        )
         for name, vals in sorted(spans.items(), key=lambda kv: -sum(kv[1]))[:max_items]:
             vals.sort()
             p95 = vals[min(len(vals) - 1, int(len(vals) * 0.95))]
-            out.append(f"| {name} | {len(vals)} | {sum(vals) // len(vals)} | {p95} | {vals[-1]} | {failed.get(name, 0)} |")
+            out.append(
+                f"| {name} | {len(vals)} | {sum(vals) // len(vals)} | {p95} | {vals[-1]} | {failed.get(name, 0)} |"
+            )
 
     # --- LLM
     llm = [r for r in rows if r.get("event") == "llm_call"]
@@ -144,7 +175,12 @@ def build_digest(rows: list[dict[str, Any]], *, max_items: int = 12) -> str:
 
     stalls = [r for r in rows if r.get("event") == "loop_stall"]
     if stalls:
-        out += ["", "## بلاک‌شدن event loop", "", f"- {len(stalls)} بار؛ بیشترین: {max(float(s.get('blocked_seconds') or 0) for s in stalls):.1f}s"]
+        out += [
+            "",
+            "## بلاک‌شدن event loop",
+            "",
+            f"- {len(stalls)} بار؛ بیشترین: {max(float(s.get('blocked_seconds') or 0) for s in stalls):.1f}s",
+        ]
 
     out.append("")
     return "\n".join(out)

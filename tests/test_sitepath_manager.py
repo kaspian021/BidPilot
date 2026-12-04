@@ -1,7 +1,5 @@
 import asyncio
 
-import pytest
-
 from bidpilot.models import SubmissionResult, SubmissionStatus
 from bidpilot.sitepath.learner import LearnOutcome
 from bidpilot.sitepath.manager import SitePathManager
@@ -10,17 +8,25 @@ from bidpilot.sitepath.store import PlaybookStore
 
 
 def pb(sel="#go"):
-    return parse_playbook({
-        "site": "s", "steps": [],
-        "fields": {"amount": {"selector": "#a"}, "description": {"selector": "#d", "kind": "textarea"}},
-        "submit_selector": sel, "success": {"text_contains": ["ok"]},
-    })
+    return parse_playbook(
+        {
+            "site": "s",
+            "steps": [],
+            "fields": {"amount": {"selector": "#a"}, "description": {"selector": "#d", "kind": "textarea"}},
+            "submit_selector": sel,
+            "success": {"text_contains": ["ok"]},
+        }
+    )
 
 
 def res(ok=False, *, path=False, **kw):
     debug = {"path_problem": path, **kw.pop("debug", {})}
-    return SubmissionResult(status=SubmissionStatus.SUBMITTED if ok else SubmissionStatus.FAILED,
-                            message=kw.pop("message", "x"), payload_debug=debug, **kw)
+    return SubmissionResult(
+        status=SubmissionStatus.SUBMITTED if ok else SubmissionStatus.FAILED,
+        message=kw.pop("message", "x"),
+        payload_debug=debug,
+        **kw,
+    )
 
 
 class Harness:
@@ -42,7 +48,10 @@ class Harness:
         async def legacy():
             self.legacy_calls += 1
             return legacy_result or res(False, message="فرم HTML ارسال پیشنهاد شناسایی نشد")
-        return await self.mgr.submit(site="s", legacy=legacy, llm_factory=lambda: llm, run_kwargs={}, learn_kwargs={})
+
+        return await self.mgr.submit(
+            site="s", legacy=legacy, llm_factory=lambda: llm, run_kwargs={}, learn_kwargs={}
+        )
 
 
 def test_builtin_success_never_calls_ai(tmp_path):
@@ -112,5 +121,6 @@ def test_site_messages_do_not_count_against_the_path(tmp_path):
 
 def test_failed_learning_has_cooldown(tmp_path):
     h = Harness(tmp_path, [], [LearnOutcome(reason="not_found_in_rounds")])
-    asyncio.run(h.bid()); asyncio.run(h.bid())
+    asyncio.run(h.bid())
+    asyncio.run(h.bid())
     assert h.learn_calls == 1

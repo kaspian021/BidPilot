@@ -40,7 +40,9 @@ async def test_successful_password_login_is_verified_and_kept_encrypted(tmp_path
     save_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw-secret")
 
     async def fake_check(*args, **kwargs):
-        return SiteCheck("parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="credentials", projects=3)
+        return SiteCheck(
+            "parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="credentials", projects=3
+        )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
     await service._post_setup("777")
@@ -79,7 +81,9 @@ async def test_step3_onboarding_finish_also_tests_the_login(tmp_path, monkeypatc
 
     async def fake_check(*args, **kwargs):
         calls.append(kwargs)
-        return SiteCheck("parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="credentials", projects=3)
+        return SiteCheck(
+            "parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="credentials", projects=3
+        )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
     await service._finish_flow("777", Flow(name="user_market_style_pricing"))

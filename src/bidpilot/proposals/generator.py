@@ -103,7 +103,6 @@ def looks_like_refusal(text: str) -> bool:
     return any(marker.casefold().replace("‌", " ") in folded for marker in REFUSAL_MARKERS)
 
 
-
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
@@ -265,7 +264,9 @@ class ProposalGenerator:
                     self.last_llm_error = "برای هوش مصنوعی کلید یا مدلی تنظیم نشده است."
             else:
                 try:
-                    return await self._generate_with_llm(project, amount, delivery_days, hide_price=hide_price)
+                    return await self._generate_with_llm(
+                        project, amount, delivery_days, hide_price=hide_price
+                    )
                 except LLMError as exc:
                     log.warning("LLM generation failed (%s); falling back", exc)
                     self.last_llm_error = str(exc)
@@ -273,7 +274,9 @@ class ProposalGenerator:
                         raise ProposalError(f"تولید پیشنهاد با LLM ناموفق بود: {exc}") from exc
         return self.generate_from_template(project, amount, delivery_days, hide_price=hide_price)
 
-    async def _generate_with_llm(self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False) -> Proposal:
+    async def _generate_with_llm(
+        self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False
+    ) -> Proposal:
         """Try the free providers in order; the first valid text wins."""
         system, user = build_prompts(
             project,
@@ -327,11 +330,17 @@ class ProposalGenerator:
                         report_trimmed = validate_proposal(text, self.settings, amount)
                         if not any("خیلی بلند" in i for i in report_trimmed.issues):
                             pass
-            report = validate_proposal(text, self.settings, amount, hide_price=hide_price, profile=self.profile)
+            report = validate_proposal(
+                text, self.settings, amount, hide_price=hide_price, profile=self.profile
+            )
             if not report.ok and len(text) < 60:
                 # Garbage (a stray word, leaked reasoning): a repair call on a slow free model
                 # costs a minute and rarely works. Go straight to the next provider.
-                log.info("Provider %s returned an unusable %d-char answer; trying the next one", provider.id, len(text))
+                log.info(
+                    "Provider %s returned an unusable %d-char answer; trying the next one",
+                    provider.id,
+                    len(text),
+                )
                 failures.append(f"{provider.id}: پاسخ نامعتبر/خیلی کوتاه ({len(text)} نویسه)")
                 continue
             if not report.ok:
@@ -344,13 +353,17 @@ class ProposalGenerator:
                     repair = REPAIR_PROMPT.format(issues="؛ ".join(report.issues), text=text)
                     fixed = await self._complete_proposal(client, system, repair)
                     fixed_text = enforce_identity(sanitize_llm_text(fixed.text), self.profile)
-                    if validate_proposal(fixed_text, self.settings, amount, hide_price=hide_price, profile=self.profile).ok:
+                    if validate_proposal(
+                        fixed_text, self.settings, amount, hide_price=hide_price, profile=self.profile
+                    ).ok:
                         text = fixed_text
                         response = fixed
                 except LLMError as exc:
                     log.warning("Repair pass failed (%s): %s", provider.id, exc)
 
-            final_report = validate_proposal(text, self.settings, amount, hide_price=hide_price, profile=self.profile)
+            final_report = validate_proposal(
+                text, self.settings, amount, hide_price=hide_price, profile=self.profile
+            )
             if final_report.ok:
                 return Proposal(
                     text=text,
@@ -385,7 +398,9 @@ class ProposalGenerator:
             except TypeError:  # a minimal client (tests, older wrappers) has no such kwarg
                 return await client.complete(system, user)
 
-    def generate_from_template(self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False) -> Proposal:
+    def generate_from_template(
+        self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False
+    ) -> Proposal:
         """Render the longest template that fits ``proposal.max_chars``.
 
         The price sentence and the signature are *never* cut: they are what makes
@@ -446,17 +461,35 @@ class ProposalGenerator:
             short_title = short_title[:39].rstrip() + "…"
         tight_text = self._tidy(
             self._env.get_template("compact_fa.j2").render(
-                **{**context, "project": project.model_copy(update={"title": short_title}), "first_solution": "تحویل مرحله‌ای با بازبینی در هر مرحله"}
+                **{
+                    **context,
+                    "project": project.model_copy(update={"title": short_title}),
+                    "first_solution": "تحویل مرحله‌ای با بازبینی در هر مرحله",
+                }
             )
         )
         for candidate in (full_text, *self._bullet_trimmed(full_text, limit), compact_text, tight_text):
             if not candidate or len(candidate) > limit:
                 continue
-            if validate_proposal(candidate, self.settings, amount, strict_length=False, hide_price=hide_price, profile=self.profile).ok:
+            if validate_proposal(
+                candidate,
+                self.settings,
+                amount,
+                strict_length=False,
+                hide_price=hide_price,
+                profile=self.profile,
+            ).ok:
                 return Proposal(text=candidate, generated_by="template", latency_ms=0)
 
         compact_text = tight_text if len(tight_text) < len(compact_text) else compact_text
-        report = validate_proposal(compact_text, self.settings, amount, strict_length=False, hide_price=hide_price, profile=self.profile)
+        report = validate_proposal(
+            compact_text,
+            self.settings,
+            amount,
+            strict_length=False,
+            hide_price=hide_price,
+            profile=self.profile,
+        )
         if not report.ok:
             raise ProposalError("قالب پیشنهاد معتبر نیست: " + "؛ ".join(report.issues))
         raise ProposalError(

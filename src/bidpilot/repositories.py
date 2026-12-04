@@ -105,7 +105,9 @@ class Repository:
         return list((await self.session.execute(stmt)).scalars())
 
     # -------------------------------------------------------------------- bids
-    async def save_bid(self, project_row_id: int, plan: BidPlan, *, user_chat_id: str | None = None) -> BidRow:
+    async def save_bid(
+        self, project_row_id: int, plan: BidPlan, *, user_chat_id: str | None = None
+    ) -> BidRow:
         result = plan.result
         row = BidRow(
             project_id=project_row_id,
@@ -138,7 +140,11 @@ class Repository:
             await self.session.flush()
 
     async def bids_since(
-        self, since: datetime, status: str | None = SubmissionStatus.SUBMITTED.value, *, user_chat_id: str | None = None
+        self,
+        since: datetime,
+        status: str | None = SubmissionStatus.SUBMITTED.value,
+        *,
+        user_chat_id: str | None = None,
     ) -> int:
         stmt = select(func.count()).select_from(BidRow).where(BidRow.created_at >= since)
         if status:
@@ -147,7 +153,9 @@ class Repository:
             stmt = stmt.where(BidRow.user_chat_id == str(user_chat_id))
         return int((await self.session.execute(stmt)).scalar_one())
 
-    async def last_bid_at(self, user_chat_id: str | None = None, source: str | None = None) -> datetime | None:
+    async def last_bid_at(
+        self, user_chat_id: str | None = None, source: str | None = None
+    ) -> datetime | None:
         stmt = select(func.max(BidRow.created_at)).where(BidRow.status == SubmissionStatus.SUBMITTED.value)
         if user_chat_id is not None:
             stmt = stmt.where(BidRow.user_chat_id == str(user_chat_id))
@@ -164,7 +172,9 @@ class Repository:
             stmt = stmt.where(BidRow.user_chat_id == str(user_chat_id))
         return _aware((await self.session.execute(stmt)).scalar_one_or_none())
 
-    async def bids_by_source_since(self, since: datetime, *, user_chat_id: str | None = None) -> dict[str, int]:
+    async def bids_by_source_since(
+        self, since: datetime, *, user_chat_id: str | None = None
+    ) -> dict[str, int]:
         stmt = (
             select(BidRow.source, func.count())
             .where(BidRow.created_at >= since, BidRow.status == SubmissionStatus.SUBMITTED.value)

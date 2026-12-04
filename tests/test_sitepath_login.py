@@ -35,16 +35,30 @@ def serve(kind):
 
         def do_GET(self):
             if self.path.startswith("/dashboard"):
-                return self._send(DASH) if "sess=ok" in (self.headers.get("Cookie") or "") else self._send("", 302, {"Location": "/login"})
+                return (
+                    self._send(DASH)
+                    if "sess=ok" in (self.headers.get("Cookie") or "")
+                    else self._send("", 302, {"Location": "/login"})
+                )
             page = {"password": LOGIN_HTML, "otp": OTP_PHONE, "captcha": CAPTCHA}[kind]
             self._send(page.format(notice="") if "{notice}" in page else page)
 
         def do_POST(self):
             data = parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
-            ok = {"/login": lambda: data.get("u") == ["09121234567"] and data.get("p") == ["secret"] if kind == "password"
-                  else data.get("phone") == ["09121234567"], "/verify": lambda: data.get("code") == ["1234"]}[self.path]()
+            ok = {
+                "/login": lambda: (
+                    data.get("u") == ["09121234567"] and data.get("p") == ["secret"]
+                    if kind == "password"
+                    else data.get("phone") == ["09121234567"]
+                ),
+                "/verify": lambda: data.get("code") == ["1234"],
+            }[self.path]()
             if self.path == "/login" and kind == "otp":
-                return self._send(OTP_CODE.format(notice="")) if ok else self._send(OTP_PHONE.format(notice="<div class='alert'>شماره نامعتبر است</div>"))
+                return (
+                    self._send(OTP_CODE.format(notice=""))
+                    if ok
+                    else self._send(OTP_PHONE.format(notice="<div class='alert'>شماره نامعتبر است</div>"))
+                )
             if ok:
                 return self._send("", 302, {"Location": "/dashboard", "Set-Cookie": "sess=ok; Path=/"})
             page = LOGIN_HTML if kind == "password" else OTP_CODE
@@ -71,17 +85,45 @@ class LLM:
         return R()
 
 
-PASSWORD_ANSWER = json.dumps({
-    "login_path": "/login",
-    "phases": [{"inputs": [{"kind": "identifier", "label": "نام کاربری", "selector": "#u"},
-                           {"kind": "password", "label": "رمز عبور", "selector": "#p"}], "submit_selector": "#go"}],
-    "logged_in_markers": ["خروج از حساب"], "user_note": "با نام کاربری و رمز وارد می‌شویم."})
-OTP_ANSWER = json.dumps({
-    "login_path": "/login", "expects_more": True,
-    "phases": [{"inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}], "submit_selector": "#send"}],
-    "logged_in_markers": ["خروج از حساب"], "user_note": "کد تأیید پیامک می‌شود."})
-OTP_NEXT = json.dumps({"phase": {"inputs": [{"kind": "otp", "label": "کد پیامکی", "selector": "#code"}], "submit_selector": "#verify"},
-                       "expects_more": False})
+PASSWORD_ANSWER = json.dumps(
+    {
+        "login_path": "/login",
+        "phases": [
+            {
+                "inputs": [
+                    {"kind": "identifier", "label": "نام کاربری", "selector": "#u"},
+                    {"kind": "password", "label": "رمز عبور", "selector": "#p"},
+                ],
+                "submit_selector": "#go",
+            }
+        ],
+        "logged_in_markers": ["خروج از حساب"],
+        "user_note": "با نام کاربری و رمز وارد می‌شویم.",
+    }
+)
+OTP_ANSWER = json.dumps(
+    {
+        "login_path": "/login",
+        "expects_more": True,
+        "phases": [
+            {
+                "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                "submit_selector": "#send",
+            }
+        ],
+        "logged_in_markers": ["خروج از حساب"],
+        "user_note": "کد تأیید پیامک می‌شود.",
+    }
+)
+OTP_NEXT = json.dumps(
+    {
+        "phase": {
+            "inputs": [{"kind": "otp", "label": "کد پیامکی", "selector": "#code"}],
+            "submit_selector": "#verify",
+        },
+        "expects_more": False,
+    }
+)
 
 
 def run(coro):
@@ -92,9 +134,30 @@ def test_schema_rejects_unsafe_and_incomplete():
     base = json.loads(PASSWORD_ANSWER)
     for bad in (
         {**base, "login_path": "https://evil.example/login"},
-        {**base, "phases": [{"inputs": [{"kind": "password", "label": "رمز", "selector": "#p"}], "submit_selector": "#go"}]},
-        {**base, "phases": [{"inputs": [{"kind": "identifier", "label": "x<y>", "selector": "#u"}], "submit_selector": "#go"}]},
-        {**base, "phases": [{"inputs": [{"kind": "identifier", "label": "نام", "selector": "a{b}"}], "submit_selector": "#go"}]},
+        {
+            **base,
+            "phases": [
+                {"inputs": [{"kind": "password", "label": "رمز", "selector": "#p"}], "submit_selector": "#go"}
+            ],
+        },
+        {
+            **base,
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "x<y>", "selector": "#u"}],
+                    "submit_selector": "#go",
+                }
+            ],
+        },
+        {
+            **base,
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "نام", "selector": "a{b}"}],
+                    "submit_selector": "#go",
+                }
+            ],
+        },
     ):
         with pytest.raises(PlaybookError):
             parse_login_path(bad, site="s")

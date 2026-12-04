@@ -52,8 +52,16 @@ def playbook(**over):
 
 def run(pb, base, **kw):
     return asyncio.run(
-        run_playbook(pb, page_url=base + "/p/1", base_url=base, cookies=None, amount=1000, days=3,
-                     description="متن پیشنهاد آزمایشی", **kw)
+        run_playbook(
+            pb,
+            page_url=base + "/p/1",
+            base_url=base,
+            cookies=None,
+            amount=1000,
+            days=3,
+            description="متن پیشنهاد آزمایشی",
+            **kw,
+        )
     )
 
 
@@ -97,7 +105,9 @@ def learn(base, llm, **kw):
     from bidpilot.sitepath.learner import learn_site_path
 
     return asyncio.run(
-        learn_site_path(site="fake", page_url=base + "/p/1", base_url=base, cookies=None, llm_client=llm, **kw)
+        learn_site_path(
+            site="fake", page_url=base + "/p/1", base_url=base, cookies=None, llm_client=llm, **kw
+        )
     )
 
 

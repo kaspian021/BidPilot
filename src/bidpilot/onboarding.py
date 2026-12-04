@@ -238,8 +238,10 @@ def llm_questions(store: SettingsStore) -> list[Question]:
 def _user_provider_default(chat_id: str | int) -> Callable[[SettingsStore], Any]:
     def _fn(store: SettingsStore):
         from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(store, chat_id)
         return pid or DEFAULT_PROVIDER
+
     return _fn
 
 
@@ -249,8 +251,9 @@ def _user_provider_choices() -> list[Choice]:
 
 def _user_model_choices(chat_id: str | int) -> Callable[[SettingsStore], list[Choice]]:
     def _fn(store: SettingsStore) -> list[Choice]:
+        from .llm_providers import get_preset, models_for_provider
         from .per_user import get_user_llm_provider_id
-        from .llm_providers import models_for_provider, get_preset
+
         pid = get_user_llm_provider_id(store, chat_id) or DEFAULT_PROVIDER
         models = models_for_provider(pid)
         preset = None
@@ -263,36 +266,43 @@ def _user_model_choices(chat_id: str | int) -> Callable[[SettingsStore], list[Ch
             desc = "پیش‌فرض" if preset and m == preset.model else ""
             choices.append(Choice(m, m, desc))
         return choices
+
     return _fn
 
 
 def _user_model_default(chat_id: str | int) -> Callable[[SettingsStore], Any]:
     def _fn(store: SettingsStore):
         from .per_user import get_user_llm_model
+
         m = get_user_llm_model(store, chat_id)
         if m:
             return m
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(store, chat_id) or DEFAULT_PROVIDER
         try:
             return get_preset(pid).model
         except KeyError:
             return m
+
     return _fn
 
 
 def user_llm_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Step 1 — per-user provider + verified key + model choice."""
+
     # Note: keys are namespaced via per_user helpers, but for the Question
     # engine we use a key_fn that writes to the namespaced location.
     def _ukey(dotted: str) -> Callable[[SettingsStore], str]:
         from .per_user import user_key
+
         return lambda s: user_key(chat_id, dotted)
 
     def _provider_help(s: SettingsStore) -> str:
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(s, chat_id) or DEFAULT_PROVIDER
         try:
             preset = get_preset(pid)
@@ -307,8 +317,9 @@ def user_llm_questions(store: SettingsStore, chat_id: str | int) -> list[Questio
         return "\n".join(lines)
 
     def _key_prompt(s: SettingsStore) -> str:
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(s, chat_id) or DEFAULT_PROVIDER
         try:
             preset = get_preset(pid)
@@ -317,8 +328,9 @@ def user_llm_questions(store: SettingsStore, chat_id: str | int) -> list[Questio
             return "کلید API را بفرست"
 
     def _needs_key(s: SettingsStore) -> bool:
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(s, chat_id) or DEFAULT_PROVIDER
         try:
             return get_preset(pid).requires_key
@@ -445,7 +457,9 @@ def _marketplace_choices() -> list[Choice]:
 
     choices: list[Choice] = []
     for name in available_sources():
-        label, description = SITE_LABELS.get(name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot"))
+        label, description = SITE_LABELS.get(
+            name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot")
+        )
         choices.append(Choice(name, label, description))
     # the mock source is useful first, the real ones after
     choices.sort(key=lambda c: (c.value == "mock", c.value))
@@ -791,7 +805,11 @@ def pricing_questions(store: SettingsStore) -> list[Question]:
             kind="confirm",
             stage="pricing",
             default=True,
-            dynamic_default=lambda s: s.get("pricing.hide_price_in_text") if s.get("pricing.hide_price_in_text") is not None else False,
+            dynamic_default=lambda s: (
+                s.get("pricing.hide_price_in_text")
+                if s.get("pricing.hide_price_in_text") is not None
+                else False
+            ),
             help="اگر «نه» بزنی، قیمت فقط در فرم سقف بودجه پر می‌شود و در متن پیشنهاد ذکر نمی‌گردد (نیازی نیست قیمت را در متن بنویسی). گزینه «بله» قیمت را در متن هم می‌آورد.",
         ),
     ]
@@ -799,12 +817,15 @@ def pricing_questions(store: SettingsStore) -> list[Question]:
 
 def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user pricing — same catalogue but stored under users.{chat_id}.*"""
+
     def _ukey(dotted: str) -> Callable[[SettingsStore], str]:
         from .per_user import user_key
+
         return lambda s: user_key(chat_id, dotted)
 
     def _bid_default(s: SettingsStore):
         from .per_user import get_user
+
         v = get_user(s, chat_id, "pricing.bid_percent")
         if v is not None:
             try:
@@ -815,11 +836,13 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
 
     def _strategy_default(s: SettingsStore):
         from .per_user import get_user
+
         v = get_user(s, chat_id, "pricing.strategy")
         return str(v) if v else "midpoint_round"
 
     def _hide_default(s: SettingsStore):
         from .per_user import get_user
+
         v = get_user(s, chat_id, "pricing.hide_price_in_text")
         if v is not None:
             return bool(v)
@@ -847,7 +870,11 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
             key_fn=_ukey("pricing.strategy"),
             choices=[
                 Choice("midpoint_round", "درصدی از بودجه کارفرما (سریع)", "سریع و قابل پیش‌بینی."),
-                Choice("ai_search", "هوش مصنوعی قیمت بازار را جستجو کند (کندتر — دقیق‌تر)", "⚠️ کندتر است اما قیمت بهینه پیشنهاد می‌دهد."),
+                Choice(
+                    "ai_search",
+                    "هوش مصنوعی قیمت بازار را جستجو کند (کندتر — دقیق‌تر)",
+                    "⚠️ کندتر است اما قیمت بهینه پیشنهاد می‌دهد.",
+                ),
             ],
             default="midpoint_round",
             dynamic_default=_strategy_default,
@@ -868,7 +895,7 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
 
 def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user marketplace — each user picks their own site + credentials."""
-    from .per_user import user_key, get_user
+    from .per_user import get_user, user_key
 
     def _ukey(dotted: str):
         return lambda s: user_key(chat_id, dotted)
@@ -887,12 +914,17 @@ def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list
             v = get_user(s, chat_id, "marketplace.name")
             site = str(v) if v else _current_marketplace(s)
             return user_key(chat_id, f"credentials.{site}.{field_name}")
+
         return _fn
 
     def _user_site_method(s: SettingsStore) -> str:
         v = get_user(s, chat_id, "marketplace.name")
         site = str(v) if v else _current_marketplace(s)
-        return str(get_user(s, chat_id, f"credentials.{site}.method") or store.get(f"credentials.{site}.method") or "cookie")
+        return str(
+            get_user(s, chat_id, f"credentials.{site}.method")
+            or store.get(f"credentials.{site}.method")
+            or "cookie"
+        )
 
     return [
         Question(
@@ -916,8 +948,16 @@ def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list
                     "ورود هوشمند (پیشنهادی)",
                     "ربات صفحهٔ ورود سایت را می‌خواند، دقیقاً می‌پرسد چه مقادیری لازم است (شماره/رمز/کد پیامکی) و وارد می‌شود؛ رمز ذخیره نمی‌شود.",
                 ),
-                Choice("cookie", "کوکی نشست (اگر سایت کپچا دارد)", "از مرورگر، بعد از لاگین، کوکی نشست را کپی کن."),
-                Choice("credentials", "نام کاربری و رمز عبور (قدیمی)", "فقط برای سایت‌هایی که فرم ساده دارند؛ رمز رمزنگاری‌شده ذخیره می‌شود."),
+                Choice(
+                    "cookie",
+                    "کوکی نشست (اگر سایت کپچا دارد)",
+                    "از مرورگر، بعد از لاگین، کوکی نشست را کپی کن.",
+                ),
+                Choice(
+                    "credentials",
+                    "نام کاربری و رمز عبور (قدیمی)",
+                    "فقط برای سایت‌هایی که فرم ساده دارند؛ رمز رمزنگاری‌شده ذخیره می‌شود.",
+                ),
             ],
             default="auto",
             when=_user_needs_account,
@@ -952,7 +992,7 @@ def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list
 
 def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user tone/style — each user's proposals sound different."""
-    from .per_user import user_key, get_user
+    from .per_user import get_user, user_key
 
     def _ukey(dotted: str):
         return lambda s: user_key(chat_id, dotted)
@@ -967,7 +1007,9 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             choices=list(TONE_CHOICES),
             allow_custom=True,
             help="می‌توانی شماره یکی از گزینه‌ها را بفرستی، یا لحن دلخواهت را با جمله‌ی خودت بنویسی.",
-            dynamic_default=lambda s: get_user(s, chat_id, "proposal.tone") or s.get("proposal.tone") or TONE_CHOICES[0].value,
+            dynamic_default=lambda s: (
+                get_user(s, chat_id, "proposal.tone") or s.get("proposal.tone") or TONE_CHOICES[0].value
+            ),
         ),
         Question(
             key="proposal.style_instructions",
@@ -976,7 +1018,11 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             key_fn=_ukey("proposal.style_instructions"),
             optional=True,
             help="مثال: «همیشه اول یک سؤال درباره‌ی ددلاین بپرس، روی تحویل مرحله‌ای تأکید کن، از تعریف‌کردن از کارفرما پرهیز کن، جمله‌ها کوتاه باشند.» — با /skip رد می‌شوی.",
-            dynamic_default=lambda s: get_user(s, chat_id, "proposal.style_instructions") or s.get("proposal.style_instructions") or "",
+            dynamic_default=lambda s: (
+                get_user(s, chat_id, "proposal.style_instructions")
+                or s.get("proposal.style_instructions")
+                or ""
+            ),
         ),
         Question(
             key="proposal.max_chars",
@@ -987,7 +1033,9 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             default=1500,
             help="بین ۴۰۰ تا ۳۰۰۰. کوتاه‌تر = خواناتر.",
             validator=lambda value: None if 400 <= int(value) <= 3000 else "عدد بین ۴۰۰ تا ۳۰۰۰ بنویس.",
-            dynamic_default=lambda s: get_user(s, chat_id, "proposal.max_chars") or s.get("proposal.max_chars") or 1500,
+            dynamic_default=lambda s: (
+                get_user(s, chat_id, "proposal.max_chars") or s.get("proposal.max_chars") or 1500
+            ),
         ),
     ]
 
@@ -1216,6 +1264,7 @@ def apply_answer(store: SettingsStore, question: Question, value: Any) -> None:
         return
     if key in {"llm.proxy", "network.proxy"} or key.endswith(".proxy"):
         from .network import set_proxy
+
         set_proxy(store, str(value or ""))
         return
     if key.endswith("pricing.bid_percent"):
@@ -1230,8 +1279,14 @@ def apply_answer(store: SettingsStore, question: Question, value: Any) -> None:
     if key.endswith("llm.api_key"):
         if key.startswith("users."):
             prefix = key[: -len("llm.api_key")].rstrip(".")
-            provider = str(store.get(f"{prefix}.llm.provider") or store.get("llm.provider") or DEFAULT_PROVIDER).strip().lower()
-            store.update({key: value, f"{prefix}.llm.keys.{provider}": value, f"{prefix}.llm.verified": False})
+            provider = (
+                str(store.get(f"{prefix}.llm.provider") or store.get("llm.provider") or DEFAULT_PROVIDER)
+                .strip()
+                .lower()
+            )
+            store.update(
+                {key: value, f"{prefix}.llm.keys.{provider}": value, f"{prefix}.llm.verified": False}
+            )
         else:
             provider = str(store.get("llm.provider") or DEFAULT_PROVIDER).strip().lower()
             store.update({"llm.api_key": value, f"llm.keys.{provider}": value})
@@ -1320,7 +1375,11 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     active = _current_marketplace(store)
     rows: list[dict[str, Any]] = []
     for name in available_sources():
-        creds = site_credentials(name, store, chat_id=chat_id) if chat_id is not None else site_credentials(name, store)
+        creds = (
+            site_credentials(name, store, chat_id=chat_id)
+            if chat_id is not None
+            else site_credentials(name, store)
+        )
         rows.append(
             {
                 "site": name,
@@ -1444,6 +1503,7 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
         creds_ok = True
     else:
         from .credentials import site_credentials
+
         creds_ok = site_credentials(marketplace, store).ready
     # Per-user profile name
     full_name = get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
@@ -1458,12 +1518,22 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
         "marketplace": marketplace,
         "credentials": creds_ok,
         "tone": get_user(store, chat_id, "proposal.tone") or store.get("proposal.tone") or "",
-        "style": bool(get_user(store, chat_id, "proposal.style_instructions") or store.get("proposal.style_instructions")),
+        "style": bool(
+            get_user(store, chat_id, "proposal.style_instructions")
+            or store.get("proposal.style_instructions")
+        ),
         "mode": store.get("runtime.submit_mode") or "dry_run",
-        "profile_source": str(get_user(store, chat_id, "profile.source") or store.get("profile.source") or ""),
-        "profile_imported_at": get_user(store, chat_id, "profile.imported_at") or store.get("profile.imported_at"),
-        "profile_imported": bool(get_user(store, chat_id, "profile.imported_at") or store.get("profile.imported_at")),
-        "profile_error": str(get_user(store, chat_id, "profile.import_error") or store.get("profile.import_error") or ""),
+        "profile_source": str(
+            get_user(store, chat_id, "profile.source") or store.get("profile.source") or ""
+        ),
+        "profile_imported_at": get_user(store, chat_id, "profile.imported_at")
+        or store.get("profile.imported_at"),
+        "profile_imported": bool(
+            get_user(store, chat_id, "profile.imported_at") or store.get("profile.imported_at")
+        ),
+        "profile_error": str(
+            get_user(store, chat_id, "profile.import_error") or store.get("profile.import_error") or ""
+        ),
         "bid_percent": bid_percent(store),  # TODO per-user
         "preview": preview_is_fresh(store),
         "setup_completed": bool(store.get("setup.completed")),

@@ -13,14 +13,13 @@ File: ``data/logs/bidpilot.log`` with rotation (5 MB x 5 = 30 MB max).
 from __future__ import annotations
 
 import logging
-import time
 import os
 import re
+import time
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
-
-from logging.handlers import RotatingFileHandler
 
 from .settings_store import SettingsStore, get_store
 
@@ -50,7 +49,9 @@ _API_KEY_RE = re.compile(
 # 3) Long hex/base64 secrets (>=20 chars hex/B64 that look random)
 _LONG_SECRET_RE = re.compile(r"\b[A-Za-z0-9_-]{32,}\b")
 # 4) Cookie / password assignments
-_COOKIE_RE = re.compile(r"(cookie|session|password|passwd|pwd|secret|merchant_id)\s*=\s*([^\s&;\"']{4,})", re.IGNORECASE)
+_COOKIE_RE = re.compile(
+    r"(cookie|session|password|passwd|pwd|secret|merchant_id)\s*=\s*([^\s&;\"']{4,})", re.IGNORECASE
+)
 
 
 def scrub_sensitive(text: str, store: SettingsStore | None = None) -> str:
@@ -115,7 +116,9 @@ class SensitiveFormatter(logging.Formatter):
                 if isinstance(record.args, dict):
                     record.args = {k: scrub_sensitive(str(v)) for k, v in record.args.items()}
                 elif isinstance(record.args, tuple):
-                    record.args = tuple(scrub_sensitive(str(a)) if isinstance(a, str) else a for a in record.args)
+                    record.args = tuple(
+                        scrub_sensitive(str(a)) if isinstance(a, str) else a for a in record.args
+                    )
         except Exception:
             pass
         s = super().format(record)
@@ -243,7 +246,13 @@ def setup_file_logging(
         if root.level > level_val:
             root.setLevel(level_val)
         obs.silence_noisy_loggers()  # aiosqlite alone was 80% of the old log
-        logging.getLogger(__name__).info("File logging enabled at %s -> %s (max %d MB x %d)", level, LOG_FILE, MAX_BYTES // 1024 // 1024, BACKUP_COUNT)
+        logging.getLogger(__name__).info(
+            "File logging enabled at %s -> %s (max %d MB x %d)",
+            level,
+            LOG_FILE,
+            MAX_BYTES // 1024 // 1024,
+            BACKUP_COUNT,
+        )
     except Exception as exc:
         logging.getLogger(__name__).warning("Could not setup file logging: %s", exc)
 
@@ -269,7 +278,11 @@ def get_log_stats(store: SettingsStore | None = None) -> dict[str, Any]:
         if exists:
             st = target.stat()
             size = st.st_size
-            last = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            last = (
+                datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                .astimezone()
+                .strftime("%Y-%m-%d %H:%M:%S")
+            )
             # Count lines efficiently
             with target.open("r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
@@ -295,9 +308,9 @@ def get_log_stats(store: SettingsStore | None = None) -> dict[str, Any]:
         "exists": exists,
         "file": file_path,
         "size": size,
-        "total_size": total_size if 'total_size' in locals() else size,
+        "total_size": total_size if "total_size" in locals() else size,
         "size_mb": round(size / 1024 / 1024, 2) if size else 0,
-        "total_mb": round(total_size / 1024 / 1024, 2) if 'total_size' in locals() and total_size else 0,
+        "total_mb": round(total_size / 1024 / 1024, 2) if "total_size" in locals() and total_size else 0,
         "lines": lines,
         "errors": errors,
         "warns": warns,
@@ -316,10 +329,10 @@ def tail_logs(n: int = 50, level: str | None = None, grep: str | None = None) ->
         lines = target.read_text(encoding="utf-8", errors="ignore").splitlines()
         if level:
             level = level.upper()
-            lines = [l for l in lines if f" {level} " in l or f"| {level}" in l or level in l]
+            lines = [line for line in lines if f" {level} " in line or f"| {level}" in line or level in line]
         if grep:
             g = grep.lower()
-            lines = [l for l in lines if g in l.lower()]
+            lines = [line for line in lines if g in line.lower()]
         return lines[-n:]
     except Exception:
         return []
@@ -335,14 +348,18 @@ _DIAGNOSTIC_DIRS = (Path("data/debug"),)
 def _release_log_handlers() -> None:
     """Close every file handler writing under the log/debug dirs (Windows cannot delete open files)."""
     roots = [LOG_DIR.resolve(), DEBUG_DIR.resolve()]
-    loggers = [logging.getLogger()] + [lg for lg in logging.root.manager.loggerDict.values() if isinstance(lg, logging.Logger)]
+    loggers = [logging.getLogger()] + [
+        lg for lg in logging.root.manager.loggerDict.values() if isinstance(lg, logging.Logger)
+    ]
     for lg in loggers:
         for h in list(lg.handlers):
             target = getattr(h, "baseFilename", None)
             if not target:
                 continue
             try:
-                inside = any(r == Path(target).resolve().parent or r in Path(target).resolve().parents for r in roots)
+                inside = any(
+                    r == Path(target).resolve().parent or r in Path(target).resolve().parents for r in roots
+                )
             except OSError:
                 inside = False
             if inside or getattr(h, "_bidpilot_file", False) or getattr(h, "_bidpilot_events", False):
@@ -423,7 +440,9 @@ def clear_logs(store: SettingsStore | None = None) -> dict[str, Any]:
                     except Exception:
                         pass
                 # also handle compressed? not needed
-        logging.getLogger(__name__).info("Logs cleared by admin — previous size %s bytes, %s lines", stats.get("size"), stats.get("lines"))
+        logging.getLogger(__name__).info(
+            "Logs cleared by admin — previous size %s bytes, %s lines", stats.get("size"), stats.get("lines")
+        )
     except Exception as exc:
         logging.getLogger(__name__).warning("Clear logs failed: %s", exc)
     return stats

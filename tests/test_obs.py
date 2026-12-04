@@ -78,9 +78,13 @@ def test_watchdog_reports_blocked_loop(events_path, monkeypatch):
 
 def test_digest_groups_problems_and_outcomes(events_path):
     with obs.bind(source="parscoders", project="1"):
-        obs.event("bid_result", logging.WARNING, status="failed", message="field_fill_failed field=amount (count=0)")
+        obs.event(
+            "bid_result", logging.WARNING, status="failed", message="field_fill_failed field=amount (count=0)"
+        )
     with obs.bind(source="parscoders", project="2"):
-        obs.event("bid_result", logging.WARNING, status="failed", message="field_fill_failed field=amount (count=0)")
+        obs.event(
+            "bid_result", logging.WARNING, status="failed", message="field_fill_failed field=amount (count=0)"
+        )
         obs.event("project_skipped", reason="budget too low")
     with obs.span("fetch_projects"):
         pass
@@ -137,14 +141,25 @@ def test_purge_removes_everything_diagnostic_and_keeps_site_data(tmp_path, monke
     monkeypatch.setattr(lu, "LOG_DIR", Path("data/logs"))
     monkeypatch.setattr(lu, "DEBUG_DIR", Path("data/browser_debug"))
     monkeypatch.setattr(lu, "LEGACY_LOG_FILE", Path("data/bidpilot.log"))
-    for rel in ("data/logs/bidpilot.log", "data/logs/bidpilot.log.2", "data/logs/events.jsonl.1",
-                "data/logs/digest.md", "data/logs/odd.txt", "data/browser_debug/x.png",
-                "data/browser_debug/y.html", "data/browser_debug/z.bin", "data/debug/inspect.html",
-                "data/bidpilot.log"):
-        f = Path(rel); f.parent.mkdir(parents=True, exist_ok=True); f.write_text("x")
+    for rel in (
+        "data/logs/bidpilot.log",
+        "data/logs/bidpilot.log.2",
+        "data/logs/events.jsonl.1",
+        "data/logs/digest.md",
+        "data/logs/odd.txt",
+        "data/browser_debug/x.png",
+        "data/browser_debug/y.html",
+        "data/browser_debug/z.bin",
+        "data/debug/inspect.html",
+        "data/bidpilot.log",
+    ):
+        f = Path(rel)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
     keep = [Path("data/sitepaths/ponisha.json"), Path("data/bidpilot.sqlite3")]
     for f in keep:
-        f.parent.mkdir(parents=True, exist_ok=True); f.write_text("keep")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("keep")
     out = lu.purge_diagnostics()
     assert out == {"removed": 10, "locked": 0} and lu.LAST_PURGE == out
     assert not Path("data/logs").exists() and not Path("data/browser_debug").exists()

@@ -38,6 +38,7 @@ def _seed_per_user_llm(store, chat_id="777"):
     store.set(f"users.{chat_id}.llm.verified", True)
     store.set(f"users.{chat_id}.onboarding.profile_skipped", True)
 
+
 def make_service(tmp_path, monkeypatch) -> tuple[BotService, FakeAPI, SettingsStore]:
     monkeypatch.setenv("BIDPILOT_SETTINGS_FILE", str(tmp_path / "data" / "settings.json"))
     reset_store_cache()
@@ -601,17 +602,30 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
 
     service, api, store = make_service(tmp_path, monkeypatch)
     _seed_per_user_llm(store)
-    store.update({"telegram.chat_ids": ["777"], "users.777.marketplace.name": "ponisha",
-                  "users.777.credentials.ponisha.method": "auto"})
+    store.update(
+        {
+            "telegram.chat_ids": ["777"],
+            "users.777.marketplace.name": "ponisha",
+            "users.777.credentials.ponisha.method": "auto",
+        }
+    )
 
     class Sess:
         submitted = []
+
         async def open(self):
-            return LoginOutcome("need_input", inputs=[LoginInput(kind="identifier", label="شماره موبایل", selector="#a"),
-                                                       LoginInput(kind="password", label="رمز عبور", selector="#b")])
+            return LoginOutcome(
+                "need_input",
+                inputs=[
+                    LoginInput(kind="identifier", label="شماره موبایل", selector="#a"),
+                    LoginInput(kind="password", label="رمز عبور", selector="#b"),
+                ],
+            )
+
         async def submit(self, values):
             Sess.submitted.append(values)
             return LoginOutcome("ok", cookie_header="sess=abc; csrf=1")
+
         async def close(self):
             pass
 

@@ -263,8 +263,10 @@ async def test_resume_pdf_in_the_chat_builds_the_profile(env, tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     env.update({"marketplace.name": "mock"})
     _seed_user_llm(env)
+
     async def no_provider(store, chat_id=None):
         return None, None
+
     monkeypatch.setattr("bidpilot.profile_import._provider_for_user", no_provider)
     resume = make_pdf(
         [

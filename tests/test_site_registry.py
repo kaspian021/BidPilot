@@ -14,6 +14,7 @@ from bidpilot.site_registry import (
     validate_site_url,
 )
 from bidpilot.sources import available_sources, create_source, get_source_class
+from bidpilot.sources.html_market import HtmlMarketSource
 
 
 def good_analysis(**overrides):
@@ -283,3 +284,19 @@ def test_unverified_marketplace_cannot_enable_live_bidding(tmp_path):
     registry.approve(pending["site_id"], admin_id="admin-1")
     with pytest.raises(ValueError, match="آماده نیست"):
         registry.enable_bidding(pending["site_id"], admin_id="admin-1")
+
+
+@pytest.mark.asyncio
+async def test_html_market_source_never_submits_when_bidding_is_disabled():
+    source = object.__new__(HtmlMarketSource)
+    source.settings = {
+        "bid": {
+            "enabled": False,
+            "disabled_reason": "فرم ارسال هنوز بررسی نشده است.",
+        }
+    }
+    sentinel = object()
+    source.fail = lambda _message: sentinel
+
+    result = await HtmlMarketSource.submit_bid(source, None, None, 100, 3)
+    assert result is sentinel

@@ -150,6 +150,83 @@ def test_user_can_choose_between_ai_detected_site_login_methods():
     assert result.status == "ok"
     assert session.closed
 
+
+def test_stale_shared_route_sends_hourglass_and_reanalyzes_before_requesting_secrets():
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    old_path = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#old"}],
+                    "submit_selector": "#go",
+                }
+            ],
+        },
+        site="s",
+    )
+    first = FakeSession([LoginOutcome("structural", message="selector missing", path=old_path)])
+    second = FakeSession([LoginOutcome("need_input", inputs=[ID])])
+
+    class Manager:
+        def __init__(self):
+            self.status = "ready"
+            self.owner = ""
+            self.sessions = [first, second]
+            self.recorded = []
+
+        def state(self, site):
+            return {"login_state": self.status, "relogin_owner": self.owner}
+
+        def pending(self, site):
+            return None
+
+        def stored(self, site):
+            return (1, old_path)
+
+        def new_session(self, **_kwargs):
+            return self.sessions.pop(0), 1 if self.status == "ready" else None
+
+        def record(self, site, version, session, outcome, **_kwargs):
+            self.recorded.append(outcome.status)
+
+        def mark_relearning(self, site, *, owner_id, reason):
+            self.status, self.owner = "relearning", str(owner_id)
+            return True
+
+        def save_pending(self, site, path, *, owner_id):
+            return 2
+
+    sent, stickers = [], []
+
+    async def send(message):
+        sent.append(message)
+
+    async def delete(_message_id):
+        return None
+
+    async def hourglass():
+        stickers.append("sent")
+
+    wizard = LoginWizard(
+        site="s",
+        label="سایت",
+        base_url="https://x.test",
+        login_url="https://x.test/login",
+        manager=Manager(),
+        send=send,
+        delete_message=delete,
+        send_hourglass=hourglass,
+        requester_id="777",
+    )
+    result = asyncio.run(wizard.start())
+    assert result is None
+    assert stickers == ["sent"]
+    assert "مسیر ورود" in " ".join(sent)
+    assert "ایمیل" in sent[-1]
+
+
 def test_three_failures_and_captcha_fall_back_to_cookie():
     wiz, *_ = make([LoginOutcome("need_input", inputs=[PW])] + [LoginOutcome("bad_login", message="x")] * 3)
 

@@ -871,9 +871,7 @@ def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -
     ]
 
 
-def site_cookie_questions(
-    store: SettingsStore, chat_id: str | int, site: str
-) -> list[Question]:
+def site_cookie_questions(store: SettingsStore, chat_id: str | int, site: str) -> list[Question]:
     """Manual session-cookie fallback scoped to the exact marketplace being connected."""
     from .per_user import user_key
 
@@ -1291,7 +1289,9 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
             if chat_id is not None
             else site_credentials(name, store)
         )
-        path_state = login_manager.state(name) if name != "mock" else {"login_state": "ready", "has_path": True}
+        path_state = (
+            login_manager.state(name) if name != "mock" else {"login_state": "ready", "has_path": True}
+        )
         path_ready = name == "mock" or login_manager.is_available(name)
         summary = "بدون نیاز به ورود" if name == "mock" else creds.summary
         if name != "mock" and creds.ready and not creds.verified:
@@ -1756,9 +1756,7 @@ def run_terminal_wizard(
     if complete_marker and stages is None:
         mark_setup_complete(
             store,
-            complete=not missing_steps(
-                store, include_recommended=False, include_credentials=False
-            ),
+            complete=not missing_steps(store, include_recommended=False, include_credentials=False),
         )
     console.print(
         "\n[bold green]آماده است.[/bold green]\n"

@@ -147,7 +147,7 @@ def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, monkeypat
     registry = SiteRegistryStore()
     record = registry.create_pending(
         "https://new-freelance-market.example.org",
-        good_analysis(),
+        good_analysis(bid_ready=True, bid_validation_note="فرم واقعی بررسی شد."),
         requested_by="123",
     )
     assert record["site_id"] not in available_sources()
@@ -156,9 +156,15 @@ def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, monkeypat
     assert record["site_id"] in available_sources()
     cls = get_source_class(record["site_id"])
     assert cls.default_base_url == "https://new-freelance-market.example.org"
+    assert cls.default_settings["bid"]["enabled"] is False
     source = create_source(record["site_id"], {}, AppConfig(), get_secrets())
     assert source.base_url == "https://new-freelance-market.example.org"
     assert source.settings["list"]["path"] == "/projects"
+
+    # Enabling bidding updates the already-registered class without a restart.
+    registry.enable_bidding(record["site_id"], admin_id="owner")
+    available_sources()
+    assert get_source_class(record["site_id"]).default_settings["bid"]["enabled"] is True
     reset_site_registry_cache()
 
 

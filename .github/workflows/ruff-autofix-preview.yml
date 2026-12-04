@@ -130,6 +130,10 @@ jobs:
               text = text.replace(old, new, 1)
           p.write_text(text, encoding="utf-8")
           PY
+      - name: Validate generated Python before formatting
+        run: |
+          nl -ba src/bidpilot/bot.py | sed -n '125,160p'
+          python -m py_compile src/bidpilot/bot.py src/bidpilot/per_user.py src/bidpilot/obs.py
       - name: Format and verify
         run: |
           ruff format src tests

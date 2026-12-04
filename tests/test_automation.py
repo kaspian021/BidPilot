@@ -132,6 +132,20 @@ def _service(env, api: FakeAPI) -> BotService:
     return BotService(env, api, config_path=CONFIG)
 
 
+def _seed_user_llm(env, *, profile_skipped: bool = False) -> None:
+    """Satisfy the current per-user onboarding gate without real network calls."""
+    env.update(
+        {
+            "users.777.llm.provider": "groq",
+            "users.777.llm.api_key": "test-key-123",
+            "users.777.llm.model": "openai/gpt-oss-120b",
+            "users.777.llm.verified": True,
+        }
+    )
+    if profile_skipped:
+        env.set("users.777.onboarding.profile_skipped", True)
+
+
 async def test_run_refuses_before_the_account_is_connected(env):
     api = FakeAPI()
     service = _service(env, api)
@@ -152,6 +166,7 @@ async def test_run_asks_for_confirmation_with_the_effective_settings(env, monkey
             "profile.full_name": "علی اقبالی",
         }
     )
+    _seed_user_llm(env, profile_skipped=True)
     api = FakeAPI()
     service = _service(env, api)
 
@@ -246,7 +261,11 @@ async def test_check_command_uses_the_site_check(env, monkeypatch):
 # ---------------------------------------------------------------------------
 async def test_resume_pdf_in_the_chat_builds_the_profile(env, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    env.update({"marketplace.name": "mock", "profile.source": "resume"})
+    env.update({"marketplace.name": "mock"})
+    _seed_user_llm(env)
+    async def no_provider(store, chat_id=None):
+        return None, None
+    monkeypatch.setattr("bidpilot.profile_import._provider_for_user", no_provider)
     resume = make_pdf(
         [
             "Ali Eghbali",
@@ -266,15 +285,16 @@ async def test_resume_pdf_in_the_chat_builds_the_profile(env, tmp_path, monkeypa
 
     await service.handle_update(document("resume-file"))
 
-    assert env.get("profile.full_name") == "Ali Eghbali"
-    assert env.get("profile.years_experience") == 5
-    assert "Flutter" in env.get_list("profile.stack")
+    assert env.get("users.777.profile.full_name") == "Ali Eghbali"
+    assert env.get("users.777.profile.years_experience") == 5
+    assert "Flutter" in env.get_list("users.777.profile.stack")
     assert any("پروفایل استخراج‌شده" in text for text in api.texts)
     assert any("github.com/kaspian021" in text for text in api.texts)
 
 
 async def test_non_pdf_upload_is_refused(env):
-    env.update({"marketplace.name": "mock", "profile.source": "resume"})
+    env.update({"marketplace.name": "mock"})
+    _seed_user_llm(env)
     api = FakeAPI()
     service = _service(env, api)
     await service.handle_command("777", "/profile")

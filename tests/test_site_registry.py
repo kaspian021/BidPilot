@@ -13,8 +13,8 @@ from bidpilot.site_registry import (
     _fetch_public_html,
     _validate_bid_form,
     derive_public_trust_report,
-    select_site_discovery_paths,
     reset_site_registry_cache,
+    select_site_discovery_paths,
     validate_site_url,
 )
 from bidpilot.sources import available_sources, create_source, get_source_class

@@ -209,7 +209,7 @@ class SiteAnalysis(BaseModel):
         return result
 
     @model_validator(mode="after")
-    def _marketplace_shape(self) -> "SiteAnalysis":
+    def _marketplace_shape(self) -> SiteAnalysis:
         if not self.is_freelance_marketplace and self.confidence >= 0.8:
             return self
         if self.is_freelance_marketplace and not self.evidence:
@@ -390,7 +390,6 @@ class SiteRegistryStore:
                 if record.get("site_id") == site_id:
                     if record.get("status") != "pending_review":
                         raise ValueError("این درخواست دیگر در انتظار تأیید نیست.")
-                    SiteAnalysis.model_validate(record.get("analysis") or {})
                     analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
                     record["status"] = "approved"
                     record["approved_by"] = str(admin_id)
@@ -656,8 +655,10 @@ def _validate_bid_form(
             if amount is None or amount.name not in {"input", "select"}:
                 continue
             if amount.name == "input" and str(amount.get("type") or "text").lower() not in {
-                "text", "number", "hidden"
+                "text", "number"
             }:
+                continue
+            if str(form.get("method") or "get").lower() != "post":
                 continue
             if proposal is None or not (
                 proposal.name == "textarea"
@@ -678,7 +679,10 @@ def _validate_bid_form(
                 "submit", "button"
             } and not any(submit.get(key) for key in ("data-href", "data-url", "data-action")):
                 continue
-            if any(node.has_attr("disabled") for node in (amount, proposal, submit)):
+            if any(
+                node.has_attr("disabled") or node.has_attr("readonly")
+                for node in (amount, proposal, submit)
+            ):
                 continue
             # A form/action must never send proposal content to another origin.
             for node, attrs in (

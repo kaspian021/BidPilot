@@ -509,6 +509,7 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
         )
     ]
 
+
 def _profile_field(name: str) -> Any:
     defaults = {
         "first_name": "",
@@ -896,6 +897,7 @@ def site_cookie_questions(store: SettingsStore, chat_id: str | int, site: str) -
 def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user site selection only; credentials are collected by that site's login wizard."""
     return marketplace_login_site_questions(store, chat_id)
+
 
 def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user tone/style — each user's proposals sound different."""

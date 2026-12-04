@@ -63,7 +63,6 @@ async def test_submit_bid_stops_before_any_builtin_or_browser_fallback_when_rout
     assert source._submit_called is False
 
 
-
 @pytest.mark.asyncio
 async def test_live_fetch_projects_does_not_poll_a_site_while_login_route_is_paused(monkeypatch):
     from bidpilot import user_sites

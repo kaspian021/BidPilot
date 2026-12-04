@@ -328,8 +328,9 @@ class LoginSession:
             for item, value in zip(phase.inputs, values, strict=True):
                 control = page.locator(item.selector).first
                 await control.wait_for(state="visible", timeout=6_000)
-                kind = "amount" if _DIGITS.match(value) else "text"
-                await bs._human_fill_input(page, control, kind, value)
+                # Login identifiers, passwords and OTPs are text values even when
+                # they contain only digits; never apply bid-amount formatting here.
+                await bs._human_fill_input(page, control, "text", value)
             await page.locator(phase.submit_selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
         except Exception as exc:  # noqa: BLE001 - an element of the stored path is gone
             return LoginOutcome(

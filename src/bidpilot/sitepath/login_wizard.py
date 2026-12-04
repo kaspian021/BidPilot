@@ -62,11 +62,16 @@ class LoginWizard:
             )
             return await self._finish(WizardResult("paused", reason="relearning_by_other"))
         current_state = state.get("login_state")
-        force_learn = current_state in {"paused", "relearning", "unlearned"}
+        pending = self.manager.pending(self.site) if hasattr(self.manager, "pending") else None
+        # Reuse a provisional path after bad credentials/cancellation; only re-run
+        # the AI analysis when no validated draft exists.
+        force_learn = current_state in {"paused", "relearning", "unlearned"} and pending is None
         if current_state in {"paused", "unlearned"} and hasattr(self.manager, "mark_relearning"):
             reason = "initial_login_learning" if current_state == "unlearned" else "retry_after_pause"
             self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason=reason)
-        known = self.manager.stored(self.site) is not None and not force_learn
+        elif current_state == "relearning" and not owner and hasattr(self.manager, "mark_relearning"):
+            self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason="recover_unowned_lease")
+        known = (self.manager.stored(self.site) is not None or pending is not None) and not force_learn
         await self.send(
             f"🔎 {'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"
             f"<i>{'چند ثانیه' if known else 'برای اولین بار چند دقیقه طول می‌کشد؛ بعد از این برای همه سریع است'}.</i>"
@@ -166,6 +171,21 @@ class LoginWizard:
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
         self.manager.record(self.site, self.version, self.session, outcome)
+        if outcome.status in {"need_input", "choose_method"} and outcome.path is not None:
+            state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
+            if state.get("login_state") == "relearning" and hasattr(self.manager, "save_pending"):
+                try:
+                    self.version = self.manager.save_pending(
+                        self.site, outcome.path, owner_id=self.requester_id
+                    )
+                except Exception as exc:  # noqa: BLE001 - a route must never be shared outside its owner
+                    if hasattr(self.manager, "mark_paused"):
+                        self.manager.mark_paused(self.site, reason="pending_path_save_failed")
+                    await self.send(
+                        "⏸ مسیر ورود به‌صورت امن ذخیره نشد؛ سایت فعال نمی‌شود. "
+                        f"جزئیات داخلی: {type(exc).__name__}"
+                    )
+                    return await self._finish(WizardResult("paused", reason="pending_save_failed"))
         if outcome.status == "structural" and self.version is not None:
             if hasattr(self.manager, "mark_relearning"):
                 self.manager.mark_relearning(

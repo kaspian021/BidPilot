@@ -149,9 +149,21 @@ class LoginSession:
             if await ll.has_captcha(self._page):
                 return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
             if self.path is not None:
-                # Detect drift before asking the user to submit secrets into a stale form.
-                phase = self.path.phases[0]
-                selectors = [*phase.pre_clicks, *(item.selector for item in phase.inputs), phase.submit_selector]
+                # Validate every offered method before asking for a password or OTP.
+                phases = (
+                    [method.phases[0] for method in self.path.methods]
+                    if self.path.methods
+                    else [self.path.phases[0]]
+                )
+                selectors = [
+                    selector
+                    for phase in phases
+                    for selector in (
+                        *phase.pre_clicks,
+                        *(item.selector for item in phase.inputs),
+                        phase.submit_selector,
+                    )
+                ]
                 try:
                     missing = [
                         selector for selector in selectors
@@ -166,7 +178,7 @@ class LoginSession:
                 if missing:
                     return LoginOutcome(
                         "structural",
-                        "ساختار فرم ورود تغییر کرده است؛ پیش از دریافت رمز باید مسیر دوباره تحلیل شود.",
+                        "ساختار یکی از روش‌های ورود تغییر کرده است؛ پیش از دریافت رمز باید مسیر دوباره تحلیل شود.",
                         path=self.path,
                     )
             if self.path is None:

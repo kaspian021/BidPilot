@@ -185,6 +185,15 @@ class LoginSession:
         page, start = self._page, time.monotonic()
         while (elapsed := time.monotonic() - start) < _SETTLE_S:
             await asyncio.sleep(0.5)
+            # Never let a form submission silently hand the authenticated browser to another host.
+            # OAuth flows that leave the marketplace are stopped and can use the explicit fallback.
+            if not same_site(str(page.url), self.base_url):
+                return LoginOutcome(
+                    "failed",
+                    "سایت ورود را به دامنهٔ دیگری هدایت کرد؛ برای امنیت نشست متوقف شد. "
+                    "در صورت نیاز از روش اتصال دستی نشست استفاده کن.",
+                    path=self.path,
+                )
             if await ll.has_captcha(page):
                 return LoginOutcome("captcha", "سایت بعد از ارسال کپچا نشان داد.", path=self.path)
             if await self._logged_in(elapsed):

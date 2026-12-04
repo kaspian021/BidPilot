@@ -426,7 +426,18 @@ DEFAULT_SITE = "parscoders"
 
 
 def site_label(site: str) -> str:
-    return SITE_LABELS.get(site, (site, ""))[0]
+    known = SITE_LABELS.get(site)
+    if known:
+        return known[0]
+    try:
+        from .site_registry import get_site_registry
+
+        record = get_site_registry().get(site)
+        if record and record.get("status") == "approved":
+            return str(record.get("name") or site)
+    except Exception:
+        pass
+    return site
 
 
 def _marketplace_choices() -> list[Choice]:
@@ -434,7 +445,7 @@ def _marketplace_choices() -> list[Choice]:
 
     choices: list[Choice] = []
     for name in available_sources():
-        label, description = SITE_LABELS.get(name, (name, "افزودن سایت جدید فقط با یک فایل YAML."))
+        label, description = SITE_LABELS.get(name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot"))
         choices.append(Choice(name, label, description))
     # the mock source is useful first, the real ones after
     choices.sort(key=lambda c: (c.value == "mock", c.value))
@@ -485,17 +496,22 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             key_fn=_cred_key("method"),
             choices=[
                 Choice(
+                    "auto",
+                    "ورود هوشمند در مرورگر ایزوله (پیشنهادی)",
+                    "BidPilot فرم را در مرورگر جداگانه تحلیل می‌کند؛ رمز و کد فقط برای همان نشست استفاده می‌شوند. اگر سایت کپچا یا ورود خارجی داشت، اتصال دستی نشست در دسترس است.",
+                ),
+                Choice(
                     "credentials",
-                    "نام کاربری و رمز عبور",
-                    "ربات خودش لاگین می‌کند؛ اگر سایت کپچا داشت، از روش کوکی استفاده کن.",
+                    "نام کاربری و رمز عبور (روش قدیمی)",
+                    "فقط برای سایت‌های سازگار؛ رمز پس از ورود موفق و تأییدشده رمزنگاری می‌شود.",
                 ),
                 Choice(
                     "cookie",
-                    "کوکی نشست (ساده‌تر و مطمئن‌تر)",
-                    "از مرورگر، بعد از لاگین، مقدار PHPSESSID را کپی کن.",
+                    "اتصال دستی نشست",
+                    "در مرورگر خودت وارد شو و کوکی نشست را در صورت نیاز وارد کن.",
                 ),
             ],
-            default="cookie",
+            default="auto",
             when=_needs_account,
         ),
         Question(
@@ -504,7 +520,7 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             stage="market",
             key_fn=_cred_key("username"),
             help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _needs_account(s) and site_method(s) != "cookie",
+            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
         ),
         Question(
             key="credentials",
@@ -512,7 +528,7 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             kind="secret",
             stage="market",
             key_fn=_cred_key("password"),
-            when=lambda s: _needs_account(s) and site_method(s) != "cookie",
+            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
         ),
         Question(
             key="credentials",

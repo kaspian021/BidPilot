@@ -4375,6 +4375,19 @@ class BotService:
                     manager.mark_paused(site, reason=f"login_not_proven:{result.status}")
             except Exception:  # noqa: BLE001 - fail closed in the site readiness check
                 pass
+            try:
+                state = manager.state(site)
+                if state.get("login_state") != "ready":
+                    await self.send(
+                        chat_id,
+                        f"⏸ مسیر ورود «{escape(site_label(site))}» هنوز با ورود موفق تأیید نشده است؛ "
+                        "این سایت برای همه کاربران غیرفعال می‌ماند. کوکی دستی جایگزین تأیید مسیر ورود نیست. "
+                        "بعداً /market را بزن تا تحلیل و آزمون دوباره انجام شود."
+                    )
+                    return
+            except Exception:  # noqa: BLE001
+                await self.send(chat_id, "⏸ وضعیت مسیر ورود قابل تأیید نیست؛ سایت برای امنیت متوقف می‌ماند.")
+                return
         if result.status == "ok" and result.cookie_header:
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")

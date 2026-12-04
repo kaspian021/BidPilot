@@ -60,11 +60,7 @@ class LoginPathManager:
             # The site requires CAPTCHA or an external identity provider. A user's
             # own manually issued session may be used, but no shared auto-login path.
             return True
-        return bool(
-            state["has_path"]
-            and state["login_state"] == "ready"
-            and self.stored(site) is not None
-        )
+        return bool(state["has_path"] and state["login_state"] == "ready" and self.stored(site) is not None)
 
     def pending(self, site: str) -> tuple[int, LoginPath] | None:
         """A sanitized but unproven route; usable only to attempt login, never for bidding."""
@@ -102,9 +98,7 @@ class LoginPathManager:
             login_state_reason=str(reason)[:160],
         )
 
-    def mark_manual_only(
-        self, site: str, *, reason: str, owner_id: str | None = None
-    ) -> None:
+    def mark_manual_only(self, site: str, *, reason: str, owner_id: str | None = None) -> None:
         """Disable shared automation and require each user to authenticate manually."""
         metadata = self.store.metadata(site)
         current_owner = str(metadata.get("relogin_owner") or "")
@@ -120,9 +114,7 @@ class LoginPathManager:
             login_state_reason=str(reason)[:160],
         )
 
-    def mark_paused(
-        self, site: str, *, reason: str, owner_id: str | None = None
-    ) -> None:
+    def mark_paused(self, site: str, *, reason: str, owner_id: str | None = None) -> None:
         metadata = self.store.metadata(site)
         current_owner = str(metadata.get("relogin_owner") or "")
         if owner_id is not None and current_owner and current_owner != str(owner_id):

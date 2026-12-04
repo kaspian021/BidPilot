@@ -79,8 +79,8 @@ def test_password_login_with_one_wrong_attempt_and_secret_deletion():
     async def go():
         assert await wiz.start() is None
         assert "شماره موبایل" in sent[-1]
-        assert await wiz.on_text("0912", 10) is None and deleted == []  # identifier is not secret
-        assert await wiz.on_text("bad", 11) is None and deleted == [11]  # password is wiped from the chat
+        assert await wiz.on_text("0912", 10) is None and deleted == [10]  # identifier is private too
+        assert await wiz.on_text("bad", 11) is None and deleted == [10, 11]  # password is wiped
         assert "رمز اشتباه" in " ".join(sent)
         await wiz.on_text("0912", 12)
         res = await wiz.on_text("good", 13)
@@ -89,7 +89,7 @@ def test_password_login_with_one_wrong_attempt_and_secret_deletion():
     res = run(go())
     assert res.status == "ok" and res.cookie_header == "sess=1" and session.closed
     assert session.submitted == [["0912", "bad"], ["0912", "good"]]
-    assert deleted == [11, 13]
+    assert deleted == [10, 11, 12, 13]
 
 
 def test_sms_two_step_flow_asks_for_the_code_second():

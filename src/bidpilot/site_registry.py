@@ -31,12 +31,25 @@ from .sitepath.schema import check_selector
 log = logging.getLogger(__name__)
 
 _MAX_HTML_BYTES = 1_000_000
-_MAX_PAGES = 6
-_MAX_SNAPSHOT_CHARS = 15_000
+_MAX_PAGES = 9
+_MAX_SNAPSHOT_CHARS = 24_000
 _SITE_KEY_OK = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 _BAD_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".invalid", ".example")
 _PROJECT_WORDS = re.compile(r"project|projects|job|jobs|task|tasks|gig|پروژه|کار|سفارش", re.I)
 _LOGIN_WORDS = re.compile(r"login|sign.?in|auth|ورود|وارد", re.I)
+_TRUST_WORDS = re.compile(
+    r"about|company|contact|support|terms|conditions|privacy|policy|refund|payment|dispute|"
+    r"درباره|تماس|پشتیبانی|قوانین|شرایط|حریم|بازپرداخت|پرداخت|اختلاف|شکایت",
+    re.I,
+)
+_TRUST_PAGE_LABELS = {
+    "شناسه و معرفی مجموعه": re.compile(r"about|company|درباره|معرفی", re.I),
+    "راه ارتباط با سایت": re.compile(r"contact|support|تماس|پشتیبانی", re.I),
+    "شرایط و قوانین": re.compile(r"terms|conditions|قوانین|شرایط", re.I),
+    "سیاست حریم خصوصی": re.compile(r"privacy|حریم خصوصی", re.I),
+    "سیاست پرداخت یا بازپرداخت": re.compile(r"payment|refund|پرداخت|بازپرداخت", re.I),
+    "سازوکار اختلاف و شکایت": re.compile(r"dispute|complaint|اختلاف|شکایت", re.I),
+}
 
 
 def _same_origin(url: str, base_url: str) -> bool:
@@ -128,6 +141,13 @@ class SiteAnalysis(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     summary: str = Field(default="", max_length=300)
     evidence: list[str] = Field(default_factory=list, max_length=8)
+    trust_assessment: str = Field(
+        default="اطلاعات عمومی برای ارزیابی اعتبار کافی نیست؛ بررسی مستقل لازم است.",
+        max_length=400,
+    )
+    # Public-page availability is computed by the server, not trusted from the LLM.
+    trust_signals: list[str] = Field(default_factory=list, max_length=8)
+    trust_risks: list[str] = Field(default_factory=list, max_length=8)
     login_path: str = "/login"
     listing_path: str
     card_selector: str
@@ -163,7 +183,7 @@ class SiteAnalysis(BaseModel):
             raise ValueError("summary contains control characters")
         return value.strip()
 
-    @field_validator("evidence")
+    @field_validator("evidence", "trust_signals", "trust_risks")
     @classmethod
     def _evidence(cls, values: list[str]) -> list[str]:
         clean = []
@@ -176,6 +196,14 @@ class SiteAnalysis(BaseModel):
             ):
                 clean.append(item)
         return clean
+
+    @field_validator("trust_assessment")
+    @classmethod
+    def _trust_assessment(cls, value: str) -> str:
+        value = re.sub(r"\s+", " ", value).strip()
+        if len(value) > 400 or any(ord(char) < 32 for char in value):
+            raise ValueError("unsafe trust assessment")
+        return value
 
     @field_validator("login_path", "listing_path")
     @classmethod
@@ -691,10 +719,16 @@ Return JSON with exactly these fields:
  "proposal_selector": "CSS selector if visible, else empty string",
  "days_selector": "CSS selector if visible, else empty string",
  "submit_selector": "CSS selector if visible, else empty string",
- "success_markers": ["visible success wording, optional"]
+ "success_markers": ["visible success wording, optional"],
+ "trust_assessment": "Persian summary of observable public transparency signals and uncertainty"
 }
 All paths must be same-site relative paths beginning with /. detail_path_template must contain exactly one {external_id}.
 Selectors must be grounded in the supplied page evidence. If unsure, use a conservative CSS selector from visible tags/classes.
+Assess trust only from the supplied public pages: identify whether the operator is named, contact details, terms, privacy,
+payment/refund and dispute policies are visible, and any concrete warning signs such as requests to pay off-platform.
+Do not say the site is trustworthy or reputable merely because it claims to be. Do not invent reviews, licenses,
+company registration, user counts, payment protection or reputation. State clearly when evidence is insufficient.
+This is a public-information screening, not proof of legal status, financial solvency or real-world reputation.
 If the pages do not prove that this is a freelance project marketplace, set is_freelance_marketplace=false, confidence below 0.8, and provide the evidence.
 Do not mark a site as a marketplace merely because the homepage says "jobs" or "work".
 Do not infer or claim that login is supported by API/OAuth unless the page makes that visible."""
@@ -796,9 +830,21 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         candidates: list[str] = []
         for path, label in links:
             if (
-                _PROJECT_WORDS.search(path) or _PROJECT_WORDS.search(label) or _LOGIN_WORDS.search(label)
+                _PROJECT_WORDS.search(path)
+                or _PROJECT_WORDS.search(label)
+                or _LOGIN_WORDS.search(path)
+                or _LOGIN_WORDS.search(label)
+                or _TRUST_WORDS.search(path)
+                or _TRUST_WORDS.search(label)
             ) and path not in candidates:
                 candidates.append(path)
+        candidates.sort(
+            key=lambda item: (
+                0 if _PROJECT_WORDS.search(item) else
+                1 if _LOGIN_WORDS.search(item) else
+                2
+            )
+        )
         for path in candidates[: _MAX_PAGES - 1]:
             try:
                 url = urljoin(base_url + "/", path.lstrip("/"))
@@ -819,9 +865,11 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     raw = parse_json_object(getattr(response, "text", "") or "")
     if not raw:
         raise ValueError("هوش مصنوعی نتوانست نتیجهٔ ساختاریافته تولید کند.")
-    # Verification fields are server-owned; never accept them from the LLM.
+    # Runtime/trust-page availability is server-owned; never accept it from the LLM.
     raw.pop("bid_ready", None)
     raw.pop("bid_validation_note", None)
+    raw.pop("trust_signals", None)
+    raw.pop("trust_risks", None)
     try:
         analysis = SiteAnalysis.model_validate(raw)
     except ValidationError as exc:
@@ -829,6 +877,22 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         raise ValueError(f"خروجی تحلیل سایت معتبر نیست: {'.'.join(map(str, first.get('loc', [])))}") from exc
     if not analysis.is_freelance_marketplace or analysis.confidence < 0.80:
         raise ValueError("شواهد کافی برای تأیید یک بازار فریلنسری پیدا نشد؛ این سایت به فهرست اضافه نشد.")
+    observed_signals: list[str] = []
+    for page in pages:
+        page_identity = f"{page.get('url', '')} {page.get('title', '')}"
+        for label, pattern in _TRUST_PAGE_LABELS.items():
+            if pattern.search(page_identity) and label not in observed_signals:
+                observed_signals.append(label)
+    missing_signals = [
+        label for label in _TRUST_PAGE_LABELS if label not in observed_signals
+    ]
+    trust_risks = [
+        f"صفحهٔ عمومی «{label}» در صفحات بررسی‌شده پیدا نشد."
+        for label in missing_signals
+    ]
+    analysis = analysis.model_copy(
+        update={"trust_signals": observed_signals, "trust_risks": trust_risks}
+    )
     # Validate the generated listing selectors against a fetched same-origin listing page.
     listing_url = urljoin(base_url + "/", analysis.listing_path.lstrip("/"))
     async with httpx.AsyncClient(

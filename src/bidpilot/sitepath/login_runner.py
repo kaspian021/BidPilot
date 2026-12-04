@@ -272,7 +272,7 @@ class LoginSession:
             explicit_logout_markers = [
                 marker
                 for marker in self.path.logged_in_markers
-                if re.search(r"(خروج|logout|log\\s*out|sign\\s*out)", marker, re.IGNORECASE)
+                if re.search(r"(خروج|logout|log\s*out|sign\s*out)", marker, re.IGNORECASE)
             ]
             marker_candidates = [
                 *explicit_logout_markers,

@@ -36,18 +36,27 @@ jobs:
                   text = text.replace(old, new, 1)
               file.write_text(text, encoding="utf-8")
 
+          import re
+
+          bot_path = Path("src/bidpilot/bot.py")
+          bot = bot_path.read_text(encoding="utf-8")
+          helper = re.search(
+              r"# Admin helpers alias - bot\\.py historically used esc/hr as short names\\nesc = escape\\n+def hr\\(\\) -> str:\\n    return [^\\n]+",
+              bot,
+          )
+          if not helper:
+              raise SystemExit("bot.py: helper block not found")
+          helper_block = helper.group(0)
+          bot = bot[:helper.start()] + bot[helper.end():]
+          marker = "from .sitecheck import check_site\\n"
+          if bot.count(marker) != 1:
+              raise SystemExit("bot.py: expected one final module import marker")
+          bot = bot.replace(marker, marker + "\\n" + helper_block + "\\n\\n", 1)
+          bot_path.write_text(bot, encoding="utf-8")
           edit("src/bidpilot/bot.py", [
               (
-                  "# Admin helpers alias - bot.py historically used esc/hr as short names\nesc = escape\n\ndef hr() -> str:\n    return \"───────────────\"\n\n\nimport httpx\n",
-                  "import httpx\n",
-              ),
-              (
-                  "from .sitecheck import check_site\n\nlog = logging.getLogger(__name__)\n",
-                  "from .sitecheck import check_site\n\n# Admin helpers alias - bot.py historically used esc/hr as short names\nesc = escape\n\n\ndef hr() -> str:\n    return \"───────────────\"\n\n\nlog = logging.getLogger(__name__)\n",
-              ),
-              (
-                  "raise BotAPIError(f\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\")",
-                  "raise BotAPIError(f\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\") from None",
+                  "raise BotAPIError(f\\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\\")",
+                  "raise BotAPIError(f\\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\\") from None",
               ),
           ])
           edit("src/bidpilot/digest.py", [

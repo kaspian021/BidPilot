@@ -922,6 +922,30 @@ def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -
     ]
 
 
+def site_cookie_questions(
+    store: SettingsStore, chat_id: str | int, site: str
+) -> list[Question]:
+    """Manual session-cookie fallback scoped to the exact marketplace being connected."""
+    from .per_user import user_key
+
+    label = site_label(site)
+    return [
+        Question(
+            key=f"credentials.{site}.cookie",
+            prompt=f"کوکی نشست حساب «{label}» را بفرست",
+            kind="secret",
+            stage="market",
+            key_fn=lambda s: user_key(chat_id, f"credentials.{site}.cookie"),
+            help=(
+                f"فقط نشست همین دامنهٔ «{label}» را پس از ورود در مرورگر کپی کن. "
+                "در صورت پشتیبانی سایت، سرآیند کوکیِ همان دامنه را با قالب name=value; other=value بفرست؛ "
+                "کوکی یا توکن سایت دیگری را ارسال نکن."
+            ),
+            validator=lambda value: None if str(value or "").strip() else "کوکی خالی است؛ دوباره بفرست.",
+        )
+    ]
+
+
 def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user marketplace — each user picks their own site + credentials."""
     from .per_user import get_user, user_key

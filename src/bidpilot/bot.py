@@ -696,9 +696,7 @@ class BotService:
             command, _, rest = text.partition(" ")
             await self.handle_command(str(chat_id), command.lower(), rest.strip())
             return
-        await self.handle_text(
-            str(chat_id), text, message_id=message.get("message_id")
-        )
+        await self.handle_text(str(chat_id), text, message_id=message.get("message_id"))
 
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data") or "")
@@ -1694,7 +1692,13 @@ class BotService:
         ]
         for row in rows:
             if row["active"]:
-                mark = "🟢" if row["site"] in running and row["ready"] else "⏳" if row["site"] in running else "⏸"
+                mark = (
+                    "🟢"
+                    if row["site"] in running and row["ready"]
+                    else "⏳"
+                    if row["site"] in running
+                    else "⏸"
+                )
             else:
                 mark = "✅" if row["ready"] else "⚪️"
             note = ""
@@ -3764,18 +3768,14 @@ class BotService:
         rows.append([{"text": "لغو", "callback_data": "cmd:cancel"}])
         return {"inline_keyboard": rows}
 
-    async def handle_text(
-        self, chat_id: str, text: str, *, message_id: int | str | None = None
-    ) -> None:
+    async def handle_text(self, chat_id: str, text: str, *, message_id: int | str | None = None) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             await self.send(chat_id, "دستور را نمی‌شناسم.\n\n" + HELP_TEXT, self._menu_keyboard())
             return
         await self._consume_answer(chat_id, text, message_id=message_id)
 
-    async def _consume_answer(
-        self, chat_id: str, raw: Any, *, message_id: int | str | None = None
-    ) -> None:
+    async def _consume_answer(self, chat_id: str, raw: Any, *, message_id: int | str | None = None) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             return
@@ -4011,11 +4011,15 @@ class BotService:
             await self.send(chat_id, "✅ تنظیمات تکمیلی ذخیره شد.")
             from .per_user import get_user
 
-            site = str(
-                get_user(self.store, chat_id, "marketplace.login_site")
-                or get_user(self.store, chat_id, "marketplace.name")
-                or ""
-            ).strip().lower()
+            site = (
+                str(
+                    get_user(self.store, chat_id, "marketplace.login_site")
+                    or get_user(self.store, chat_id, "marketplace.name")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
             if not site:
                 await self.send(chat_id, "⚠️ سایت انتخاب نشده؛ برای اتصال سایت /market را بزن.")
                 await self._show_dashboard(chat_id)
@@ -4025,9 +4029,7 @@ class BotService:
         if flow.mark_complete:
             mark_setup_complete(
                 self.store,
-                complete=not missing_steps(
-                    self.store, include_recommended=False, include_credentials=False
-                ),
+                complete=not missing_steps(self.store, include_recommended=False, include_credentials=False),
             )
             # referral qualification happens async
             try:
@@ -4105,7 +4107,7 @@ class BotService:
                 if get_login_manager().state(site).get("login_state") == "manual_only":
                     await self.send(
                         chat_id,
-                        "❌ نشست این سایت تأیید نشد. در مرورگر دوباره وارد حساب شو و کوکیِ تازهٔ همین دامنه را بفرست."
+                        "❌ نشست این سایت تأیید نشد. در مرورگر دوباره وارد حساب شو و کوکیِ تازهٔ همین دامنه را بفرست.",
                     )
                     await self._start_flow(
                         chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
@@ -4198,25 +4200,15 @@ class BotService:
         login_method_lines: list[str] = []
         if login_profile is not None and login_profile.methods:
             for method in login_profile.methods:
-                inputs = [
-                    item.label
-                    for phase in method.phases
-                    for item in phase.inputs
-                ]
+                inputs = [item.label for phase in method.phases for item in phase.inputs]
                 login_method_lines.append(
                     f"• {escape(method.label)}: "
                     f"{escape(method.description)}؛ فیلدها: "
                     f"{escape('، '.join(inputs))}"
                 )
         elif login_profile is not None:
-            inputs = [
-                item.label
-                for phase in login_profile.phases
-                for item in phase.inputs
-            ]
-            login_method_lines.append(
-                "• روش مشاهده‌شده: " + escape("، ".join(inputs))
-            )
+            inputs = [item.label for phase in login_profile.phases for item in phase.inputs]
+            login_method_lines.append("• روش مشاهده‌شده: " + escape("، ".join(inputs)))
         login_methods_text = (
             "\n".join(login_method_lines)
             if login_method_lines
@@ -4396,7 +4388,7 @@ class BotService:
                 chat_id,
                 f"🔐 روش ورود «{escape(site_label(site))}» به کپچا یا سرویس هویت بیرونی وابسته است. "
                 "ربات آن را دور نمی‌زند؛ فقط نشست شخصی‌ای را می‌پذیرد که خودت در همان سایت ایجاد کرده‌ای. "
-                "این نشست رمزنگاری و توسط خود سایت بررسی می‌شود."
+                "این نشست رمزنگاری و توسط خود سایت بررسی می‌شود.",
             )
             await self._start_flow(
                 chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
@@ -4410,12 +4402,16 @@ class BotService:
         from .per_user import get_user
         from .user_sites import user_sites
 
-        site = str(
-            get_user(self.store, chat_id, "marketplace.login_site")
-            or get_user(self.store, chat_id, "marketplace.name")
-            or self.store.get("marketplace.name")
-            or user_sites(self.store, chat_id)[0]
-        ).strip().lower()
+        site = (
+            str(
+                get_user(self.store, chat_id, "marketplace.login_site")
+                or get_user(self.store, chat_id, "marketplace.name")
+                or self.store.get("marketplace.name")
+                or user_sites(self.store, chat_id)[0]
+            )
+            .strip()
+            .lower()
+        )
         method = (
             get_user(self.store, chat_id, f"credentials.{site}.method")
             or self.store.get(f"credentials.{site}.method")

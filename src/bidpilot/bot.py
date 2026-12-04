@@ -1666,16 +1666,21 @@ class BotService:
         ]
         for row in rows:
             if row["active"]:
-                mark = "🟢" if row["site"] in running else "⏸"
+                mark = "🟢" if row["site"] in running and row["ready"] else "⏳" if row["site"] in running else "⏸"
             else:
                 mark = "✅" if row["ready"] else "⚪️"
             note = ""
             if row["active"] and row["site"] in running:
-                note = (
-                    "\n     <i>در حال استفاده</i>"
-                    if row["ready"]
-                    else "\n     <i>انتخاب شده ولی حسابش وصل نیست — /market</i>"
-                )
+                if row["ready"]:
+                    note = "\n     <i>در حال استفاده</i>"
+                elif not row.get("login_path_ready", True):
+                    state = row.get("login_state", "unlearned")
+                    if state in {"relearning", "paused"}:
+                        note = "\n     <i>ورود سایت موقتاً متوقف است؛ تحلیل مسیر در انتظار تأیید — /market</i>"
+                    else:
+                        note = "\n     <i>مسیر ورود هنوز با موفقیت تأیید نشده — /market</i>"
+                else:
+                    note = "\n     <i>حساب این سایت وصل نیست — /market</i>"
             elif row["active"]:
                 note = "\n     <i>منتظر ظرفیت پلن — /plans</i>"
             lines.append(f"{mark} <b>{escape(row['label'])}</b>\n     {escape(row['summary'])}{note}")

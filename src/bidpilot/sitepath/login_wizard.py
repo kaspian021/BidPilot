@@ -207,12 +207,21 @@ class LoginWizard:
                 description = f" — {escape(option.description)}" if option.description else ""
                 lines.append(f"{index}) <b>{escape(option.label)}</b>{description}")
             lines.append("شمارهٔ روش را بفرست؛ برای لغو /cancel.")
+            lines.append(
+                "🔒 امنیت: رمز و کد یک‌بارمصرف فقط در مرورگر ایزوله وارد می‌شوند و در مسیر مشترک ذخیره نمی‌شوند؛ "
+                "مسیر مشترک فقط مراحل و انتخابگرهای بدون اطلاعات حساب را نگه می‌دارد."
+            )
             await self.send("\n".join(lines))
             return None
         if outcome.status == "need_input":
             self.inputs, self.values = outcome.inputs, []
             if outcome.user_note:
                 await self.send(f"ℹ️ {escape(outcome.user_note)}")
+            if any(item.secret for item in self.inputs):
+                await self.send(
+                    "🔒 رمز و کد فقط برای همین ورود استفاده می‌شوند؛ پیام ورودی محرمانه حذف می‌شود "
+                    "و مقدار آن وارد مسیر مشترک سایت نخواهد شد."
+                )
             await self._ask_next()
             return None
         if outcome.status == "ok":

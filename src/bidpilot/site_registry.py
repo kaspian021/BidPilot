@@ -364,6 +364,8 @@ class SiteRegistryStore:
                 "bid_validation_note": analysis.bid_validation_note,
                 "bid_enabled_by": None,
                 "bid_enabled_at": None,
+                "bid_disabled_by": None,
+                "bid_disabled_at": None,
                 "analysis": analysis.model_dump(mode="json"),
                 # Publishing a site never implicitly authorizes live proposal submission.
                 "config": analysis.market_config(base_url, bid_enabled=False),
@@ -399,6 +401,8 @@ class SiteRegistryStore:
                     record["bid_validation_note"] = analysis.bid_validation_note
                     record["bid_enabled_by"] = None
                     record["bid_enabled_at"] = None
+                    record["bid_disabled_by"] = None
+                    record["bid_disabled_at"] = None
                     record["config"] = analysis.market_config(
                         str(record.get("base_url") or ""), bid_enabled=False
                     )
@@ -428,8 +432,32 @@ class SiteRegistryStore:
                 record["bid_validation_note"] = analysis.bid_validation_note
                 record["bid_enabled_by"] = str(admin_id)
                 record["bid_enabled_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                record["bid_disabled_by"] = None
+                record["bid_disabled_at"] = None
                 record["config"] = analysis.market_config(
                     str(record.get("base_url") or ""), bid_enabled=True
+                )
+                self._save(records)
+                return dict(record)
+            raise KeyError("سایت تأییدشده پیدا نشد.")
+
+    def disable_bidding(self, site_id: str, *, admin_id: str) -> dict[str, Any]:
+        """Immediately revoke custom-site live-bid permission and restore read-only mode."""
+        with self._lock:
+            records = self._load()
+            for record in records:
+                if record.get("site_id") != site_id:
+                    continue
+                if record.get("status") != "approved":
+                    raise ValueError("فقط سایت منتشرشده را می‌توان تغییر داد.")
+                if not record.get("bid_enabled"):
+                    raise ValueError("ارسال پیشنهاد برای این سایت از قبل خاموش است.")
+                analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
+                record["bid_enabled"] = False
+                record["bid_disabled_by"] = str(admin_id)
+                record["bid_disabled_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                record["config"] = analysis.market_config(
+                    str(record.get("base_url") or ""), bid_enabled=False
                 )
                 self._save(records)
                 return dict(record)

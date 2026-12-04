@@ -8,7 +8,6 @@ and the queue that connects the (sync) wizard to the (async) analysis.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import httpx
 import pytest

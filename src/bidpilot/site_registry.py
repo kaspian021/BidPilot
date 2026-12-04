@@ -633,6 +633,16 @@ def _page_snapshot(url: str, html: str) -> tuple[str, dict[str, Any], list[tuple
                     links.append((path, label))
     controls: list[dict[str, str]] = []
     raw = BeautifulSoup(html, "lxml")
+    forms: list[dict[str, str | bool]] = []
+    for form in raw.select("form")[:20]:
+        action = str(form.get("action") or url)
+        forms.append(
+            {
+                "method": str(form.get("method") or "get").lower(),
+                "same_origin_action": _same_origin(urljoin(url, action), url),
+                "target_self": str(form.get("target") or "").lower() in {"", "_self"},
+            }
+        )
     for node in raw.select("input,textarea,select,button,[role='button']")[:60]:
         typ = str(node.get("type") or "").lower()
         if typ == "hidden":
@@ -641,14 +651,30 @@ def _page_snapshot(url: str, html: str) -> tuple[str, dict[str, Any], list[tuple
         for attr in ("name", "id", "placeholder", "autocomplete", "aria-label", "role"):
             if node.get(attr):
                 item[attr] = str(node.get(attr))[:90]
-        # Never include value attributes, textarea contents, or button text that may contain PII.
-        if item.get("name") or item.get("id") or item.get("placeholder") or item.get("aria-label"):
+        # Give the login analyser visible labels without ever passing form values.
+        node_id = str(node.get("id") or "")
+        label = raw.find("label", attrs={"for": node_id}) if node_id else None
+        if label is None:
+            label = node.find_parent("label")
+        label_text = re.sub(r"\\s+", " ", label.get_text(" ", strip=True)) if label else ""
+        button_text = (
+            re.sub(r"\\s+", " ", node.get_text(" ", strip=True))
+            if node.name == "button" or node.get("role") == "button"
+            else ""
+        )
+        if label_text:
+            item["label"] = label_text[:90]
+        if button_text:
+            item["button_text"] = button_text[:90]
+        # Deliberately never include value attributes, textarea contents or selected options.
+        if any(item.get(key) for key in ("name", "id", "placeholder", "aria-label", "label", "button_text")):
             controls.append(item)
     snapshot = {
         "url": url,
         "title": title,
         "text": text[:4200],
         "links": [{"path": path, "label": label} for path, label in links[:35]],
+        "forms": forms,
         "controls": controls[:30],
     }
     return title, snapshot, links

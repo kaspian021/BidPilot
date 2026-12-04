@@ -945,7 +945,71 @@ class HtmlMarketSource(Source):
             return None
         return form, payload, str(cta_page.url)
 
+    def _playbook_mode(self) -> str:
+        mode = str((self.settings.get("bid") or {}).get("playbook", "auto")).strip().lower()
+        return "off" if mode in {"off", "false", "no", "0"} else "auto"
+
+    def _playbook_llm(self) -> Any | None:
+        """A client on the *current user's* own key; None when no key/provider is available."""
+        providers = self._discovery_providers()
+        if not providers:
+            return None
+        try:
+            client = build_client(providers[0], self.config.llm)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("%s: playbook llm unavailable (%s)", self.name, exc)
+            return None
+        self._llm_clients.append(client)
+        return client
+
     async def submit_bid(
+        self,
+        project: Project,
+        proposal: Proposal,
+        amount: int,
+        delivery_days: int | None,
+    ) -> SubmissionResult:
+        """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        if self._playbook_mode() == "off":
+            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+        from ..sitepath import get_manager
+
+        bid_cfg = self.settings.get("bid") or {}
+        detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
+        page_url = urljoin(self.base_url, detail_path.format(external_id=project.external_id, url=project.url))
+        try:
+            if not self.credentials_present():
+                await self.login()
+            if not self.credentials_present():
+                raise RuntimeError("no credentials")
+            cookies = (await self.client()).cookies
+        except Exception:  # noqa: BLE001 - builtin flow will report the real problem
+            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+        common = {
+            "page_url": page_url,
+            "base_url": self.base_url,
+            "cookies": cookies,
+            "user_agent": self.config.runtime.user_agent,
+            "bid_cfg": {**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
+            "auth_cfg": self.settings.get("auth") or {},
+        }
+        return await get_manager(getattr(self.config, "data_dir", "data")).submit(
+            site=self.name,
+            legacy=lambda: self._submit_bid_builtin(project, proposal, amount, delivery_days),
+            llm_factory=self._playbook_llm,
+            run_kwargs={
+                **common,
+                "amount": amount,
+                "days": delivery_days,
+                "description": proposal.text,
+                "valid_days": bid_cfg.get("valid_days"),
+                "source_name": self.name,
+                "project_id": str(project.external_id),
+            },
+            learn_kwargs=common,
+        )
+
+    async def _submit_bid_builtin(
         self,
         project: Project,
         proposal: Proposal,

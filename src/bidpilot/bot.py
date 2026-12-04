@@ -4066,7 +4066,19 @@ class BotService:
                 set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
             await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
             if not await self._post_setup(chat_id, site=site):
-                await self._start_smart_login(chat_id, site)
+                from .sitepath.login_manager import get_login_manager
+                from .onboarding import site_cookie_questions
+
+                if get_login_manager().state(site).get("login_state") == "manual_only":
+                    await self.send(
+                        chat_id,
+                        "❌ نشست این سایت تأیید نشد. در مرورگر دوباره وارد حساب شو و کوکیِ تازهٔ همین دامنه را بفرست."
+                    )
+                    await self._start_flow(
+                        chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+                    )
+                else:
+                    await self._start_smart_login(chat_id, site)
             return
         if flow.name == "market":
             if await self._maybe_smart_login(chat_id):
@@ -4291,6 +4303,23 @@ class BotService:
         existing = site_credentials(site, self.store, chat_id=chat_id)
         if existing.verified_ready and await self._post_setup(chat_id, site=site):
             return True
+        from .sitepath.login_manager import get_login_manager
+        from .onboarding import site_cookie_questions
+        from .per_user import set_user
+
+        login_state = get_login_manager().state(site).get("login_state")
+        if login_state == "manual_only":
+            set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+            await self.send(
+                chat_id,
+                f"🔐 روش ورود «{escape(site_label(site))}» به کپچا یا سرویس هویت بیرونی وابسته است. "
+                "ربات آن را دور نمی‌زند؛ فقط نشست شخصی‌ای را می‌پذیرد که خودت در همان سایت ایجاد کرده‌ای. "
+                "این نشست رمزنگاری و توسط خود سایت بررسی می‌شود."
+            )
+            await self._start_flow(
+                chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+            )
+            return True
         await self._start_smart_login(chat_id, site)
         return True
 
@@ -4417,30 +4446,29 @@ class BotService:
             # The shared login path is globally unavailable until a successful re-learn.
             return
         if result.status != "ok":
-            # Release the shared learning lease but keep the route disabled if the
-            # initiating user cannot prove the replacement path (e.g. bad credentials).
             try:
                 from .sitepath.login_manager import get_login_manager
 
                 manager = get_login_manager()
                 state = manager.state(site)
-                if (
+                if result.reason in {"captcha", "external_auth"}:
+                    manager.mark_manual_only(
+                        site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
+                    )
+                elif (
                     state.get("login_state") == "relearning"
                     and str(state.get("relogin_owner") or "") == str(chat_id)
                 ):
                     manager.mark_paused(
                         site, reason=f"login_not_proven:{result.status}", owner_id=chat_id
                     )
-            except Exception:  # noqa: BLE001 - fail closed in the site readiness check
-                pass
-            try:
                 state = manager.state(site)
-                if state.get("login_state") != "ready":
+                if state.get("login_state") not in {"ready", "manual_only"}:
                     await self.send(
                         chat_id,
                         f"⏸ مسیر ورود «{escape(site_label(site))}» هنوز با ورود موفق تأیید نشده است؛ "
-                        "این سایت برای همه کاربران غیرفعال می‌ماند. کوکی دستی جایگزین تأیید مسیر ورود نیست. "
-                        "بعداً /market را بزن تا تحلیل و آزمون دوباره انجام شود."
+                        "سایت برای همه غیرفعال می‌ماند. اطلاعات ورود یا کوکی دستی، جایگزین تأیید مسیر نیست. "
+                        "برای ادامه بعداً /market را بزن."
                     )
                     return
             except Exception:  # noqa: BLE001

@@ -597,6 +597,14 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        # A marketplace under global login-path repair is fully paused in LIVE mode:
+        # do not keep polling it or feed stale projects to the bidder.
+        if bool(getattr(getattr(self.config, "runtime", None), "live", False)):
+            gate_ok, gate_message = self._verified_login_gate()
+            if not gate_ok:
+                self.last_discovery_error = gate_message
+                log.info("[FETCH][SITE-PAUSED] source=%s reason=%r", self.name, gate_message)
+                return []
         mode = self.discovery_mode()
         ai_enabled = self.ai_discovery_enabled()
         cfg = self.discovery_settings()

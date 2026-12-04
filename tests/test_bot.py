@@ -56,7 +56,6 @@ def make_service(tmp_path, monkeypatch) -> tuple[BotService, FakeAPI, SettingsSt
     return service, api, store
 
 
-
 async def test_manual_site_cookie_is_deleted_from_telegram_before_persistence(tmp_path, monkeypatch):
     from bidpilot.onboarding import site_cookie_questions
     from bidpilot.per_user import get_user, set_user
@@ -70,9 +69,7 @@ async def test_manual_site_cookie_is_deleted_from_telegram_before_persistence(tm
         return True
 
     monkeypatch.setattr(service, "_post_setup", fake_post_setup)
-    await service._start_flow(
-        "777", "market_login_cookie", site_cookie_questions(store, "777", "ponisha")
-    )
+    await service._start_flow("777", "market_login_cookie", site_cookie_questions(store, "777", "ponisha"))
     await service.handle_update(message(777, "sessionid=private-cookie-value", 4242))
 
     assert ("777", 4242) in api.deleted

@@ -1191,27 +1191,23 @@ class BotService:
         # user's queued file. The file just imported is already deleted above.
 
     def _cleanup_upload_file(self, path: str | None) -> None:
-        """Securely delete a single uploaded PDF (ignore missing)."""
+        """Delete one upload entry only when its resolved parent is inside uploads."""
         if not path:
             return
         try:
             from pathlib import Path as _P
 
-            p = _P(str(path)).expanduser()
+            candidate = _P(str(path)).expanduser()
             uploads = self._uploads_dir().resolve()
-            try:
-                target = p.resolve()
-                if uploads in target.parents or target == uploads or str(target).startswith(str(uploads)):
-                    if target.is_file():
-                        target.unlink(missing_ok=True)
-            except Exception:
-                if p.is_file():
-                    try:
-                        p.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+            parent = candidate.parent.resolve()
+            if parent != uploads and uploads not in parent.parents:
+                return
+            entry = parent / candidate.name
+            # Unlink a symlink itself, never the target it points to.
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError):
+            log.debug("Upload cleanup skipped for an untrusted path", exc_info=True)
 
     def _cleanup_old_uploads(self, max_age_hours: int = 24) -> None:
         """Delete tmp_* files older than max_age_hours in uploads."""

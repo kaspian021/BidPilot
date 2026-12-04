@@ -4360,6 +4360,21 @@ class BotService:
         if result.status == "paused":
             # The shared login path is globally unavailable until a successful re-learn.
             return
+        if result.status != "ok":
+            # Release the shared learning lease but keep the route disabled if the
+            # initiating user cannot prove the replacement path (e.g. bad credentials).
+            try:
+                from .sitepath.login_manager import get_login_manager
+
+                manager = get_login_manager()
+                state = manager.state(site)
+                if (
+                    state.get("login_state") == "relearning"
+                    and str(state.get("relogin_owner") or "") == str(chat_id)
+                ):
+                    manager.mark_paused(site, reason=f"login_not_proven:{result.status}")
+            except Exception:  # noqa: BLE001 - fail closed in the site readiness check
+                pass
         if result.status == "ok" and result.cookie_header:
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")

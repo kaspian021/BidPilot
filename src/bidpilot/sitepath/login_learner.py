@@ -73,6 +73,7 @@ _FIELDS_DOC = """Each input: {"kind":"identifier|password|otp|extra","label":"<P
 _PAGE_PROMPT = f"""Analyse this marketplace's login page. Identify EVERY distinct login method visibly offered by the site.
 {_FIELDS_DOC}
 Use only controls and labels that appear in the snapshot. Never invent fields, selectors, URLs, steps or alternative methods.
+Descriptions and user_note must explain only the observed steps and requested fields. Do not claim encryption, HTTPS security, MFA strength, privacy or storage guarantees; those are explained separately by the bot.
 Recognize the exact site-specific requirements: username, email, phone, password, SMS code, email code, or other visible field.
 Do NOT choose one method on behalf of the user. Return each safe available method as a separate option with a concise Persian label and explanation.
 Do NOT propose bypassing CAPTCHA, MFA, rate limits, OAuth provider security, or other access controls. If a method requires a third-party identity provider or CAPTCHA, describe it as unsupported/manual rather than automating it.

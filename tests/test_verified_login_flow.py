@@ -142,3 +142,48 @@ async def test_step3_onboarding_finish_starts_selected_site_login_wizard(tmp_pat
     await service._finish_flow("777", Flow(name="user_market_style_pricing"))
 
     assert started == [("777", "ponisha")]
+
+async def test_saved_cookie_is_not_preflighted_before_the_shared_login_route_is_ready(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from bidpilot import credentials as credentials_module
+    from bidpilot.sitepath import login_manager as login_manager_module
+
+    service, api, store = make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        credentials_module,
+        "site_credentials",
+        lambda *_args, **_kwargs: SimpleNamespace(verified_ready=True),
+    )
+
+    class Manager:
+        def is_available(self, site):
+            assert site == "parscoders"
+            return False
+
+        def state(self, site):
+            assert site == "parscoders"
+            return {"login_state": "unlearned"}
+
+    monkeypatch.setattr(login_manager_module, "get_login_manager", lambda: Manager())
+
+    async def entitlements(_chat_id):
+        return SimpleNamespace(max_sites=3)
+
+    async def preflight(*_args, **_kwargs):
+        raise AssertionError("session preflight must wait until the route is ready")
+
+    started = []
+
+    async def start_login(chat_id, site):
+        started.append((chat_id, site))
+
+    monkeypatch.setattr(service, "_entitlements", entitlements)
+    monkeypatch.setattr(service, "_post_setup", preflight)
+    monkeypatch.setattr(service, "_start_smart_login", start_login)
+
+    assert await service._connect_marketplace_site("777", "parscoders")
+    assert started == [("777", "parscoders")]
+    assert not any("ورود به حساب انجام نشد" in text for text in api.texts)

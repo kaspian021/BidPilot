@@ -70,17 +70,43 @@ _FIELDS_DOC = """Each input: {"kind":"identifier|password|otp|extra","label":"<P
 - label must be natural Persian shown to the user (e.g. «شماره موبایل», «نام کاربری یا ایمیل», «رمز عبور», «کد پیامکی»).
 - Selectors: plain CSS (#id, [name=..], .class, tag), prefer ids/name attributes. Never invent selectors."""
 
-_PAGE_PROMPT = f"""Analyse this login page and describe how to log in.
+_PAGE_PROMPT = f"""Analyse this marketplace's login page. Identify EVERY distinct login method visibly offered by the site.
 {_FIELDS_DOC}
-If the page offers both a password login and an SMS/email-code login, choose the PASSWORD method (fewer steps);
-use pre_clicks (selectors of tabs/buttons to click first) when the password form is hidden behind a tab.
-Answer:
-{{"login_path":"<same-host path of this page, e.g. /login>",
-  "phases":[{{"pre_clicks":[],"inputs":[...],"submit_selector":"<css of the button that sends the form>"}}],
-  "expects_more": <true if after this submit the site will ask for something else, e.g. an SMS code>,
-  "logged_in_markers":["<Persian text visible only when logged in, optional>"],
-  "user_note":"<one friendly Persian sentence telling the user what will happen, e.g. that a code is sent by SMS>"}}
-If this is not a login page or login is impossible, answer {{"blocked":"<short reason>"}}."""
+Use only controls and labels that appear in the snapshot. Never invent fields, selectors, URLs, steps or alternative methods.
+Descriptions and user_note must explain only the observed steps and requested fields. Do not claim encryption, HTTPS security, MFA strength, privacy or storage guarantees; those are explained separately by the bot.
+Recognize the exact site-specific requirements: username, email, phone, password, SMS code, email code, or other visible field.
+Do NOT choose one method on behalf of the user. Return each safe available method as a separate option with a concise Persian label and explanation.
+Do NOT propose bypassing CAPTCHA, MFA, rate limits, OAuth provider security, or other access controls. If a method requires a third-party identity provider or CAPTCHA, describe it as unsupported/manual rather than automating it.
+Answer with one JSON object:
+{{
+  "login_path": "<same-host path of this page, e.g. /login>",
+  "methods": [
+    {{
+      "id": "password",
+      "label": "ورود با نام کاربری و رمز",
+      "description": "نام کاربری و رمز عبور حساب را وارد می‌کنی",
+      "phases": [{{"pre_clicks": [], "inputs": [...], "submit_selector": "<css>"}}],
+      "expects_more": false,
+      "logged_in_markers": ["<text visible only after successful login>"],
+      "user_note": "<friendly Persian explanation>"
+    }},
+    {{
+      "id": "sms",
+      "label": "ورود با کد پیامکی",
+      "description": "شماره موبایل و سپس کد پیامکی",
+      "phases": [{{"pre_clicks": [], "inputs": [...], "submit_selector": "<css>"}}],
+      "expects_more": true,
+      "logged_in_markers": ["<text visible only after successful login>"],
+      "user_note": "<friendly Persian explanation>"
+    }}
+  ],
+  "phases": [{{"pre_clicks": [], "inputs": [...], "submit_selector": "<css>"}}],
+  "expects_more": false,
+  "logged_in_markers": ["<text visible only after successful login>"],
+  "user_note": "<friendly Persian explanation>"
+}}
+The top-level phases must match the first method and are retained for compatibility. Include only methods actually evidenced by the snapshot; at least one method must be present. If the page is not a login page or login is impossible, answer {{"blocked":"<short reason>"}}."""
+
 
 _NEXT_PHASE_PROMPT = f"""The robot just submitted the previous login screen and the site now shows the next screen.
 Describe ONLY this next screen (usually: a verification code the user receives).
@@ -157,13 +183,49 @@ async def describe_login_page(
             return out
         try:
             answer.setdefault("login_path", urlsplit(str(page.url)).path or "/login")
+            methods = answer.get("methods")
+            if isinstance(methods, list) and methods:
+                first = methods[0]
+                if isinstance(first, dict):
+                    answer.setdefault("phases", first.get("phases"))
+                    answer.setdefault("expects_more", first.get("expects_more", False))
+                    answer.setdefault("logged_in_markers", first.get("logged_in_markers", []))
+                    answer.setdefault("user_note", first.get("user_note", ""))
             path = parse_login_path({**answer, "origin": origin}, site=site)
-            pre = [c for ph in path.phases[:1] for c in ph.pre_clicks]
-            missing = await _selectors_exist(
-                page, [i.selector for i in path.phases[0].inputs] + [path.phases[0].submit_selector] + pre
-            )
-            if missing:
-                raise ValueError(f"selector {missing!r} matches nothing on the page")
+            candidates = [
+                [
+                    *method.phases[0].pre_clicks,
+                    *(item.selector for item in method.phases[0].inputs),
+                    method.phases[0].submit_selector,
+                ]
+                for method in path.methods
+            ] or [
+                [
+                    *path.phases[0].pre_clicks,
+                    *(item.selector for item in path.phases[0].inputs),
+                    path.phases[0].submit_selector,
+                ]
+            ]
+            valid_methods = []
+            for index, selectors in enumerate(candidates):
+                missing = await _selectors_exist(page, selectors)
+                if not missing:
+                    if path.methods:
+                        valid_methods.append(path.methods[index])
+                elif not path.methods:
+                    raise ValueError(f"selector {missing!r} matches nothing on the page")
+            if path.methods:
+                if not valid_methods:
+                    raise ValueError("no login method has controls that match the page")
+                path = path.model_copy(
+                    update={
+                        "methods": valid_methods,
+                        "phases": valid_methods[0].phases,
+                        "logged_in_markers": valid_methods[0].logged_in_markers,
+                        "expects_more": valid_methods[0].expects_more,
+                        "user_note": valid_methods[0].user_note,
+                    }
+                )
             out.path = path
             out.reason = "learned"
             return out

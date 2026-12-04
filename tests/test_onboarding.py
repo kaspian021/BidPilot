@@ -12,7 +12,7 @@ def question(store, key):
     return next(q for q in onboarding.all_questions(store) if q.key == key)
 
 
-def test_fresh_catalogue_order_and_credentials_keys(tmp_path):
+def test_fresh_catalogue_order_and_site_selection_only(tmp_path):
     store = make_store(tmp_path)
     keys = [q.store_key(store) for q in onboarding.all_questions(store)]
     assert keys[:5] == [
@@ -22,7 +22,8 @@ def test_fresh_catalogue_order_and_credentials_keys(tmp_path):
         "llm.api_key",
         "marketplace.name",
     ]
-    assert "credentials.parscoders.username" in keys
+    assert "credentials.parscoders.username" not in keys
+    assert "credentials.method" not in keys
     assert "proposal.tone" in keys
 
 
@@ -85,13 +86,14 @@ def test_apply_answer_syncs_provider_key_and_model(tmp_path):
     assert store.get("llm.keys.gemini") == "gemini-key"
 
 
-def test_apply_answer_route_based_credential_keys(tmp_path):
+def test_general_setup_selects_site_but_does_not_collect_shared_credentials(tmp_path):
     store = make_store(tmp_path)
-    onboarding.apply_answer(store, question(store, "marketplace.name"), "parscoders")
-    onboarding.apply_answer(store, question(store, "credentials.method"), "cookie")
-    cookie_q = next(q for q in onboarding.all_questions(store) if q.store_key(store).endswith(".cookie"))
-    onboarding.apply_answer(store, cookie_q, "PHPSESSID=xyz")
-    assert store.get("credentials.parscoders.cookie") == "PHPSESSID=xyz"
+    site_question = question(store, "marketplace.name")
+    onboarding.apply_answer(store, site_question, "parscoders")
+    assert store.get("marketplace.name") == "parscoders"
+    assert all(q.kind != "secret" for q in onboarding.marketplace_questions(store))
+    assert store.get("credentials.parscoders.cookie") is None
+    assert store.get("credentials.parscoders.password") is None
 
 
 def test_optional_question_can_be_skipped(tmp_path):
@@ -135,9 +137,6 @@ def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
             "2",  # provider -> gemini
             "key-123",  # api key
             "parscoders",  # explicit marketplace id; dynamic registry order is not stable
-            "credentials",  # username/password method
-            "ali",  # username
-            "secret",  # password
             "manual",  # profile source -> the manual questions
             "علی",  # first name
             "علی رضایی",  # full name
@@ -174,7 +173,7 @@ def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
     assert store.get("telegram.chat_ids") == ["987654"]
     assert store.get("llm.provider") == "gemini"
     assert store.get("llm.api_key") == "key-123"
-    assert store.get("credentials.parscoders.username") == "ali"
+    assert store.get("credentials.parscoders.username") is None
     assert store.get("profile.stack") == ["Python", "Django"]
     assert store.get("proposal.tone") == onboarding.TONE_CHOICES[0].value
     assert store.get("runtime.submit_mode") == "dry_run"

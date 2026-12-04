@@ -107,9 +107,13 @@ def test_switch_to_an_unknown_site_is_rejected(tmp_path):
     assert store.get("marketplace.name") is None
 
 
-def test_sites_overview_marks_the_active_site_first(tmp_path):
+def test_sites_overview_marks_the_active_site_first(tmp_path, monkeypatch):
+    from bidpilot.sitepath.login_manager import LoginPathManager
+
     store = make_store(tmp_path)
     save_site_credentials(store, "ponisha", method="cookie", cookie="PHPSESSID=poni")
+    store.set("credentials.ponisha.verified", True)
+    monkeypatch.setattr(LoginPathManager, "is_available", lambda self, site: site == "ponisha")
     onboarding.switch_site(store, "ponisha")
 
     rows = onboarding.sites_overview(store)
@@ -121,25 +125,15 @@ def test_sites_overview_marks_the_active_site_first(tmp_path):
     assert by_site["mock"]["ready"] is True
 
 
-def test_market_questions_follow_the_active_site(tmp_path):
+def test_market_questions_choose_a_site_without_a_universal_login_method(tmp_path):
     store = make_store(tmp_path)
     onboarding.switch_site(store, "ponisha")
-    keys = [q.store_key(store) for q in onboarding.marketplace_questions(store)]
-    assert "credentials.ponisha.method" in keys
-    assert "credentials.ponisha.cookie" in keys
-    assert not any(key.startswith("credentials.parscoders.") for key in keys)
-
-    method = next(q for q in onboarding.marketplace_questions(store) if q.key == "credentials.method")
-    assert onboarding.parse_answer(method, "credentials", store) == "credentials"
-    username = next(
-        q
-        for q in onboarding.marketplace_questions(store)
-        if q.store_key(store) == "credentials.ponisha.username"
-    )
-    assert username.when(store) is False  # cookie mode: username is not asked
-
-    onboarding.apply_answer(store, method, "credentials")
-    assert username.when(store) is True
+    questions = onboarding.marketplace_login_site_questions(store, "777")
+    assert len(questions) == 1
+    assert questions[0].key == "marketplace.login_site"
+    assert "کدام سایت" in questions[0].prompt
+    assert "credentials.method" not in [q.store_key(store) for q in questions]
+    assert all("کوکی" not in q.prompt and "رمز عبور" not in q.prompt for q in questions)
 
 
 def test_readiness_and_status_report_the_active_site(tmp_path):
@@ -199,20 +193,25 @@ async def test_status_lists_every_site(tmp_path, monkeypatch):
     assert "(فعال)" in text
 
 
-async def test_market_flow_writes_the_active_sites_keys(tmp_path, monkeypatch):
+async def test_market_flow_starts_login_analysis_for_the_exact_selected_site(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     store.set("telegram.chat_ids", ["777"])
     onboarding.switch_site(store, "karlancer")
+    started = []
 
+    async def fake_start(chat_id, site):
+        started.append((chat_id, site))
+        await service.send(chat_id, "تحلیل اختصاصی ورود همین سایت آغاز شد.")
+
+    monkeypatch.setattr(service, "_start_smart_login", fake_start)
     await service.handle_command("777", "/market", "")
-    assert "کدام سایت" in api.last_text  # the flow can switch site first
+    assert "کدام سایت" in api.last_text
     await service.handle_text("777", "karlancer")
 
-    assert "ورود به سایت" in api.last_text
-    await service.handle_text("777", "cookie")  # first choice of the method question
-    await service.handle_text("777", "PHPSESSID=karl-cookie")
-
-    assert store.get("credentials.karlancer.cookie") == "PHPSESSID=karl-cookie"
+    assert started == [("777", "karlancer")]
+    assert store.get("users.777.marketplace.login_site") == "karlancer"
+    assert "تحلیل اختصاصی" in api.last_text
+    assert store.get("credentials.karlancer.cookie") is None
     assert store.get("credentials.parscoders.cookie") is None
 
 

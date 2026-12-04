@@ -43,7 +43,10 @@ class SiteCheck:
             lines.append(f"📋 {self.projects} پروژه در صفحه‌ی اول خوانده شد.")
         if not self.ok:
             lines.append("")
-            lines.append("🔑 /market → روش ورود و کوکی/رمز را بررسی کن.")
+            lines.append(
+                f"🔑 /market → اتصال حساب «{escape(self.label)}» را بررسی یا دوباره انجام بده؛ "
+                "اطلاعات ورود سایت دیگری را وارد نکن."
+            )
         return "\n".join(lines)
 
 

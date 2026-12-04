@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -22,14 +23,133 @@ class LoginPathManager:
     def __init__(self, store: PlaybookStore | None = None) -> None:
         self.store = store or PlaybookStore(Path("data/sitepaths"), suffix=".login", parser=parse_login_path)
 
+    def state(self, site: str) -> dict[str, Any]:
+        """Operational state shared by every user of this marketplace."""
+        metadata = self.store.metadata(site)
+        active = self.store.active(site)
+        status = str(metadata.get("login_state") or ("ready" if active else "unlearned"))
+        if active is None and status == "ready":
+            status = "unlearned"
+        if status == "relearning":
+            started_raw = str(metadata.get("relogin_started_at") or "")
+            try:
+                started = datetime.fromisoformat(started_raw)
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - started > timedelta(minutes=10):
+                    # Recover abandoned learning sessions; the next user may claim the analysis.
+                    status = "paused"
+            except ValueError:
+                status = "paused"
+        if active is not None and status == "ready":
+            stats = self.store.stats(site, active[0])
+            if int(stats.get("streak", 0)) >= RELEARN_AFTER:
+                # Repeated structural mismatches pause the shared route even when
+                # the daily re-analysis quota has been reached.
+                status = "paused"
+        return {
+            **metadata,
+            "login_state": status,
+            "relogin_owner": "" if status == "paused" else str(metadata.get("relogin_owner") or ""),
+            "has_path": active is not None,
+        }
+
+    def is_available(self, site: str) -> bool:
+        state = self.state(site)
+        if state["login_state"] == "manual_only":
+            # The site requires CAPTCHA or an external identity provider. A user's
+            # own manually issued session may be used, but no shared auto-login path.
+            return True
+        return bool(state["has_path"] and state["login_state"] == "ready" and self.stored(site) is not None)
+
+    def pending(self, site: str) -> tuple[int, LoginPath] | None:
+        """A sanitized but unproven route; usable only to attempt login, never for bidding."""
+        metadata = self.store.metadata(site)
+        return self.store.get_version(site, metadata.get("pending_version"))
+
+    def registered_profile(self, site: str) -> LoginPath | None:
+        """Return the inactive login analysis created during custom-site registration."""
+        try:
+            from ..site_registry import SiteAnalysis, get_site_registry
+
+            record = get_site_registry().get(site)
+            if not record or record.get("status") != "approved":
+                return None
+            analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
+            profile = analysis.login_profile
+            if profile is None or profile.site != site:
+                return None
+            return profile
+        except Exception as exc:  # noqa: BLE001 - absence of a seed falls back to live analysis
+            log.info("[LOGIN_PATH] registered seed unavailable site=%s error=%s", site, type(exc).__name__)
+            return None
+
+    def save_pending(self, site: str, path: LoginPath, *, owner_id: str) -> int:
+        """Save the first AI analysis provisionally; keep it inactive until a real login succeeds."""
+        version = self.store.save_provisional(site, path, owner_id=owner_id)
+        if version is None:
+            raise RuntimeError("another user owns this marketplace login validation")
+        return version
+
+    def mark_relearning(self, site: str, *, owner_id: str, reason: str = "path_mismatch") -> bool:
+        return self.store.claim_metadata(
+            site,
+            owner_id=owner_id,
+            login_state_reason=str(reason)[:160],
+        )
+
+    def mark_manual_only(self, site: str, *, reason: str, owner_id: str | None = None) -> None:
+        """Disable shared automation and require each user to authenticate manually."""
+        metadata = self.store.metadata(site)
+        current_owner = str(metadata.get("relogin_owner") or "")
+        if owner_id is not None and current_owner and current_owner != str(owner_id):
+            return
+        self.store.update_metadata(
+            site,
+            login_state="manual_only",
+            relogin_owner="",
+            relogin_started_at="",
+            pending_version=None,
+            pending_owner="",
+            login_state_reason=str(reason)[:160],
+        )
+
+    def mark_paused(self, site: str, *, reason: str, owner_id: str | None = None) -> None:
+        metadata = self.store.metadata(site)
+        current_owner = str(metadata.get("relogin_owner") or "")
+        if owner_id is not None and current_owner and current_owner != str(owner_id):
+            return
+        self.store.update_metadata(
+            site,
+            login_state="paused",
+            relogin_owner="",
+            relogin_started_at="",
+            login_state_reason=str(reason)[:160],
+        )
+
+    def mark_ready(self, site: str, *, version: int | None = None) -> None:
+        self.store.update_metadata(
+            site,
+            login_state="ready",
+            relogin_owner="",
+            relogin_started_at="",
+            login_state_reason="",
+            pending_version=None,
+            pending_owner="",
+            validated_version=version,
+        )
+
     def stored(self, site: str) -> tuple[int, LoginPath] | None:
-        """The shared path, unless it keeps failing and a re-learn is allowed."""
+        """The shared path, unless it is globally paused or needs a refresh."""
+        state = self.state(site)
+        if state["login_state"] in {"paused", "relearning", "manual_only"}:
+            return None
         active = self.store.active(site)
         if active is None:
             return None
         version, path = active
         stats = self.store.stats(site, version)
-        if int(stats.get("streak", 0)) >= RELEARN_AFTER and self.store.can_relearn(site, DAILY_RELEARN_CAP):
+        if int(stats.get("streak", 0)) >= RELEARN_AFTER:
             return None
         return active
 
@@ -42,10 +162,26 @@ class LoginPathManager:
         llm: Any | None,
         user_agent: str = "",
         hint: str = "",
+        force_learn: bool = False,
     ) -> tuple[LoginSession, int | None]:
-        """(session, stored_version). With a stored path the LLM is not needed at all."""
-        active = self.stored(site)
-        path = active[1] if active else None
+        """(session, stored_version); force_learn bypasses the shared path after drift."""
+        state = self.state(site)
+        pending = self.pending(site) if not force_learn else None
+        if pending is not None and state.get("login_state") in {"paused", "relearning", "unlearned"}:
+            selected = pending
+        elif (
+            force_learn
+            and state.get("login_state") == "relearning"
+            and state.get("login_state_reason") == "initial_login_learning"
+            and self.store.active(site) is None
+        ):
+            # Custom-site registration already discovered the public login methods.
+            # Use that route as an inactive seed; the first real user must still prove it.
+            seed = self.registered_profile(site)
+            selected = (None, seed) if seed is not None else None
+        else:
+            selected = None if force_learn else self.stored(site)
+        path = selected[1] if selected else None
         if path is not None:
             login_url = urljoin(base_url, path.login_path)
         return (
@@ -58,23 +194,56 @@ class LoginPathManager:
                 user_agent=user_agent,
                 hint=hint,
             ),
-            active[0] if active else None,
+            selected[0] if selected else None,
         )
 
-    def record(self, site: str, version: int | None, session: LoginSession, outcome: LoginOutcome) -> None:
+    def record(
+        self,
+        site: str,
+        version: int | None,
+        session: LoginSession,
+        outcome: LoginOutcome,
+        *,
+        owner_id: str | None = None,
+    ) -> None:
         """Remember what happened: save proven paths, count structural breakage of stored ones."""
         if outcome.status == "ok" and outcome.path is not None:
-            if version is None or session.learned_live:
-                relearn = self.store.active(site) is not None  # a stored path that kept failing
+            metadata = self.store.metadata(site)
+            pending_version = metadata.get("pending_version")
+            if pending_version is not None and int(pending_version) == int(version or -1):
+                provisional = self.store.get_version(site, int(pending_version))
+                pending_owner = str(metadata.get("pending_owner") or "")
+                if owner_id is not None and pending_owner != str(owner_id):
+                    return
+                if provisional is not None and provisional[1].fingerprint() == outcome.path.fingerprint():
+                    activated = (
+                        self.store.activate_provisional(
+                            site, int(pending_version), owner_id=str(owner_id or pending_owner)
+                        )
+                        if owner_id is not None
+                        else self.store.activate(site, int(pending_version))
+                    )
+                    if not activated:
+                        return
+                    new = int(pending_version)
+                else:
+                    new = self.store.save_new(site, outcome.path, activate=True)
+                self.store.record(site, new, True)
+                self.mark_ready(site, version=new)
+                obs.event("login_path_saved", site=site, version=new, method=outcome.path.method)
+            elif version is None or session.learned_live:
+                relearn = self.store.active(site) is not None
                 if relearn:
                     self.store.mark_relearn(site)
                 new = self.store.save_new(
                     site, outcome.path.model_copy(update={"origin": "relearned" if relearn else "learned"})
                 )
                 self.store.record(site, new, True)
+                self.mark_ready(site, version=new)
                 obs.event("login_path_saved", site=site, version=new, method=outcome.path.method)
             else:
                 self.store.record(site, version, True)
+                self.mark_ready(site, version=version)
         elif outcome.status == "structural" and version is not None:
             streak = self.store.record(site, version, False)
             obs.event("login_path_broken", site=site, version=version, streak=streak)

@@ -22,6 +22,15 @@ from bidpilot.sources import html_parser as parser
 from bidpilot.sources.base import JavaScriptRequiredError
 from bidpilot.sources.parscoders.adapter import ParscodersSource
 
+
+@pytest.fixture(autouse=True)
+def _allow_direct_adapter_regression_tests_to_reach_the_form_logic(monkeypatch):
+    """These tests isolate the legacy form executor; login gating is covered separately."""
+    from bidpilot.sources.html_market import HtmlMarketSource
+
+    monkeypatch.setattr(HtmlMarketSource, "_verified_login_gate", lambda self: (True, ""))
+
+
 FIXTURES = Path(__file__).parent / "fixtures"
 LIST_HTML = (FIXTURES / "sample_list.html").read_text(encoding="utf-8")
 PROJECT_HTML = (FIXTURES / "sample_project.html").read_text(encoding="utf-8")

@@ -493,6 +493,7 @@ def site_method(store: SettingsStore, site: str | None = None) -> str:
 
 
 def marketplace_questions(store: SettingsStore) -> list[Question]:
+    """The general setup wizard chooses a marketplace only; login is site-specific."""
     return [
         Question(
             key="marketplace.name",
@@ -501,62 +502,11 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             stage="market",
             choices=_marketplace_choices(),
             dynamic_default=_market_default,
-        ),
-        Question(
-            key="credentials.method",
-            prompt="ورود به سایت چطور انجام شود؟",
-            kind="choice",
-            stage="market",
-            key_fn=_cred_key("method"),
-            choices=[
-                Choice(
-                    "auto",
-                    "ورود هوشمند در مرورگر ایزوله (پیشنهادی)",
-                    "BidPilot فرم را در مرورگر جداگانه تحلیل می‌کند؛ رمز و کد فقط برای همان نشست استفاده می‌شوند. اگر سایت کپچا یا ورود خارجی داشت، اتصال دستی نشست در دسترس است.",
-                ),
-                Choice(
-                    "credentials",
-                    "نام کاربری و رمز عبور (روش قدیمی)",
-                    "فقط برای سایت‌های سازگار؛ رمز پس از ورود موفق و تأییدشده رمزنگاری می‌شود.",
-                ),
-                Choice(
-                    "cookie",
-                    "اتصال دستی نشست",
-                    "در مرورگر خودت وارد شو و کوکی نشست را در صورت نیاز وارد کن.",
-                ),
-            ],
-            default="auto",
-            when=_needs_account,
-        ),
-        Question(
-            key="credentials",
-            prompt="نام کاربری حساب",
-            stage="market",
-            key_fn=_cred_key("username"),
-            help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="رمز عبور حساب",
-            kind="secret",
-            stage="market",
-            key_fn=_cred_key("password"),
-            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="کوکی نشست سایت (PHPSESSID=…)",
-            kind="secret",
-            stage="market",
-            key_fn=_cred_key("cookie"),
             help=(
-                "در مرورگر لاگین کن → DevTools → Application → Cookies → کوکی نشست "
-                "(معمولاً PHPSESSID) را کپی و همین‌جا بفرست. "
-                "اگر منقضی شد، دوباره /market را بزن — برای هر سایت، حساب جداست."
+                "بعد از انتخاب، صفحهٔ ورود همین سایت به‌صورت اختصاصی تحلیل می‌شود؛ "
+                "روش ورود و فیلدهای لازم برای سایت‌های مختلف یکسان فرض نمی‌شوند."
             ),
-            when=lambda s: _needs_account(s) and site_method(s) == "cookie",
-        ),
+        )
     ]
 
 
@@ -893,101 +843,60 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
     ]
 
 
-def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
-    """Per-user marketplace — each user picks their own site + credentials."""
+def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
+    """Choose one site to connect; the login method and fields are learned per site."""
     from .per_user import get_user, user_key
 
-    def _ukey(dotted: str):
-        return lambda s: user_key(chat_id, dotted)
-
-    def _user_market_default(s: SettingsStore) -> str:
-        v = get_user(s, chat_id, "marketplace.name")
-        return str(v) if v else _current_marketplace(s)
-
-    def _user_needs_account(s: SettingsStore) -> bool:
-        v = get_user(s, chat_id, "marketplace.name")
-        cur = str(v) if v else _current_marketplace(s)
-        return cur != "mock"
-
-    def _user_cred_key(field_name: str):
-        def _fn(s: SettingsStore) -> str:
-            v = get_user(s, chat_id, "marketplace.name")
-            site = str(v) if v else _current_marketplace(s)
-            return user_key(chat_id, f"credentials.{site}.{field_name}")
-
-        return _fn
-
-    def _user_site_method(s: SettingsStore) -> str:
-        v = get_user(s, chat_id, "marketplace.name")
-        site = str(v) if v else _current_marketplace(s)
+    def _default(s: SettingsStore) -> str:
         return str(
-            get_user(s, chat_id, f"credentials.{site}.method")
-            or store.get(f"credentials.{site}.method")
-            or "cookie"
+            get_user(s, chat_id, "marketplace.login_site")
+            or get_user(s, chat_id, "marketplace.name")
+            or s.get("marketplace.name")
+            or DEFAULT_SITE
         )
 
     return [
         Question(
-            key="marketplace.name",
-            prompt="روی کدام سایت فریلنسری پیشنهاد بدهیم؟",
+            key="marketplace.login_site",
+            prompt="برای اتصال یا به‌روزرسانی ورود، کدام سایت را انتخاب می‌کنی؟",
             kind="choice",
             stage="market",
-            key_fn=_ukey("marketplace.name"),
+            key_fn=lambda s: user_key(chat_id, "marketplace.login_site"),
             choices=_marketplace_choices(),
-            dynamic_default=_user_market_default,
-        ),
-        Question(
-            key="credentials.method",
-            prompt="ورود به سایت چطور انجام شود؟",
-            kind="choice",
-            stage="market",
-            key_fn=_user_cred_key("method"),
-            choices=[
-                Choice(
-                    "auto",
-                    "ورود هوشمند (پیشنهادی)",
-                    "ربات صفحهٔ ورود سایت را می‌خواند، دقیقاً می‌پرسد چه مقادیری لازم است (شماره/رمز/کد پیامکی) و وارد می‌شود؛ رمز ذخیره نمی‌شود.",
-                ),
-                Choice(
-                    "cookie",
-                    "کوکی نشست (اگر سایت کپچا دارد)",
-                    "از مرورگر، بعد از لاگین، کوکی نشست را کپی کن.",
-                ),
-                Choice(
-                    "credentials",
-                    "نام کاربری و رمز عبور (قدیمی)",
-                    "فقط برای سایت‌هایی که فرم ساده دارند؛ رمز رمزنگاری‌شده ذخیره می‌شود.",
-                ),
-            ],
-            default="auto",
-            when=_user_needs_account,
-        ),
-        Question(
-            key="credentials",
-            prompt="نام کاربری حساب",
-            stage="market",
-            key_fn=_user_cred_key("username"),
-            help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="رمز عبور حساب",
-            kind="secret",
-            stage="market",
-            key_fn=_user_cred_key("password"),
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="کوکی نشست سایت (PHPSESSID=…)",
-            kind="secret",
-            stage="market",
-            key_fn=_user_cred_key("cookie"),
-            help="در مرورگر لاگین کن → DevTools → Application → Cookies → کوکی نشست (معمولاً PHPSESSID) را کپی و همین‌جا بفرست. اگر منقضی شد، دوباره /market را بزن — برای هر سایت، حساب جداست.",
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "cookie",
-        ),
+            dynamic_default=_default,
+            help=(
+                "روش ورود برای هر سایت جداگانه تحلیل و ذخیره می‌شود. "
+                "بعد از انتخاب، فقط فیلدهایی را می‌پرسم که همان سایت لازم دارد."
+            ),
+        )
     ]
+
+
+def site_cookie_questions(store: SettingsStore, chat_id: str | int, site: str) -> list[Question]:
+    """Manual session-cookie fallback scoped to the exact marketplace being connected."""
+    from .per_user import user_key
+
+    label = site_label(site)
+    return [
+        Question(
+            key=f"credentials.{site}.cookie",
+            prompt=f"کوکی نشست حساب «{label}» را بفرست",
+            kind="secret",
+            stage="market",
+            key_fn=lambda s: user_key(chat_id, f"credentials.{site}.cookie"),
+            help=(
+                f"فقط نشست همین دامنهٔ «{label}» را پس از ورود در مرورگر کپی کن. "
+                "در صورت پشتیبانی سایت، سرآیند کوکیِ همان دامنه را با قالب name=value; other=value بفرست؛ "
+                "کوکی یا توکن سایت دیگری را ارسال نکن."
+            ),
+            validator=lambda value: None if str(value or "").strip() else "کوکی خالی است؛ دوباره بفرست.",
+        )
+    ]
+
+
+def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
+    """Per-user site selection only; credentials are collected by that site's login wizard."""
+    return marketplace_login_site_questions(store, chat_id)
 
 
 def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
@@ -1365,8 +1274,10 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     (``active`` = selected to run, in the user's priority order).
     """
     from .credentials import site_credentials
+    from .sitepath.login_manager import get_login_manager
     from .sources import available_sources
 
+    login_manager = get_login_manager()
     selected: list[str] = []
     if chat_id is not None:
         from .user_sites import user_sites
@@ -1380,14 +1291,27 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
             if chat_id is not None
             else site_credentials(name, store)
         )
+        path_state = (
+            login_manager.state(name) if name != "mock" else {"login_state": "ready", "has_path": True}
+        )
+        path_ready = name == "mock" or login_manager.is_available(name)
+        summary = "بدون نیاز به ورود" if name == "mock" else creds.summary
+        if name != "mock" and creds.ready and not creds.verified:
+            summary += " · نشست هنوز از طریق سایت تأیید نشده"
+        if name != "mock" and path_state.get("login_state") == "manual_only":
+            summary += " · ورود خودکار امن نیست؛ اتصال نشست دستی"
+        elif name != "mock" and not path_ready:
+            summary += " · مسیر ورود هنوز تأیید نشده"
         rows.append(
             {
                 "site": name,
                 "label": site_label(name),
                 "active": (name in selected) if chat_id is not None else name == active,
-                "ready": name == "mock" or creds.ready,
+                "ready": name == "mock" or (creds.verified_ready and path_ready),
+                "login_path_ready": path_ready,
+                "login_state": path_state.get("login_state", "unlearned"),
                 "method": creds.method,
-                "summary": "بدون نیاز به ورود" if name == "mock" else creds.summary,
+                "summary": summary,
             }
         )
     if chat_id is not None:
@@ -1541,14 +1465,19 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
     }
 
 
-def missing_steps(store: SettingsStore, *, include_recommended: bool = True) -> list[str]:
-    """What is still missing. LLM is recommended, not required (there is a template)."""
+def missing_steps(
+    store: SettingsStore,
+    *,
+    include_recommended: bool = True,
+    include_credentials: bool = True,
+) -> list[str]:
+    """What is still missing. LLM and account connection can be separate setup stages."""
     state = readiness(store)
     missing: list[str] = []
     if not state["telegram"]:
         missing.append("اتصال تلگرام (توکن ربات + chat_id)")
-    if not state["credentials"]:
-        missing.append("حساب سایت فریلنسری (نام کاربری/رمز یا کوکی)")
+    if include_credentials and not state["credentials"]:
+        missing.append("حساب سایت فریلنسری (اتصال نشست و تأیید مسیر ورود)")
     if not store.get("profile.full_name"):
         missing.append("نام و پروفایل")
     if include_recommended and not state["llm"]:
@@ -1827,7 +1756,10 @@ def run_terminal_wizard(
     console.print(table)
 
     if complete_marker and stages is None:
-        mark_setup_complete(store, complete=not missing_steps(store, include_recommended=False))
+        mark_setup_complete(
+            store,
+            complete=not missing_steps(store, include_recommended=False, include_credentials=False),
+        )
     console.print(
         "\n[bold green]آماده است.[/bold green]\n"
         "  bidpilot bot        → مدیریت کامل از داخل تلگرام (شامل تغییر لحن)\n"

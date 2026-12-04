@@ -1,7 +1,7 @@
 import asyncio
 
 from bidpilot.sitepath.login_runner import LoginOutcome
-from bidpilot.sitepath.login_schema import LoginInput
+from bidpilot.sitepath.login_schema import LoginInput, LoginMethodOption
 from bidpilot.sitepath.login_wizard import LoginWizard
 
 ID = LoginInput(kind="identifier", label="شماره موبایل", selector="#a", hint="09123456789")
@@ -20,6 +20,9 @@ class FakeSession:
         self.submitted.append(values)
         return self.script.pop(0)
 
+    def select_method(self, method_id):
+        return self.script.pop(0)
+
     async def close(self):
         self.closed = True
 
@@ -34,7 +37,7 @@ class FakeManager:
     def new_session(self, **kw):
         return self.session, None
 
-    def record(self, site, version, session, outcome):
+    def record(self, site, version, session, outcome, **kwargs):
         self.recorded.append(outcome.status)
 
 
@@ -76,8 +79,8 @@ def test_password_login_with_one_wrong_attempt_and_secret_deletion():
     async def go():
         assert await wiz.start() is None
         assert "شماره موبایل" in sent[-1]
-        assert await wiz.on_text("0912", 10) is None and deleted == []  # identifier is not secret
-        assert await wiz.on_text("bad", 11) is None and deleted == [11]  # password is wiped from the chat
+        assert await wiz.on_text("0912", 10) is None and deleted == [10]  # identifier is private too
+        assert await wiz.on_text("bad", 11) is None and deleted == [10, 11]  # password is wiped
         assert "رمز اشتباه" in " ".join(sent)
         await wiz.on_text("0912", 12)
         res = await wiz.on_text("good", 13)
@@ -86,7 +89,7 @@ def test_password_login_with_one_wrong_attempt_and_secret_deletion():
     res = run(go())
     assert res.status == "ok" and res.cookie_header == "sess=1" and session.closed
     assert session.submitted == [["0912", "bad"], ["0912", "good"]]
-    assert deleted == [11, 13]
+    assert deleted == [10, 11, 12, 13]
 
 
 def test_sms_two_step_flow_asks_for_the_code_second():
@@ -104,7 +107,123 @@ def test_sms_two_step_flow_asks_for_the_code_second():
         assert "کد پیامکی" in sent[-1] and "پاک" in sent[-1]
         return await wiz.on_text("1234", 2)
 
-    assert run(go()).status == "ok" and deleted == [2]
+    assert run(go()).status == "ok" and deleted == [1, 2]
+
+
+def test_user_can_choose_between_ai_detected_site_login_methods():
+    password_method = LoginMethodOption(
+        id="password",
+        label="ورود با رمز عبور",
+        description="نام کاربری و رمز عبور",
+        phases=[{"inputs": [ID, PW], "submit_selector": "#go"}],
+        logged_in_markers=["خروج از حساب"],
+    )
+    sms_method = LoginMethodOption(
+        id="sms",
+        label="ورود با کد پیامکی",
+        description="شماره موبایل و سپس کد یک‌بارمصرف",
+        phases=[{"inputs": [ID], "submit_selector": "#send"}],
+        expects_more=True,
+    )
+    wiz, session, sent, _ = make(
+        [
+            LoginOutcome("choose_method", options=[password_method, sms_method]),
+            LoginOutcome("need_input", inputs=[ID], user_note="شماره موبایل را وارد کن"),
+            LoginOutcome("need_input", inputs=[OTP]),
+            LoginOutcome("ok", cookie_header="sess=chosen"),
+        ]
+    )
+
+    async def go():
+        assert await wiz.start() is None
+        assert "ورود با رمز عبور" in sent[-1] and "ورود با کد پیامکی" in sent[-1]
+        assert await wiz.on_text("2") is None
+        assert "روش" in " ".join(sent)
+        # The selected method determines the next site-specific fields.
+        assert "شماره موبایل" in sent[-1]
+        await wiz.on_text("0912", 21)
+        assert "کد پیامکی" in sent[-1]
+        return await wiz.on_text("1234", 22)
+
+    result = run(go())
+    assert result.status == "ok"
+    assert session.closed
+
+
+def test_stale_shared_route_sends_hourglass_and_reanalyzes_before_requesting_secrets():
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    old_path = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#old"}],
+                    "submit_selector": "#go",
+                }
+            ],
+        },
+        site="s",
+    )
+    first = FakeSession([LoginOutcome("structural", message="selector missing", path=old_path)])
+    second = FakeSession([LoginOutcome("need_input", inputs=[ID])])
+
+    class Manager:
+        def __init__(self):
+            self.status = "ready"
+            self.owner = ""
+            self.sessions = [first, second]
+            self.recorded = []
+
+        def state(self, site):
+            return {"login_state": self.status, "relogin_owner": self.owner}
+
+        def pending(self, site):
+            return None
+
+        def stored(self, site):
+            return (1, old_path)
+
+        def new_session(self, **_kwargs):
+            return self.sessions.pop(0), 1 if self.status == "ready" else None
+
+        def record(self, site, version, session, outcome, **_kwargs):
+            self.recorded.append(outcome.status)
+
+        def mark_relearning(self, site, *, owner_id, reason):
+            self.status, self.owner = "relearning", str(owner_id)
+            return True
+
+        def save_pending(self, site, path, *, owner_id):
+            return 2
+
+    sent, stickers = [], []
+
+    async def send(message):
+        sent.append(message)
+
+    async def delete(_message_id):
+        return None
+
+    async def hourglass():
+        stickers.append("sent")
+
+    wizard = LoginWizard(
+        site="s",
+        label="سایت",
+        base_url="https://x.test",
+        login_url="https://x.test/login",
+        manager=Manager(),
+        send=send,
+        delete_message=delete,
+        send_hourglass=hourglass,
+        requester_id="777",
+    )
+    result = asyncio.run(wizard.start())
+    assert result is None
+    assert stickers == ["sent"]
+    assert "ساختار صفحهٔ ورود" in " ".join(sent)
+    assert "شماره موبایل" in sent[-1]
 
 
 def test_three_failures_and_captcha_fall_back_to_cookie():

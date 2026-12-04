@@ -9,9 +9,12 @@ from bidpilot.config import AppConfig, get_secrets
 from bidpilot.site_registry import (
     SiteAnalysis,
     SiteRegistryStore,
+    _analyze_login_profile,
     _fetch_public_html,
     _validate_bid_form,
+    derive_public_trust_report,
     reset_site_registry_cache,
+    select_site_discovery_paths,
     validate_site_url,
 )
 from bidpilot.sources import available_sources, create_source, get_source_class
@@ -40,6 +43,173 @@ def good_analysis(**overrides):
     }
     data.update(overrides)
     return SiteAnalysis.model_validate(data)
+
+
+def test_custom_site_evidence_budget_reserves_space_for_trust_and_login_pages():
+    links = [(f"/projects/{i}", f"Project {i}") for i in range(10)] + [
+        ("/login", "ورود"),
+        ("/about-us", "About us"),
+        ("/contact", "تماس با ما"),
+        ("/terms", "Terms and Conditions"),
+        ("/privacy", "Privacy Policy"),
+        ("/payments", "Payment and Refund"),
+        ("/complaints", "Dispute and Complaint"),
+    ]
+    selected = select_site_discovery_paths(links, limit=8)
+
+    assert len(selected) == 8
+    assert len([path for path in selected if path.startswith("/projects/")]) == 2
+    assert "/login" in selected
+    assert (
+        sum(
+            path in selected
+            for path in ("/about-us", "/contact", "/terms", "/privacy", "/payments", "/complaints")
+        )
+        == 5
+    )
+
+
+def test_public_trust_screening_reports_only_fetched_transparency_pages():
+    signals, risks = derive_public_trust_report(
+        [
+            {"url": "https://market.example/about-us", "title": "درباره ما"},
+            {"url": "https://market.example/contact", "title": "تماس با ما"},
+            {"url": "https://market.example/legal/privacy-policy", "title": "Privacy Policy"},
+            {"url": "https://market.example/projects", "title": "پروژه‌ها"},
+        ]
+    )
+    assert "شناسه و معرفی مجموعه" in signals
+    assert "راه ارتباط با سایت" in signals
+    assert "سیاست حریم خصوصی" in signals
+    assert not any("حریم خصوصی" in risk for risk in risks)
+    assert any("شرایط و قوانین" in risk for risk in risks)
+    assert any("سیاست پرداخت" in risk for risk in risks)
+
+    # No page evidence means no positive trust signal; missing information is explicit.
+    empty_signals, empty_risks = derive_public_trust_report([])
+    assert empty_signals == []
+    assert len(empty_risks) == 6
+
+
+@pytest.mark.asyncio
+async def test_custom_site_registration_discovers_distinct_safe_login_methods_without_values():
+    html = """
+    <html><body><h1>ورود به حساب</h1>
+      <form id="password-form" method="post" action="/login">
+        <label for="email">ایمیل</label><input id="email" name="email" value="private@example.test">
+        <input id="password" name="password" type="password" value="do-not-leak">
+        <button id="password-submit" type="submit">ورود با رمز</button>
+      </form>
+      <form id="phone-form" method="post" action="/sms">
+        <label for="phone">شماره موبایل</label><input id="phone" name="phone">
+        <button id="sms-submit" type="submit">دریافت کد پیامکی</button>
+      </form>
+    </body></html>
+    """
+    profile_json = {
+        "login_path": "/login",
+        "methods": [
+            {
+                "id": "email_password",
+                "label": "ورود با ایمیل و رمز",
+                "description": "ایمیل و رمز عبور حساب",
+                "phases": [
+                    {
+                        "inputs": [
+                            {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
+                            {"kind": "password", "label": "رمز عبور", "selector": "#password"},
+                        ],
+                        "submit_selector": "#password-submit",
+                    }
+                ],
+                "logged_in_markers": ["خروج از حساب"],
+                "user_note": "ایمیل و رمز عبور را وارد کن.",
+            },
+            {
+                "id": "sms",
+                "label": "ورود با کد پیامکی",
+                "description": "شماره موبایل و دریافت کد",
+                "phases": [
+                    {
+                        "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                        "submit_selector": "#sms-submit",
+                    }
+                ],
+                "expects_more": True,
+                "logged_in_markers": ["خروج از حساب"],
+                "user_note": "شماره موبایل را وارد کن.",
+            },
+        ],
+        "phases": [
+            {
+                "inputs": [
+                    {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
+                    {"kind": "password", "label": "رمز عبور", "selector": "#password"},
+                ],
+                "submit_selector": "#password-submit",
+            }
+        ],
+        "logged_in_markers": ["خروج از حساب"],
+    }
+
+    class LLM:
+        def __init__(self):
+            self.user_prompt = ""
+
+        async def complete(self, system, user, **kwargs):
+            self.user_prompt = user
+
+            class Response:
+                text = json.dumps(profile_json, ensure_ascii=False)
+
+            return Response()
+
+    llm = LLM()
+    profile = await _analyze_login_profile(html, "https://freelance.example/login", llm, site="pending")
+    assert profile is not None
+    assert [item.id for item in profile.methods] == ["email_password", "sms"]
+    assert "do-not-leak" not in llm.user_prompt
+    assert "private@example.test" not in llm.user_prompt
+    assert profile.methods[0].phases[0].inputs[1].kind == "password"
+
+
+@pytest.mark.asyncio
+async def test_custom_site_registration_rejects_external_or_get_login_forms():
+    external_html = """
+    <form id="login" method="post" action="https://identity.example/collect">
+      <input id="email" name="email"><button id="submit" type="submit">ورود</button>
+    </form>
+    """
+    get_html = """
+    <form id="login" method="get" action="/login">
+      <input id="email" name="email"><button id="submit" type="submit">ورود</button>
+    </form>
+    """
+    answer = {
+        "login_path": "/login",
+        "phases": [
+            {
+                "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+                "submit_selector": "#submit",
+            }
+        ],
+    }
+
+    class LLM:
+        async def complete(self, system, user, **kwargs):
+            class Response:
+                text = json.dumps(answer, ensure_ascii=False)
+
+            return Response()
+
+    llm = LLM()
+    assert (
+        await _analyze_login_profile(external_html, "https://freelance.example/login", llm, site="pending")
+        is None
+    )
+    assert (
+        await _analyze_login_profile(get_html, "https://freelance.example/login", llm, site="pending") is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -127,6 +297,34 @@ def test_custom_site_is_invisible_until_admin_approval(tmp_path):
     assert [x["site_id"] for x in registry.approved()] == [pending["site_id"]]
 
 
+def test_pending_custom_site_binds_login_profile_to_stable_site_id(tmp_path):
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    profile = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+                    "submit_selector": "#submit",
+                }
+            ],
+            "logged_in_markers": ["خروج از حساب"],
+        },
+        site="pending",
+    )
+    registry = SiteRegistryStore(tmp_path)
+    record = registry.create_pending(
+        "https://marketplace-with-login-profile.example.org",
+        good_analysis(login_profile=profile),
+        requested_by="123",
+    )
+    saved = SiteAnalysis.model_validate(record["analysis"])
+    assert saved.login_profile is not None
+    assert saved.login_profile.site == record["site_id"]
+    assert saved.login_profile.site != "pending"
+
+
 def test_rejected_site_never_enters_approved_registry(tmp_path):
     registry = SiteRegistryStore(tmp_path)
     pending = registry.create_pending(
@@ -159,6 +357,7 @@ async def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, mon
     assert cls.default_base_url == "https://new-freelance-market.example.org"
     assert cls.default_settings["bid"]["enabled"] is False
     source = create_source(record["site_id"], {}, AppConfig(), get_secrets())
+    monkeypatch.setattr(HtmlMarketSource, "_verified_login_gate", lambda self: (True, ""))
     assert source.base_url == "https://new-freelance-market.example.org"
     assert source.settings["list"]["path"] == "/projects"
 

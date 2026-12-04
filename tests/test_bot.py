@@ -14,6 +14,7 @@ class FakeAPI:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, dict | None]] = []
         self.answered: list[str] = []
+        self.deleted: list[tuple[str, int | str]] = []
 
     async def send_message(self, chat_id, text, *, reply_markup=None, parse_mode="HTML"):
         self.sent.append((str(chat_id), text, reply_markup))
@@ -21,13 +22,19 @@ class FakeAPI:
     async def answer_callback(self, callback_id, text=""):
         self.answered.append(callback_id)
 
+    async def delete_message(self, chat_id, message_id):
+        self.deleted.append((str(chat_id), message_id))
+
     @property
     def last_text(self) -> str:
         return self.sent[-1][1] if self.sent else ""
 
 
-def message(chat_id: int, text: str) -> dict:
-    return {"update_id": 1, "message": {"chat": {"id": chat_id}, "text": text}}
+def message(chat_id: int, text: str, message_id: int = 1) -> dict:
+    return {
+        "update_id": 1,
+        "message": {"chat": {"id": chat_id}, "message_id": message_id, "text": text},
+    }
 
 
 def _seed_per_user_llm(store, chat_id="777"):
@@ -47,6 +54,29 @@ def make_service(tmp_path, monkeypatch) -> tuple[BotService, FakeAPI, SettingsSt
     api = FakeAPI()
     service = BotService(store, api, config_path=str(ROOT / "config" / "config.yaml"))
     return service, api, store
+
+
+async def test_manual_site_cookie_is_deleted_from_telegram_before_persistence(tmp_path, monkeypatch):
+    from bidpilot.onboarding import site_cookie_questions
+    from bidpilot.per_user import get_user, set_user
+
+    service, api, store = make_service(tmp_path, monkeypatch)
+    store.set("telegram.chat_ids", ["777"])
+    set_user(store, "777", "marketplace.login_site", "ponisha")
+
+    async def fake_post_setup(chat_id, *, site=None):
+        assert site == "ponisha"
+        return True
+
+    monkeypatch.setattr(service, "_post_setup", fake_post_setup)
+    await service._start_flow("777", "market_login_cookie", site_cookie_questions(store, "777", "ponisha"))
+    await service.handle_update(message(777, "sessionid=private-cookie-value", 4242))
+
+    assert ("777", 4242) in api.deleted
+    assert get_user(store, "777", "credentials.ponisha.cookie") == "sessionid=private-cookie-value"
+    assert "private-cookie-value" not in " ".join(text for _, text, _ in api.sent)
+    # Per-user credential paths are encrypted at rest, even for manually supplied cookies.
+    assert "private-cookie-value" not in store.path.read_text(encoding="utf-8")
 
 
 async def test_first_chat_claims_ownership_and_setup_starts(tmp_path, monkeypatch):
@@ -225,23 +255,19 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     await service.handle_update(message(777, "/start"))
 
-    # the login check after setup must not hit the network in a unit test
-    from bidpilot import bot as bot_module
-    from bidpilot.sitecheck import SiteCheck
+    # Setup must hand off to the selected site's AI login flow, not a universal credential form.
+    started = []
 
-    async def fake_check(*args, **kwargs):
-        return SiteCheck("parscoders", "پارس‌کدرز", True, "وارد حساب شدیم ✅", projects=3)
+    async def fake_start(chat_id, site):
+        started.append((chat_id, site))
 
-    monkeypatch.setattr(bot_module, "check_site", fake_check)
+    monkeypatch.setattr(service, "_start_smart_login", fake_start)
 
     answers = [
         TOKEN,  # telegram bot token
         "1",  # provider: Groq (first free preset)
         "gsk-free-key",  # API key
         "parscoders",  # explicit marketplace id; dynamic registry order is not stable
-        "credentials",  # username + password
-        "ali",  # username
-        "secret-pass",  # password
         "manual",  # profile source: the old manual questions
         "علی",  # first name
         "علی رضایی",  # full name
@@ -267,7 +293,6 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
     assert store.get("llm.provider") == "groq"
     assert store.get("llm.api_key") == "gsk-free-key"
     assert store.get("marketplace.name") == "parscoders"
-    assert store.get("credentials.parscoders.username") == "ali"
     assert store.get("profile.full_name") == "علی رضایی"
     assert store.get("proposal.tone") == TONE_CHOICES[1].value
     assert store.get("proposal.style_instructions") == "روی تحویل مرحله‌ای تأکید کن"
@@ -276,9 +301,10 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
     assert store.get("pricing.ratio") == 0.6
     assert store.get("runtime.submit_mode") == "dry_run"
     assert any("تنظیمات ذخیره شد" in text for _, text, _ in api.sent)
-    # after setup the bot proves the login and offers the start button
-    assert any("وارد حساب" in text for _, text, _ in api.sent)
-    assert "شروع فعالیت" in str(api.sent[-1][2])  # the start button is attached
+    # Initial setup hands off to the selected marketplace's own login analyser.
+    assert started == [("777", "parscoders")]
+    assert store.get("credentials.parscoders.username") is None
+    assert store.get("credentials.parscoders.password") is None
 
 
 def ready_store(store: SettingsStore) -> None:
@@ -634,8 +660,9 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
 
     called = []
 
-    async def fake_post_setup(chat_id):
+    async def fake_post_setup(chat_id, *, site=None):
         called.append(chat_id)
+        assert site == "ponisha"
         return True
 
     monkeypatch.setattr("bidpilot.profile_import._provider_for_user", no_provider)

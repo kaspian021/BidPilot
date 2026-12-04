@@ -102,10 +102,14 @@ def test_toggle_respects_plan_and_offers_switch_for_one_site_plans(tmp_path):
     assert user_sites(store, GUEST) == ["ponisha", "karlancer", "parscoders"]
 
 
-def test_plan_sites_pauses_sites_above_the_cap_and_needs_accounts(tmp_path):
+def test_plan_sites_pauses_sites_above_the_cap_and_needs_accounts(tmp_path, monkeypatch):
+    from bidpilot import user_sites as user_sites_module
+
     store = make_store(tmp_path)
     store.set(f"users.{GUEST}.marketplace.names", ["ponisha", "karlancer", "parscoders"])
     store.set(f"users.{GUEST}.credentials.ponisha.cookie", "sid=abc")
+    store.set(f"users.{GUEST}.credentials.ponisha.verified", True)
+    monkeypatch.setattr(user_sites_module, "site_login_path_ready", lambda site: site == "ponisha")
     plan = plan_sites(store, GUEST, ent("starter"))
     assert plan.running == ["ponisha"]
     assert plan.missing_account == ["karlancer"]

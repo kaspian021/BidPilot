@@ -45,7 +45,6 @@ from .onboarding import (
     bid_percent,
     mark_preview_ok,
     mark_setup_complete,
-    marketplace_questions,
     missing_steps,
     mode_questions,
     parse_answer,
@@ -191,6 +190,33 @@ class TelegramAPI:
                     await self.call("sendMessage", **params)
                 else:
                     raise
+
+    async def send_sticker(
+        self,
+        chat_id: str | int,
+        sticker: bytes,
+        *,
+        filename: str = "hourglass.webp",
+    ) -> None:
+        """Upload a static WebP sticker to Telegram without storing it on disk."""
+        if not sticker or not sticker.startswith(b"RIFF") or b"WEBP" not in sticker[:16]:
+            raise BotAPIError("فایل استیکر WebP معتبر نیست.")
+        client = await self._get_client()
+        url = f"{self.base_url}/bot{self.token}/sendSticker"
+        try:
+            response = await client.post(
+                url,
+                data={"chat_id": str(chat_id)},
+                files={"sticker": (filename, sticker, "image/webp")},
+            )
+        except httpx.HTTPError as exc:  # pragma: no cover - network
+            raise BotAPIError(self._scrub(f"ارسال استیکر ناموفق بود: {exc}")) from exc
+        try:
+            payload = response.json()
+        except ValueError as exc:  # pragma: no cover
+            raise BotAPIError(f"پاسخ نامعتبر تلگرام (HTTP {response.status_code})") from exc
+        if response.status_code >= 400 or not payload.get("ok", False):
+            raise BotAPIError(str(payload.get("description") or f"HTTP {response.status_code}"))
 
     async def delete_message(self, chat_id: str | int, message_id: int | str) -> None:
         """Best effort: remove a message (used to wipe passwords/codes the user typed)."""
@@ -578,7 +604,7 @@ class BotService:
                         except ValueError:
                             await self.send(
                                 chat_id,
-                                f"❌ مقدار نامعتبر: <code>{esc(text)}</code> — فقط عدد بفرست (مثلا 350000).\\nلغو: /cancel",
+                                f"❌ مقدار نامعتبر: <code>{esc(text)}</code> — فقط عدد بفرست (مثلا 350000).\nلغو: /cancel",
                             )
                             return
                         except Exception as e:
@@ -670,7 +696,7 @@ class BotService:
             command, _, rest = text.partition(" ")
             await self.handle_command(str(chat_id), command.lower(), rest.strip())
             return
-        await self.handle_text(str(chat_id), text)
+        await self.handle_text(str(chat_id), text, message_id=message.get("message_id"))
 
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data") or "")
@@ -902,14 +928,11 @@ class BotService:
 
             await self._start_flow(chat_id, "proxy", proxy_questions(self.store))
         elif command == "/market":
-            from .credentials import is_owner_chat
+            from .onboarding import marketplace_login_site_questions
 
-            if is_owner_chat(self.store, chat_id):
-                await self._start_flow(chat_id, "market", marketplace_questions(self.store))
-            else:
-                from .onboarding import user_marketplace_questions
-
-                await self._start_flow(chat_id, "market", user_marketplace_questions(self.store, chat_id))
+            await self._start_flow(
+                chat_id, "market_login_site", marketplace_login_site_questions(self.store, chat_id)
+            )
         elif command == "/sites":
             await self._cmd_sites(chat_id)
         elif command == "/addsite":
@@ -1669,16 +1692,34 @@ class BotService:
         ]
         for row in rows:
             if row["active"]:
-                mark = "🟢" if row["site"] in running else "⏸"
+                mark = (
+                    "🟢"
+                    if row["site"] in running and row["ready"]
+                    else "⏳"
+                    if row["site"] in running
+                    else "⏸"
+                )
             else:
                 mark = "✅" if row["ready"] else "⚪️"
             note = ""
             if row["active"] and row["site"] in running:
-                note = (
-                    "\n     <i>در حال استفاده</i>"
-                    if row["ready"]
-                    else "\n     <i>انتخاب شده ولی حسابش وصل نیست — /market</i>"
-                )
+                if row["ready"]:
+                    note = "\n     <i>در حال استفاده</i>"
+                elif not row.get("login_path_ready", True):
+                    state = row.get("login_state", "unlearned")
+                    if state in {"relearning", "paused"}:
+                        note = "\n     <i>ورود سایت موقتاً متوقف است؛ تحلیل مسیر در انتظار تأیید — /market</i>"
+                    else:
+                        note = "\n     <i>مسیر ورود هنوز با موفقیت تأیید نشده — /market</i>"
+                else:
+                    note = "\n     <i>حساب این سایت وصل نیست — /market</i>"
+            elif row["active"] and not row["ready"]:
+                if row.get("login_state") == "manual_only":
+                    note = "\n     <i>ورود این سایت دستی است؛ نشست همین سایت را با /market وصل کن</i>"
+                elif not row.get("login_path_ready", True):
+                    note = "\n     <i>مسیر ورود هنوز تأیید نشده؛ /market</i>"
+                else:
+                    note = "\n     <i>حساب همین سایت وصل یا تأیید نشده؛ /market</i>"
             elif row["active"]:
                 note = "\n     <i>منتظر ظرفیت پلن — /plans</i>"
             lines.append(f"{mark} <b>{escape(row['label'])}</b>\n     {escape(row['summary'])}{note}")
@@ -2453,7 +2494,7 @@ class BotService:
                 if field == "limits":
                     await self.send(
                         chat_id,
-                        f"سقف‌ها برای <b>{esc(pid)}</b> — یکی را انتخاب کن یا دستی بفرست:\\n<code>/admin_set plan:{pid} limits max_bids_per_hour 20</code>\\n<code>/admin_set plan:{pid} limits max_bids_per_day 100</code>\\nبرای تغییر سریع، فقط عدد را بفرست و من از تو می‌پرسم کدام سقف.",
+                        f"سقف‌ها برای <b>{esc(pid)}</b> — یکی را انتخاب کن یا دستی بفرست:\n<code>/admin_set plan:{pid} limits max_bids_per_hour 20</code>\n<code>/admin_set plan:{pid} limits max_bids_per_day 100</code>\nبرای تغییر سریع، فقط عدد را بفرست و من از تو می‌پرسم کدام سقف.",
                         {
                             "inline_keyboard": [
                                 [
@@ -2491,7 +2532,7 @@ class BotService:
                         )
                         await self.send(
                             chat_id,
-                            f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\\nلغو: /cancel",
+                            f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\nلغو: /cancel",
                         )
                         return
                 if field == "recommend":
@@ -2512,7 +2553,7 @@ class BotService:
                 )
                 await self.send(
                     chat_id,
-                    f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\\nلغو: /cancel",
+                    f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\nلغو: /cancel",
                 )
                 return
         if cmd == "revenue":
@@ -2832,7 +2873,7 @@ class BotService:
                             admin_ui.logs_keyboard(self.store),
                         )
                     else:
-                        text = "\\n".join(lines)
+                        text = "\n".join(lines)
                         if len(text) > 3800:
                             import tempfile
                             from pathlib import Path as _P
@@ -2849,7 +2890,7 @@ class BotService:
                             except Exception:
                                 await self.send(
                                     chat_id,
-                                    f"<pre>{escape(text[:3800])}</pre>\\n<i>... ادامه دارد — {len(lines)} خط</i>",
+                                    f"<pre>{escape(text[:3800])}</pre>\n<i>... ادامه دارد — {len(lines)} خط</i>",
                                     admin_ui.logs_keyboard(self.store),
                                 )
                         else:
@@ -2857,7 +2898,7 @@ class BotService:
                                 chat_id,
                                 f"<b>📜 {len(lines)} خط آخر"
                                 + (f" — {escape(lvl)}" if lvl else "")
-                                + "</b>\\n<pre>"
+                                + "</b>\n<pre>"
                                 + escape(text)
                                 + "</pre>",
                                 admin_ui.logs_keyboard(self.store),
@@ -2884,7 +2925,7 @@ class BotService:
                     stats = clear_logs(self.store)
                     await self.send(
                         chat_id,
-                        f"🧹 لاگ‌ها پاک شد — {stats.get('lines', 0)} خط ({stats.get('size', 0)} بایت) حذف شد.\\n<i>لاگ‌نویسی ادامه دارد.</i>",
+                        f"🧹 لاگ‌ها پاک شد — {stats.get('lines', 0)} خط ({stats.get('size', 0)} بایت) حذف شد.\n<i>لاگ‌نویسی ادامه دارد.</i>",
                         admin_ui.logs_keyboard(self.store),
                     )
                     self._log_admin_action(
@@ -3165,8 +3206,8 @@ class BotService:
             kind = "فایل PDF" if pending["type"] == "file" else "همان لینک"
             if error:
                 message = (
-                    "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\\n"
-                    f"<pre>{escape(error[:400])}</pre>\\n"
+                    "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\n"
+                    f"<pre>{escape(error[:400])}</pre>\n"
                     f"{kind} هنوز نگه داشته شده است؛ می‌توانی بدون ارسال دوباره، تلاش کنی."
                 )
             else:
@@ -3727,18 +3768,32 @@ class BotService:
         rows.append([{"text": "لغو", "callback_data": "cmd:cancel"}])
         return {"inline_keyboard": rows}
 
-    async def handle_text(self, chat_id: str, text: str) -> None:
+    async def handle_text(self, chat_id: str, text: str, *, message_id: int | str | None = None) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             await self.send(chat_id, "دستور را نمی‌شناسم.\n\n" + HELP_TEXT, self._menu_keyboard())
             return
-        await self._consume_answer(chat_id, text)
+        await self._consume_answer(chat_id, text, message_id=message_id)
 
-    async def _consume_answer(self, chat_id: str, raw: Any) -> None:
+    async def _consume_answer(self, chat_id: str, raw: Any, *, message_id: int | str | None = None) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             return
         question = flow.current
+        if question.kind == "secret" and message_id is not None:
+            # Delete secret-bearing Telegram messages before validation or persistence.
+            # The user can re-send the value if validation fails; the secret must not
+            # remain visible in chat history.
+            deleter = getattr(self.api, "delete_message", None)
+            if callable(deleter):
+                try:
+                    await deleter(chat_id, message_id)
+                except Exception as exc:  # noqa: BLE001 - deletion is best effort
+                    log.warning(
+                        "Could not delete secret Telegram message chat=%s error=%s",
+                        chat_id,
+                        type(exc).__name__,
+                    )
         try:
             value = parse_answer(question, raw, self.store)
         except QuestionError as exc:
@@ -3934,10 +3989,10 @@ class BotService:
                 chat_id, "✅ پروفایل ذخیره شد.\nحالا تنظیمات تکمیلی (سایت، لحن، قیمت‌گذاری) را انجام می‌دهیم."
             )
             try:
-                from .onboarding import user_marketplace_questions, user_style_questions
+                from .onboarding import marketplace_login_site_questions, user_style_questions
 
                 qs = []
-                qs.extend(user_marketplace_questions(self.store, chat_id))
+                qs.extend(marketplace_login_site_questions(self.store, chat_id))
                 qs.extend(user_style_questions(self.store, chat_id))
                 qs.extend(user_pricing_questions(self.store, chat_id))
                 await self.send(
@@ -3954,16 +4009,28 @@ class BotService:
             return
         if flow.name == "user_market_style_pricing":
             await self.send(chat_id, "✅ تنظیمات تکمیلی ذخیره شد.")
-            if await self._maybe_smart_login(chat_id):
-                return
-            # this flow also collected the marketplace account, so it owes the
-            # same proof as /market: test the login, keep the password only
-            # when the test passes (verified + encrypted), discard it otherwise
-            if not await self._post_setup(chat_id):
+            from .per_user import get_user
+
+            site = (
+                str(
+                    get_user(self.store, chat_id, "marketplace.login_site")
+                    or get_user(self.store, chat_id, "marketplace.name")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            if not site:
+                await self.send(chat_id, "⚠️ سایت انتخاب نشده؛ برای اتصال سایت /market را بزن.")
                 await self._show_dashboard(chat_id)
+                return
+            await self._connect_marketplace_site(chat_id, site)
             return
         if flow.mark_complete:
-            mark_setup_complete(self.store, complete=not missing_steps(self.store, include_recommended=False))
+            mark_setup_complete(
+                self.store,
+                complete=not missing_steps(self.store, include_recommended=False, include_credentials=False),
+            )
             # referral qualification happens async
             try:
                 await self._maybe_qualify_referral(chat_id)
@@ -3977,7 +4044,8 @@ class BotService:
                 + self._menu_hint(),
                 self._menu_keyboard(),
             )
-            await self._post_setup(chat_id)
+            selected_site = str(self.store.get("marketplace.name") or "parscoders").strip().lower()
+            await self._connect_marketplace_site(chat_id, selected_site)
             return
         if flow.name == "profile":
             error = str(self.store.get("profile.import_error") or "")
@@ -4015,11 +4083,42 @@ class BotService:
                 return
             await self.send(chat_id, "✅ حالت ذخیره شد.")
             return
+        if flow.name == "market_login_site":
+            from .per_user import get_user
+
+            site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
+            if not site:
+                await self.send(chat_id, "⚠️ سایت انتخاب‌شده ثبت نشد؛ دوباره /market را بزن.")
+                return
+            await self._connect_marketplace_site(chat_id, site)
+            return
+        if flow.name == "market_login_cookie":
+            from .per_user import get_user, set_user
+
+            site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
+            # Replacing a session always invalidates the old live-test mark.
+            for field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
+            await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
+            if not await self._post_setup(chat_id, site=site):
+                from .onboarding import site_cookie_questions
+                from .sitepath.login_manager import get_login_manager
+
+                if get_login_manager().state(site).get("login_state") == "manual_only":
+                    await self.send(
+                        chat_id,
+                        "❌ نشست این سایت تأیید نشد. در مرورگر دوباره وارد حساب شو و کوکیِ تازهٔ همین دامنه را بفرست.",
+                    )
+                    await self._start_flow(
+                        chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+                    )
+                else:
+                    await self._start_smart_login(chat_id, site)
+            return
         if flow.name == "market":
             if await self._maybe_smart_login(chat_id):
                 return
-            # right after the account is entered: prove the login and offer «شروع فعالیت»
-            await self.send(chat_id, "✅ حساب ذخیره شد.")
+            await self.send(chat_id, "✅ اطلاعات حساب ثبت شد.")
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id)
             return
@@ -4097,6 +4196,24 @@ class BotService:
                 ]
             ]
         }
+        login_profile = analysis.login_profile
+        login_method_lines: list[str] = []
+        if login_profile is not None and login_profile.methods:
+            for method in login_profile.methods:
+                inputs = [item.label for phase in method.phases for item in phase.inputs]
+                login_method_lines.append(
+                    f"• {escape(method.label)}: "
+                    f"{escape(method.description)}؛ فیلدها: "
+                    f"{escape('، '.join(inputs))}"
+                )
+        elif login_profile is not None:
+            inputs = [item.label for phase in login_profile.phases for item in phase.inputs]
+            login_method_lines.append("• روش مشاهده‌شده: " + escape("، ".join(inputs)))
+        login_methods_text = (
+            "\n".join(login_method_lines)
+            if login_method_lines
+            else "روش امنی برای ورود خودکار در صفحهٔ عمومی قابل تأیید نبود؛ اولین اتصال باید دستی/تعاملی بررسی شود."
+        )
         detail = (
             "🧪 <b>تحلیل سایت کامل شد — منتظر تأیید مدیر</b>\n"
             f"نام: <b>{escape(str(record['name']))}</b>\n"
@@ -4104,9 +4221,30 @@ class BotService:
             f"شناسه: <code>{escape(site_id)}</code>\n"
             f"اطمینان AI: {float(analysis.confidence):.0%}\n"
             f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
-            f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
+            "روش‌های ورود شناسایی‌شده (پیش‌نویس):\n"
+            + login_methods_text
+            + "\nفقط فیلدها و انتخابگرهای عمومی تحلیل شده‌اند؛ رمز یا کد دریافت نشده است. "
+            "مسیر تا ورود موفق کاربر فعال نمی‌شود.\n"
+            + f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
             f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
             f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
+            f"ارزیابی عمومی اعتبار: {escape(analysis.trust_assessment)}\n"
+            "صفحات شفافیت پیدا‌شده: "
+            + (
+                "، ".join(escape(item) for item in analysis.trust_signals)
+                if analysis.trust_signals
+                else "هیچ صفحهٔ مشخصی از فهرست معیارها پیدا نشد"
+            )
+            + "\n"
+            "مواردی که در صفحات عمومی پیدا نشد: "
+            + (
+                "، ".join(escape(item) for item in analysis.trust_risks)
+                if analysis.trust_risks
+                else "موردی از فهرست معیارهای عمومی شناسایی نشد"
+            )
+            + "\n"
+            "تذکر: این بررسی فقط نشانه‌های قابل مشاهدهٔ وب‌سایت را می‌سنجد و اعتبار واقعی، سابقهٔ شکایت، "
+            "توان مالی یا پرداخت امن را اثبات نمی‌کند؛ پیش از انتشار، مدیر باید مستقلاً بررسی کند.\n"
             "انتشار سایت به‌تنهایی اجازه ارسال پیشنهاد نمی‌دهد؛ ارسال زنده خاموش می‌ماند و فقط پس از "
             "آزمون مستقل و فعال‌سازی جداگانه توسط مدیر روشن می‌شود."
         )
@@ -4224,13 +4362,62 @@ class BotService:
             await self.send(chat_id, f"⚠️ بررسی سایت انجام نشد: {escape(str(exc)[:300])}")
 
     # ---------------------------------------------------- AI-guided site login
+    async def _connect_marketplace_site(self, chat_id: str, site: str) -> bool:
+        """Select one marketplace and reuse this user's proven session where possible."""
+        from .credentials import site_credentials
+        from .user_sites import set_user_sites, user_sites
+
+        site = str(site).strip().lower()
+        if site == "mock":
+            await self.send(chat_id, "✅ سایت آزمایشی به حساب کاربری نیاز ندارد.")
+            return True
+        entitlements = await self._entitlements(chat_id)
+        selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
+        set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
+        existing = site_credentials(site, self.store, chat_id=chat_id)
+        if existing.verified_ready and await self._post_setup(chat_id, site=site):
+            return True
+        from .onboarding import site_cookie_questions
+        from .per_user import set_user
+        from .sitepath.login_manager import get_login_manager
+
+        login_state = get_login_manager().state(site).get("login_state")
+        if login_state == "manual_only":
+            set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+            await self.send(
+                chat_id,
+                f"🔐 روش ورود «{escape(site_label(site))}» به کپچا یا سرویس هویت بیرونی وابسته است. "
+                "ربات آن را دور نمی‌زند؛ فقط نشست شخصی‌ای را می‌پذیرد که خودت در همان سایت ایجاد کرده‌ای. "
+                "این نشست رمزنگاری و توسط خود سایت بررسی می‌شود.",
+            )
+            await self._start_flow(
+                chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+            )
+            return True
+        await self._start_smart_login(chat_id, site)
+        return True
+
     async def _maybe_smart_login(self, chat_id: str) -> bool:
-        """True when this chat chose «ورود هوشمند» and the guided login took over."""
+        """Start the site-specific login wizard when the selected site's method is auto."""
         from .per_user import get_user
         from .user_sites import user_sites
 
-        site = user_sites(self.store, chat_id)[0]
-        if str(get_user(self.store, chat_id, f"credentials.{site}.method") or "") != "auto":
+        site = (
+            str(
+                get_user(self.store, chat_id, "marketplace.login_site")
+                or get_user(self.store, chat_id, "marketplace.name")
+                or self.store.get("marketplace.name")
+                or user_sites(self.store, chat_id)[0]
+            )
+            .strip()
+            .lower()
+        )
+        method = (
+            get_user(self.store, chat_id, f"credentials.{site}.method")
+            or self.store.get(f"credentials.{site}.method")
+            or "auto"
+        )
+        if str(method).lower() != "auto":
             return False
         await self._start_smart_login(chat_id, site)
         return True
@@ -4257,6 +4444,18 @@ class BotService:
         async def delete(message_id: Any) -> None:
             await self.api.delete_message(chat_id, message_id)
 
+        async def send_hourglass() -> None:
+            from .hourglass_sticker import STICKER_WEBP
+
+            sender = getattr(self.api, "send_sticker", None)
+            if callable(sender):
+                try:
+                    await sender(chat_id, STICKER_WEBP)
+                    return
+                except Exception as exc:  # noqa: BLE001 - keep the text notice as fallback
+                    log.debug("hourglass sticker could not be sent (%s)", type(exc).__name__)
+            await self.send(chat_id, "⏳")
+
         wizard = LoginWizard(
             site=site,
             label=site_label(site),
@@ -4265,7 +4464,9 @@ class BotService:
             manager=get_login_manager(),
             send=send,
             delete_message=delete,
+            send_hourglass=send_hourglass,
             llm=client,
+            requester_id=str(chat_id),
         )
         wizard._llm_client = client  # type: ignore[attr-defined]  # closed when the wizard ends
         self._login_wizards[chat_id] = wizard
@@ -4309,7 +4510,7 @@ class BotService:
         return True
 
     async def _login_wizard_done(self, chat_id: str, wizard: Any, result: Any) -> None:
-        from .onboarding import user_marketplace_questions
+        from .onboarding import site_cookie_questions
 
         self._login_wizards.pop(chat_id, None)
         client = getattr(wizard, "_llm_client", None)
@@ -4319,17 +4520,56 @@ class BotService:
             except Exception:  # noqa: BLE001
                 pass
         site = wizard.site
+        if result.status == "paused":
+            # The shared login path is globally unavailable until a successful re-learn.
+            return
+        if result.status != "ok":
+            try:
+                from .sitepath.login_manager import get_login_manager
+
+                manager = get_login_manager()
+                state = manager.state(site)
+                if result.reason in {"captcha", "external_auth", "unsafe_form"}:
+                    manager.mark_manual_only(
+                        site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
+                    )
+                elif state.get("login_state") == "relearning" and str(
+                    state.get("relogin_owner") or ""
+                ) == str(chat_id):
+                    manager.mark_paused(site, reason=f"login_not_proven:{result.status}", owner_id=chat_id)
+                state = manager.state(site)
+                if state.get("login_state") not in {"ready", "manual_only"}:
+                    await self.send(
+                        chat_id,
+                        f"⏸ مسیر ورود «{escape(site_label(site))}» هنوز با ورود موفق تأیید نشده است؛ "
+                        "سایت برای همه غیرفعال می‌ماند. اطلاعات ورود یا کوکی دستی، جایگزین تأیید مسیر نیست. "
+                        "برای ادامه بعداً /market را بزن.",
+                    )
+                    return
+            except Exception:  # noqa: BLE001
+                await self.send(chat_id, "⏸ وضعیت مسیر ورود قابل تأیید نیست؛ سایت برای امنیت متوقف می‌ماند.")
+                return
         if result.status == "ok" and result.cookie_header:
+            # A freshly issued cookie is unverified until the site's own adapter accepts it.
+            for field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self._maybe_qualify_referral(chat_id)
-            await self._post_setup(chat_id)
+            await self._post_setup(chat_id, site=site)
             return
-        # could not log in automatically: hand over to the always-available cookie method
+        # A human-assisted cookie fallback is offered only for this selected site.
         set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
-        await self._start_flow(chat_id, "market", user_marketplace_questions(self.store, chat_id)[-1:])
+        await self.send(
+            chat_id,
+            f"⚠️ ورود هوشمند «{escape(site_label(site))}» کامل نشد. "
+            "در صورت وجود کپچا یا ورود خارج از دامنه، می‌توانی نشست همین سایت را به‌صورت دستی متصل کنی.",
+        )
+        await self._start_flow(
+            chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+        )
 
-    async def _post_setup(self, chat_id: str) -> bool:
+    async def _post_setup(self, chat_id: str, *, site: str | None = None) -> bool:
         """Right after setup: prove the login works, then offer «شروع فعالیت».
 
         Only a *successful* test keeps a username/password credential: it is
@@ -4337,30 +4577,35 @@ class BotService:
         runs reuse it and never ask for the login method again.  A password
         whose test fails is discarded instead of being kept on disk.
 
-        Returns True when a login check was actually performed (so callers do
-        not fall through to a generic "all good" dashboard in that case).
+        Returns True only when this exact site's session and shared login path
+        are both proven ready; callers may start the site-specific wizard otherwise.
         """
-        state = readiness(self.store)
-        creds_ready = bool(state["credentials"])
-        if not creds_ready:
-            try:
-                from .credentials import site_credentials as _sc
-                from .per_user import get_user as _gu
+        from .credentials import site_credentials as _site_credentials
+        from .per_user import get_user as _get_user
 
-                # the site *this chat* picked in its own onboarding, not the
-                # machine-wide default (they can differ for non-owner users)
-                site_name = str(
-                    _gu(self.store, chat_id, "marketplace.name") or state.get("marketplace") or "parscoders"
-                )
-                if site_name == "mock":
-                    return False
-                creds_ready = _sc(site_name, self.store, chat_id=chat_id).ready
-            except Exception:  # noqa: BLE001
-                creds_ready = False
-        if not creds_ready:
+        site_name = (
+            str(
+                site
+                or _get_user(self.store, chat_id, "marketplace.login_site")
+                or _get_user(self.store, chat_id, "marketplace.name")
+                or self.store.get("marketplace.name")
+                or "parscoders"
+            )
+            .strip()
+            .lower()
+        )
+        if site_name == "mock":
             return False
-        await self.send(chat_id, "🔐 حالا ورود به حساب سایت را بررسی می‌کنم…")
-        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id)
+        # Never let a global credential for another marketplace make this site look ready.
+        creds_ready = _site_credentials(site_name, self.store, chat_id=chat_id).ready
+        if not creds_ready:
+            await self.send(
+                chat_id,
+                f"🔐 هنوز نشست «{escape(site_label(site_name))}» متصل نیست؛ /market را برای همین سایت کامل کن.",
+            )
+            return False
+        await self.send(chat_id, f"🔐 حالا ورود به «{escape(site_label(site_name))}» را بررسی می‌کنم…")
+        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id, site=site_name)
         await self.send(chat_id, check.message())
         if not check.ok:
             try:
@@ -4376,7 +4621,11 @@ class BotService:
                     )
             except Exception:  # noqa: BLE001
                 pass
-            return True
+            from .per_user import set_user
+
+            for field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site_name}.{field}", None)
+            return False
         try:
             from .credentials import mark_credentials_verified
 
@@ -4389,6 +4638,16 @@ class BotService:
                 "🔐 نام کاربری و رمزت با ورود موفق تست شد و به‌صورت <b>رمزنگاری‌شده</b> ذخیره شد؛ "
                 "از این به بعد با زدن «شروع فعالیت» دیگر روش ورود از تو پرسیده نمی‌شود.",
             )
+        from .sitepath.login_manager import get_login_manager
+
+        if not get_login_manager().is_available(site_name):
+            await self.send(
+                chat_id,
+                f"✅ نشست حساب «{escape(site_label(site_name))}» تأیید شد، اما مسیر ورود هوشمند این سایت هنوز "
+                "با یک ورود واقعی ثبت نشده است. برای جلوگیری از ورود اشتباه، ارسال پیشنهاد فعلاً غیرفعال می‌ماند. "
+                "دوباره /market را بزن تا مسیر اختصاصی همین سایت تحلیل و تأیید شود.",
+            )
+            return False
         await self.send(
             chat_id,
             "همه‌چیز آماده است. با زدن دکمه‌ی زیر، رصد پروژه‌ها و ارسال پیشنهاد شروع می‌شود.",

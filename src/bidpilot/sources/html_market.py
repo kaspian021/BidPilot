@@ -280,6 +280,36 @@ class HtmlMarketSource(Source):
             raise SourceError(f"GET {safe_requested} -> HTTP {response.status_code}")
         return response.text
 
+    def _login_route_gate(self) -> tuple[bool, str]:
+        """The shared route must be approved before a per-user credential is tested."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        try:
+            from ..user_sites import site_login_path_ready
+
+            if not site_login_path_ready(self.name):
+                return False, (
+                    f"مسیر ورود «{self.name}» فعلاً تأییدشده یا فعال نیست؛ "
+                    "این سایت تا پایان تحلیل و آزمون مجدد متوقف می‌ماند."
+                )
+        except Exception:  # noqa: BLE001 - inability to verify the route must fail closed
+            return False, f"وضعیت مسیر ورود «{self.name}» قابل تأیید نیست؛ عملیات ورود متوقف شد."
+        return True, ""
+
+    def _verified_login_gate(self) -> tuple[bool, str]:
+        """Live reads/bids require both a site-proven route and this user's tested session."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        credentials = getattr(self, "credentials", None)
+        if credentials is None or not credentials.verified_ready:
+            return False, (
+                f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
+                "از /market همین سایت را متصل و آزمایش کن."
+            )
+        return self._login_route_gate()
+
     def credentials_present(self) -> bool:
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
@@ -344,7 +374,13 @@ class HtmlMarketSource(Source):
         if auth.get("mode") == "none":
             return True, "این سایت ورود لازم ندارد."
         if not self.credentials.ready:
-            return False, "کوکی/نام کاربری ثبت نشده است — «/market» را بزن."
+            return False, f"نشست «{self.name}» ثبت نشده است — /market را برای همین سایت بزن."
+        # This is the operation that proves a new user's credentials. It must
+        # require the shared site route, but cannot require verified_ready yet:
+        # that flag is written only after this check returns success.
+        route_ok, route_message = self._login_route_gate()
+        if not route_ok:
+            return False, route_message
 
         if auth.get("mode") == "credentials":
             ok, detail = await self.login()
@@ -378,7 +414,8 @@ class HtmlMarketSource(Source):
             ):
                 return (
                     False,
-                    "سایت به صفحه‌ی ورود هدایت کرد یا دسترسی را رد کرد؛ کوکی پارس‌کدرز را در «/market» به‌روز کن.",
+                    f"سایت «{self.name}» به صفحهٔ ورود هدایت کرد یا دسترسی را رد کرد؛ "
+                    "نشست همین سایت را از /market دوباره متصل کن.",
                 )
             if response.status_code >= 400:
                 errors.append(f"{path}: HTTP {response.status_code}")
@@ -571,6 +608,14 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        # A marketplace under global login-path repair is fully paused in LIVE mode:
+        # do not keep polling it or feed stale projects to the bidder.
+        if bool(getattr(getattr(self.config, "runtime", None), "live", False)):
+            gate_ok, gate_message = self._verified_login_gate()
+            if not gate_ok:
+                self.last_discovery_error = gate_message
+                log.info("[FETCH][SITE-PAUSED] source=%s reason=%r", self.name, gate_message)
+                return []
         mode = self.discovery_mode()
         ai_enabled = self.ai_discovery_enabled()
         cfg = self.discovery_settings()
@@ -1026,6 +1071,11 @@ class HtmlMarketSource(Source):
                 "ارسال پیشنهاد برای این سایت غیرفعال است؛ فرم و نتیجهٔ ارسال هنوز به‌صورت امن "
                 "اعتبارسنجی نشده‌اند. این سایت فعلاً فقط برای مشاهدهٔ پروژه‌ها فعال است." + detail
             )
+        # The admin kill switch takes precedence; when bidding is otherwise allowed,
+        # require this exact user's tested session and the shared route before any fallback.
+        gate_ok, gate_message = self._verified_login_gate()
+        if not gate_ok:
+            return self.fail(gate_message)
         if self._playbook_mode() == "off":
             return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
         from ..sitepath import get_manager
@@ -1141,8 +1191,8 @@ class HtmlMarketSource(Source):
                 )
                 return self.fail(
                     "لینک «ارسال پیشنهاد» در صفحه به مسیر ورود هدایت می‌شود؛ "
-                    "نشست فعلی به‌عنوان واردشده تأیید نشد. کوکی پارس‌کدرز را در «/market» "
-                    "دوباره ثبت کن و با «/test» بررسی کن."
+                    f"نشست فعلی «{self.name}» به‌عنوان واردشده تأیید نشد. "
+                    "فقط نشست همین سایت را از /market دوباره متصل کن و با /test بررسی کن."
                 )
             snippet = parser.javascript_requirement_snippet(page.text)
             if snippet:

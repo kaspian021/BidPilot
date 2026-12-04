@@ -1440,7 +1440,9 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
         summary = "بدون نیاز به ورود" if name == "mock" else creds.summary
         if name != "mock" and creds.ready and not creds.verified:
             summary += " · نشست هنوز از طریق سایت تأیید نشده"
-        if name != "mock" and not path_ready:
+        if name != "mock" and path_state.get("login_state") == "manual_only":
+            summary += " · ورود خودکار امن نیست؛ اتصال نشست دستی"
+        elif name != "mock" and not path_ready:
             summary += " · مسیر ورود هنوز تأیید نشده"
         rows.append(
             {

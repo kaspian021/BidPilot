@@ -64,10 +64,20 @@ def set_user_sites(store: SettingsStore, chat_id: str | int, names: list[str]) -
     return clean
 
 
+def site_login_path_ready(site: str) -> bool:
+    """A marketplace may run only after a shared login route was proven by a real login."""
+    try:
+        from .sitepath.login_manager import get_login_manager
+
+        return get_login_manager().is_available(site)
+    except Exception:  # noqa: BLE001 - fail closed if the shared route store is unavailable
+        return False
+
+
 def site_ready(store: SettingsStore, chat_id: str | int, site: str) -> bool:
     if site == "mock":
         return True
-    return site_credentials(site, store, chat_id=chat_id).ready
+    return site_credentials(site, store, chat_id=chat_id).ready and site_login_path_ready(site)
 
 
 @dataclass

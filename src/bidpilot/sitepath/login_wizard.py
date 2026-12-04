@@ -232,7 +232,7 @@ class LoginWizard:
             if fresh.status in {"need_input", "choose_method"}:
                 await self.send("✅ فرم جدید تحلیل شد؛ حالا اطلاعات لازم همین سایت را وارد کن.")
                 return await self._handle(fresh)
-            if fresh.status in {"captcha", "external_auth"}:
+            if fresh.status in {"captcha", "external_auth", "unsafe_form"}:
                 if hasattr(self.manager, "mark_manual_only"):
                     self.manager.mark_manual_only(
                         self.site,
@@ -240,8 +240,9 @@ class LoginWizard:
                         owner_id=self.requester_id,
                     )
                 await self.send(
-                    "🔐 این سایت کپچا یا ورود بیرونی دارد. آن را دور نمی‌زنیم و رمز را به دامنهٔ دیگری نمی‌فرستیم؛ "
-                    "ورود خودکار برای همه متوقف شد و فقط اتصال امنِ نشستِ دستی پس از ورود خودت فعال است."
+                    "🔐 فرم ورود با محدودیت امنیتی روبه‌رو است (کپچا، ورود بیرونی یا مقصد فرم ناامن). "
+                    "این محدودیت را دور نمی‌زنیم و رمز را به مقصد دیگری نمی‌فرستیم؛ "
+                    "ورود خودکار برای همه متوقف شد و فقط اتصال نشست شخصی پس از ورود دستی مجاز است."
                 )
                 return await self._finish(
                     WizardResult("fallback", reason=fresh.status)
@@ -318,6 +319,7 @@ class LoginWizard:
         reasons = {
             "captcha": "این سایت کپچا دارد؛ ربات آن را دور نمی‌زند.",
             "external_auth": "این سایت ورود را به یک دامنه یا سرویس هویت بیرونی می‌سپارد؛ اطلاعات حساب به آن دامنه ارسال نمی‌شود.",
+            "unsafe_form": "مقصد یا روش ارسال فرم ورود از نظر امنیتی قابل‌تأیید نیست؛ رمز و کد را وارد نکن.",
             "structural": "ساختار صفحهٔ ورود تغییر کرده و مسیر دوباره بررسی می‌شود.",
             "transient": f"الان به صفحهٔ ورود دسترسی نداشتم ({escape(outcome.message)}).",
         }

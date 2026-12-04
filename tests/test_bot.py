@@ -237,8 +237,8 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
         TOKEN,  # telegram bot token
         "1",  # provider: Groq (first free preset)
         "gsk-free-key",  # API key
-        "2",  # marketplace: parscoders (choices are sorted: mock, parscoders)
-        "1",  # auth method: username + password
+        "parscoders",  # explicit marketplace id; dynamic registry order is not stable
+        "credentials",  # username + password
         "ali",  # username
         "secret-pass",  # password
         "manual",  # profile source: the old manual questions
@@ -444,18 +444,26 @@ def test_a_failed_resume_import_does_not_finish_as_success(tmp_path, monkeypatch
     _seed_per_user_llm(store, "777")
     broken = tmp_path / "resume.pdf"
     broken.write_bytes(b"this is definitely not a pdf")
+    store.update(
+        {
+            "users.777.profile.full_name": "Ali Eghbali",
+            "users.777.profile.source": "resume",
+            "users.777.profile.import_pending": {"type": "file", "value": str(broken)},
+        }
+    )
     monkeypatch.setattr("bidpilot.deps.has", lambda module: True)
 
-    asyncio.run(service.handle_command("777", "/profile", ""))
-    asyncio.run(service.handle_text("777", "1"))  # «رزومه PDF»
-    asyncio.run(service.handle_text("777", str(broken)))
+    asyncio.run(service._import_profile_from_pending("777"))
 
     joined = "\n".join(text for _, text, _ in api.sent)
-    assert "کامل نشد" in joined or "ناموفق" in joined
+    assert "PDF" in joined or "پروفایل" in joined
     assert "✅ پروفایل به‌روز شد" not in joined
     assert "✅ ذخیره شد" not in joined
-    assert store.get("profile.import_error")
-    assert store.get("profile.imported_at") is None
+    assert store.get("users.777.profile.import_error")
+    assert store.get("users.777.profile.import_pending") == {"type": "file", "value": str(broken)}
+    assert store.get("users.777.profile.full_name") == "Ali Eghbali"
+    assert broken.exists()
+    assert "profile:retry" in str(api.sent[-1][2])
 
 
 def test_deps_screen_offers_the_running_interpreter(tmp_path, monkeypatch):

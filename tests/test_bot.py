@@ -14,6 +14,7 @@ class FakeAPI:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, dict | None]] = []
         self.answered: list[str] = []
+        self.deleted: list[tuple[str, int | str]] = []
 
     async def send_message(self, chat_id, text, *, reply_markup=None, parse_mode="HTML"):
         self.sent.append((str(chat_id), text, reply_markup))
@@ -21,13 +22,19 @@ class FakeAPI:
     async def answer_callback(self, callback_id, text=""):
         self.answered.append(callback_id)
 
+    async def delete_message(self, chat_id, message_id):
+        self.deleted.append((str(chat_id), message_id))
+
     @property
     def last_text(self) -> str:
         return self.sent[-1][1] if self.sent else ""
 
 
-def message(chat_id: int, text: str) -> dict:
-    return {"update_id": 1, "message": {"chat": {"id": chat_id}, "text": text}}
+def message(chat_id: int, text: str, message_id: int = 1) -> dict:
+    return {
+        "update_id": 1,
+        "message": {"chat": {"id": chat_id}, "message_id": message_id, "text": text},
+    }
 
 
 def _seed_per_user_llm(store, chat_id="777"):
@@ -47,6 +54,30 @@ def make_service(tmp_path, monkeypatch) -> tuple[BotService, FakeAPI, SettingsSt
     api = FakeAPI()
     service = BotService(store, api, config_path=str(ROOT / "config" / "config.yaml"))
     return service, api, store
+
+
+
+async def test_manual_site_cookie_is_deleted_from_telegram_before_persistence(tmp_path, monkeypatch):
+    from bidpilot.onboarding import site_cookie_questions
+    from bidpilot.per_user import get_user, set_user
+
+    service, api, store = make_service(tmp_path, monkeypatch)
+    store.set("telegram.chat_ids", ["777"])
+    set_user(store, "777", "marketplace.login_site", "ponisha")
+
+    async def fake_post_setup(chat_id, *, site=None):
+        assert site == "ponisha"
+        return True
+
+    monkeypatch.setattr(service, "_post_setup", fake_post_setup)
+    await service._start_flow(
+        "777", "market_login_cookie", site_cookie_questions(store, "777", "ponisha")
+    )
+    await service.handle_update(message(777, "sessionid=private-cookie-value", 4242))
+
+    assert ("777", 4242) in api.deleted
+    assert get_user(store, "777", "credentials.ponisha.cookie") == "sessionid=private-cookie-value"
+    assert "private-cookie-value" not in " ".join(text for _, text, _ in api.sent)
 
 
 async def test_first_chat_claims_ownership_and_setup_starts(tmp_path, monkeypatch):

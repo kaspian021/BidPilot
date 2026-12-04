@@ -191,6 +191,33 @@ class TelegramAPI:
                 else:
                     raise
 
+    async def send_sticker(
+        self,
+        chat_id: str | int,
+        sticker: bytes,
+        *,
+        filename: str = "hourglass.webp",
+    ) -> None:
+        """Upload a static WebP sticker to Telegram without storing it on disk."""
+        if not sticker or not sticker.startswith(b"RIFF") or b"WEBP" not in sticker[:16]:
+            raise BotAPIError("فایل استیکر WebP معتبر نیست.")
+        client = await self._get_client()
+        url = f"{self.base_url}/bot{self.token}/sendSticker"
+        try:
+            response = await client.post(
+                url,
+                data={"chat_id": str(chat_id)},
+                files={"sticker": (filename, sticker, "image/webp")},
+            )
+        except httpx.HTTPError as exc:  # pragma: no cover - network
+            raise BotAPIError(self._scrub(f"ارسال استیکر ناموفق بود: {exc}")) from exc
+        try:
+            payload = response.json()
+        except ValueError as exc:  # pragma: no cover
+            raise BotAPIError(f"پاسخ نامعتبر تلگرام (HTTP {response.status_code})") from exc
+        if response.status_code >= 400 or not payload.get("ok", False):
+            raise BotAPIError(str(payload.get("description") or f"HTTP {response.status_code}"))
+
     async def delete_message(self, chat_id: str | int, message_id: int | str) -> None:
         """Best effort: remove a message (used to wipe passwords/codes the user typed)."""
         try:
@@ -4296,6 +4323,18 @@ class BotService:
         async def delete(message_id: Any) -> None:
             await self.api.delete_message(chat_id, message_id)
 
+        async def send_hourglass() -> None:
+            from .hourglass_sticker import STICKER_WEBP
+
+            sender = getattr(self.api, "send_sticker", None)
+            if callable(sender):
+                try:
+                    await sender(chat_id, STICKER_WEBP)
+                    return
+                except Exception as exc:  # noqa: BLE001 - keep the text notice as fallback
+                    log.debug("hourglass sticker could not be sent (%s)", type(exc).__name__)
+            await self.send(chat_id, "⏳")
+
         wizard = LoginWizard(
             site=site,
             label=site_label(site),
@@ -4304,6 +4343,7 @@ class BotService:
             manager=get_login_manager(),
             send=send,
             delete_message=delete,
+            send_hourglass=send_hourglass,
             llm=client,
             requester_id=str(chat_id),
         )

@@ -4099,8 +4099,8 @@ class BotService:
                 set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
             await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
             if not await self._post_setup(chat_id, site=site):
-                from .sitepath.login_manager import get_login_manager
                 from .onboarding import site_cookie_questions
+                from .sitepath.login_manager import get_login_manager
 
                 if get_login_manager().state(site).get("login_state") == "manual_only":
                     await self.send(
@@ -4385,9 +4385,9 @@ class BotService:
         existing = site_credentials(site, self.store, chat_id=chat_id)
         if existing.verified_ready and await self._post_setup(chat_id, site=site):
             return True
-        from .sitepath.login_manager import get_login_manager
         from .onboarding import site_cookie_questions
         from .per_user import set_user
+        from .sitepath.login_manager import get_login_manager
 
         login_state = get_login_manager().state(site).get("login_state")
         if login_state == "manual_only":

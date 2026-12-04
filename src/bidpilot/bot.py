@@ -4055,22 +4055,7 @@ class BotService:
             if not site:
                 await self.send(chat_id, "⚠️ سایت انتخاب‌شده ثبت نشد؛ دوباره /market را بزن.")
                 return
-            if site == "mock":
-                await self.send(chat_id, "✅ سایت آزمایشی به حساب کاربری نیاز ندارد.")
-                return
-            # Make the site selected in /market the primary active marketplace,
-            # while preserving other selected sites within the subscription cap.
-            from .user_sites import set_user_sites, user_sites
-
-            entitlements = await self._entitlements(chat_id)
-            selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
-            set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
-            from .credentials import site_credentials
-
-            existing = site_credentials(site, self.store, chat_id=chat_id)
-            if existing.verified_ready and await self._post_setup(chat_id, site=site):
-                return
-            await self._start_smart_login(chat_id, site)
+            await self._connect_marketplace_site(chat_id, site)
             return
         if flow.name == "market_login_cookie":
             from .per_user import get_user, set_user
@@ -4489,8 +4474,8 @@ class BotService:
         runs reuse it and never ask for the login method again.  A password
         whose test fails is discarded instead of being kept on disk.
 
-        Returns True when a login check was actually performed (so callers do
-        not fall through to a generic "all good" dashboard in that case).
+        Returns True only when this exact site's session and shared login path
+        are both proven ready; callers may start the site-specific wizard otherwise.
         """
         from .credentials import site_credentials as _site_credentials
         from .per_user import get_user as _get_user
@@ -4531,7 +4516,11 @@ class BotService:
                     )
             except Exception:  # noqa: BLE001
                 pass
-            return True
+            from .per_user import set_user
+
+            for field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site_name}.{field}", None)
+            return False
         try:
             from .credentials import mark_credentials_verified
 
@@ -4553,7 +4542,7 @@ class BotService:
                 "با یک ورود واقعی ثبت نشده است. برای جلوگیری از ورود اشتباه، ارسال پیشنهاد فعلاً غیرفعال می‌ماند. "
                 "دوباره /market را بزن تا مسیر اختصاصی همین سایت تحلیل و تأیید شود."
             )
-            return True
+            return False
         await self.send(
             chat_id,
             "همه‌چیز آماده است. با زدن دکمه‌ی زیر، رصد پروژه‌ها و ارسال پیشنهاد شروع می‌شود.",

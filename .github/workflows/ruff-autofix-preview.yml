@@ -5,33 +5,98 @@ on:
     branches: [chore/ruff-autofix-preview]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   preview:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install Ruff
         run: python -m pip install --upgrade ruff
-      - name: Apply safe Ruff fixes and formatting
+      - name: Apply safe Ruff fixes
+        run: ruff check --fix src tests || true
+      - name: Resolve semantic Ruff findings
         run: |
-          ruff check --fix src tests || true
+          python - <<'PY'
+          from pathlib import Path
+
+          def edit(path: str, replacements: list[tuple[str, str]]) -> None:
+              file = Path(path)
+              text = file.read_text(encoding="utf-8")
+              for old, new in replacements:
+                  count = text.count(old)
+                  if count != 1:
+                      raise SystemExit(f"{path}: expected exactly one match, found {count}: {old[:90]!r}")
+                  text = text.replace(old, new, 1)
+              file.write_text(text, encoding="utf-8")
+
+          edit("src/bidpilot/bot.py", [
+              (
+                  "# Admin helpers alias - bot.py historically used esc/hr as short names\nesc = escape\n\ndef hr() -> str:\n    return \"───────────────\"\n\n\nimport httpx\n",
+                  "import httpx\n",
+              ),
+              (
+                  "from .sitecheck import check_site\n\nlog = logging.getLogger(__name__)\n",
+                  "from .sitecheck import check_site\n\n# Admin helpers alias - bot.py historically used esc/hr as short names\nesc = escape\n\n\ndef hr() -> str:\n    return \"───────────────\"\n\n\nlog = logging.getLogger(__name__)\n",
+              ),
+              (
+                  "raise BotAPIError(f\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\")",
+                  "raise BotAPIError(f\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\") from None",
+              ),
+          ])
+          edit("src/bidpilot/digest.py", [
+              ("            first, last = items[0], items[-1]\n", "            last = items[-1]\n"),
+          ])
+          edit("src/bidpilot/logging_utils.py", [
+              ("lines = [l for l in lines if f\" {level} \" in l or f\"| {level}\" in l or level in l]",
+               "lines = [line for line in lines if f\" {level} \" in line or f\"| {level}\" in line or level in line]"),
+              ("lines = [l for l in lines if g in l.lower()]",
+               "lines = [line for line in lines if g in line.lower()]"),
+          ])
+          edit("src/bidpilot/obs.py", [
+              ('_ctx: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("bidpilot_ctx", default={})',
+               '_ctx: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("bidpilot_ctx", default=None)'),
+              ("return dict(_ctx.get())", "return dict(_ctx.get() or {})"),
+              ("    ctx = _ctx.get()\n", "    ctx = _ctx.get() or {}\n"),
+              ("    merged = {**_ctx.get(), **{k: v for k, v in fields.items() if v is not None}}",
+               "    merged = {**(_ctx.get() or {}), **{k: v for k, v in fields.items() if v is not None}}"),
+          ])
+          edit("src/bidpilot/per_user.py", [
+              (
+                  "from typing import Any\n\n# Context var for per-user credential lookup during source creation\n",
+                  "from typing import Any\n\nfrom .llm_providers import DEFAULT_PROVIDER, PRESETS, get_preset\nfrom .settings_store import SettingsStore\n\n# Context var for per-user credential lookup during source creation\n",
+              ),
+              (
+                  "\n\nfrom .llm_providers import DEFAULT_PROVIDER, PRESETS, get_preset\nfrom .settings_store import SettingsStore\n\n# ---------------------------------------------------------------------------\n",
+                  "\n\n# ---------------------------------------------------------------------------\n",
+              ),
+          ])
+          edit("src/bidpilot/sitepath/login_runner.py", [
+              ("zip(phase.inputs, values)", "zip(phase.inputs, values, strict=True)"),
+          ])
+          edit("src/bidpilot/subscriptions/manager.py", [
+              ("        user = await self.get_or_create_user(chat_id)\n", "        await self.get_or_create_user(chat_id)\n"),
+          ])
+          PY
+      - name: Format and verify
+        run: |
           ruff format src tests
-      - name: Capture the remaining Ruff findings and fixed files
+          ruff check src tests
+          ruff format --check src tests
+      - name: Commit verified formatting and lint fixes
         run: |
-          ruff check src tests --output-format concise > ruff-remaining.txt || true
-          git diff --stat > ruff-change-summary.txt
-          git diff --name-only -z -- src tests | tar --null -T - -czf ruff-fixed-files.tar.gz
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ruff-autofix-preview
-          path: |
-            ruff-fixed-files.tar.gz
-            ruff-remaining.txt
-            ruff-change-summary.txt
-          if-no-files-found: error
-          retention-days: 2
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add src tests
+            git commit -m "chore: resolve Ruff lint baseline"
+            git push origin HEAD:chore/ruff-autofix-preview
+          else
+            echo "No Ruff changes to commit."
+          fi

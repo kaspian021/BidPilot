@@ -117,7 +117,10 @@ class HtmlMarketSource(Source):
         secrets: Secrets,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        merged = merge_settings(load_yaml_settings(self.config_file), settings or {})
+        defaults = getattr(type(self), "default_settings", None)
+        if not isinstance(defaults, dict):
+            defaults = load_yaml_settings(self.config_file)
+        merged = merge_settings(defaults, settings or {})
         if not merged.get("base_url") and self.default_base_url:
             merged["base_url"] = self.default_base_url
         super().__init__(merged, config, secrets, client)

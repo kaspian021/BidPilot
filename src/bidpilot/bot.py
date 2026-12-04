@@ -4530,7 +4530,9 @@ class BotService:
                 manager = get_login_manager()
                 state = manager.state(site)
                 if result.reason in {"captcha", "external_auth", "unsafe_form"}:
-                    manager.mark_manual_only(site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id)
+                    manager.mark_manual_only(
+                        site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
+                    )
                 elif state.get("login_state") == "relearning" and str(
                     state.get("relogin_owner") or ""
                 ) == str(chat_id):
@@ -4603,9 +4605,7 @@ class BotService:
             )
             return False
         await self.send(chat_id, f"🔐 حالا ورود به «{escape(site_label(site_name))}» را بررسی می‌کنم…")
-        check = await check_site(
-            self.store, config_path=self.config_path, chat_id=chat_id, site=site_name
-        )
+        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id, site=site_name)
         await self.send(chat_id, check.message())
         if not check.ok:
             try:
@@ -4645,7 +4645,7 @@ class BotService:
                 chat_id,
                 f"✅ نشست حساب «{escape(site_label(site_name))}» تأیید شد، اما مسیر ورود هوشمند این سایت هنوز "
                 "با یک ورود واقعی ثبت نشده است. برای جلوگیری از ورود اشتباه، ارسال پیشنهاد فعلاً غیرفعال می‌ماند. "
-                "دوباره /market را بزن تا مسیر اختصاصی همین سایت تحلیل و تأیید شود."
+                "دوباره /market را بزن تا مسیر اختصاصی همین سایت تحلیل و تأیید شود.",
             )
             return False
         await self.send(

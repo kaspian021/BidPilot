@@ -130,6 +130,17 @@ def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
     assert not manager.is_available("ponisha")
     assert manager.state("ponisha")["login_state"] == "relearning"
 
+    # A wrong password must not activate or discard the sanitized draft.
+    class S:
+        learned_live = False
+
+    manager.record(
+        "ponisha", version, S(), LoginOutcome("bad_login", message="wrong password"),
+        owner_id="777",
+    )
+    assert manager.store.active("ponisha") is None
+    assert manager.pending("ponisha")[0] == version
+
     # A later attempt can reuse the sanitized draft without calling the LLM again.
     session, reused_version = manager.new_session(
         site="ponisha",
@@ -141,9 +152,6 @@ def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
     assert reused_version == version and session.path.fingerprint() == parsed.fingerprint()
 
     # Only the browser's proven success promotes that draft to the shared active path.
-    class S:
-        learned_live = False
-
     manager.record(
         "ponisha", version, S(), LoginOutcome("ok", path=parsed), owner_id="777"
     )

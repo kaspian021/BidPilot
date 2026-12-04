@@ -1171,30 +1171,24 @@ class BotService:
         )
         # Cleanup: delete the uploaded PDF after successful extraction (privacy + disk)
         self._cleanup_upload_file(pending_path)
-        # Also cleanup any legacy stored resume_path files if they exist
+        # Clean only the resume path belonging to the queue that was imported.
         try:
-            old_path = self.store.get(f"users.{chat_id}.profile.resume_path") or self.store.get(
-                "profile.resume_path"
-            )
-            if old_path:
-                self._cleanup_upload_file(str(old_path))
-                try:
+            if scoped_pending is not None:
+                old_path = self.store.get(f"users.{chat_id}.profile.resume_path")
+                if old_path:
+                    self._cleanup_upload_file(str(old_path))
                     from .per_user import delete_user
 
                     delete_user(self.store, chat_id, "profile.resume_path")
-                except Exception:
-                    pass
-                try:
+            else:
+                old_path = self.store.get("profile.resume_path")
+                if old_path:
+                    self._cleanup_upload_file(str(old_path))
                     self.store.delete("profile.resume_path")
-                except Exception:
-                    pass
         except Exception:
-            pass
-        # Opportunistic cleanup of old tmp files older than 1 hour
-        try:
-            self._cleanup_old_uploads(max_age_hours=1)
-        except Exception:
-            pass
+            log.debug("Legacy resume cleanup skipped", exc_info=True)
+        # Do not sweep the shared uploads directory here: it may contain another
+        # user's queued file. The file just imported is already deleted above.
 
     def _cleanup_upload_file(self, path: str | None) -> None:
         """Securely delete a single uploaded PDF (ignore missing)."""

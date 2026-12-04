@@ -902,14 +902,11 @@ class BotService:
 
             await self._start_flow(chat_id, "proxy", proxy_questions(self.store))
         elif command == "/market":
-            from .credentials import is_owner_chat
+            from .onboarding import marketplace_login_site_questions
 
-            if is_owner_chat(self.store, chat_id):
-                await self._start_flow(chat_id, "market", marketplace_questions(self.store))
-            else:
-                from .onboarding import user_marketplace_questions
-
-                await self._start_flow(chat_id, "market", user_marketplace_questions(self.store, chat_id))
+            await self._start_flow(
+                chat_id, "market_login_site", marketplace_login_site_questions(self.store, chat_id)
+            )
         elif command == "/sites":
             await self._cmd_sites(chat_id)
         elif command == "/addsite":
@@ -4015,11 +4012,29 @@ class BotService:
                 return
             await self.send(chat_id, "✅ حالت ذخیره شد.")
             return
+        if flow.name == "market_login_site":
+            from .per_user import get_user
+
+            site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
+            if not site:
+                await self.send(chat_id, "⚠️ سایت انتخاب‌شده ثبت نشد؛ دوباره /market را بزن.")
+                return
+            if site == "mock":
+                await self.send(chat_id, "✅ سایت آزمایشی به حساب کاربری نیاز ندارد.")
+                return
+            await self._start_smart_login(chat_id, site)
+            return
+        if flow.name == "market_login_cookie":
+            from .per_user import get_user
+
+            site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
+            await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
+            await self._post_setup(chat_id, site=site)
+            return
         if flow.name == "market":
             if await self._maybe_smart_login(chat_id):
                 return
-            # right after the account is entered: prove the login and offer «شروع فعالیت»
-            await self.send(chat_id, "✅ حساب ذخیره شد.")
+            await self.send(chat_id, "✅ اطلاعات حساب ثبت شد.")
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id)
             return
@@ -4225,12 +4240,22 @@ class BotService:
 
     # ---------------------------------------------------- AI-guided site login
     async def _maybe_smart_login(self, chat_id: str) -> bool:
-        """True when this chat chose «ورود هوشمند» and the guided login took over."""
+        """Start the site-specific login wizard when the selected site's method is auto."""
         from .per_user import get_user
         from .user_sites import user_sites
 
-        site = user_sites(self.store, chat_id)[0]
-        if str(get_user(self.store, chat_id, f"credentials.{site}.method") or "") != "auto":
+        site = str(
+            get_user(self.store, chat_id, "marketplace.login_site")
+            or get_user(self.store, chat_id, "marketplace.name")
+            or self.store.get("marketplace.name")
+            or user_sites(self.store, chat_id)[0]
+        ).strip().lower()
+        method = (
+            get_user(self.store, chat_id, f"credentials.{site}.method")
+            or self.store.get(f"credentials.{site}.method")
+            or "auto"
+        )
+        if str(method).lower() != "auto":
             return False
         await self._start_smart_login(chat_id, site)
         return True
@@ -4309,7 +4334,7 @@ class BotService:
         return True
 
     async def _login_wizard_done(self, chat_id: str, wizard: Any, result: Any) -> None:
-        from .onboarding import user_marketplace_questions
+        from .onboarding import site_cookie_questions
 
         self._login_wizards.pop(chat_id, None)
         client = getattr(wizard, "_llm_client", None)
@@ -4323,13 +4348,20 @@ class BotService:
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self._maybe_qualify_referral(chat_id)
-            await self._post_setup(chat_id)
+            await self._post_setup(chat_id, site=site)
             return
-        # could not log in automatically: hand over to the always-available cookie method
+        # A human-assisted cookie fallback is offered only for this selected site.
         set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
-        await self._start_flow(chat_id, "market", user_marketplace_questions(self.store, chat_id)[-1:])
+        await self.send(
+            chat_id,
+            f"⚠️ ورود هوشمند «{escape(site_label(site))}» کامل نشد. "
+            "در صورت وجود کپچا یا ورود خارج از دامنه، می‌توانی نشست همین سایت را به‌صورت دستی متصل کنی.",
+        )
+        await self._start_flow(
+            chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+        )
 
-    async def _post_setup(self, chat_id: str) -> bool:
+    async def _post_setup(self, chat_id: str, *, site: str | None = None) -> bool:
         """Right after setup: prove the login works, then offer «شروع فعالیت».
 
         Only a *successful* test keeps a username/password credential: it is
@@ -4340,27 +4372,30 @@ class BotService:
         Returns True when a login check was actually performed (so callers do
         not fall through to a generic "all good" dashboard in that case).
         """
-        state = readiness(self.store)
-        creds_ready = bool(state["credentials"])
-        if not creds_ready:
-            try:
-                from .credentials import site_credentials as _sc
-                from .per_user import get_user as _gu
+        from .credentials import site_credentials as _site_credentials
+        from .per_user import get_user as _get_user
 
-                # the site *this chat* picked in its own onboarding, not the
-                # machine-wide default (they can differ for non-owner users)
-                site_name = str(
-                    _gu(self.store, chat_id, "marketplace.name") or state.get("marketplace") or "parscoders"
-                )
-                if site_name == "mock":
-                    return False
-                creds_ready = _sc(site_name, self.store, chat_id=chat_id).ready
-            except Exception:  # noqa: BLE001
-                creds_ready = False
-        if not creds_ready:
+        site_name = str(
+            site
+            or _get_user(self.store, chat_id, "marketplace.login_site")
+            or _get_user(self.store, chat_id, "marketplace.name")
+            or self.store.get("marketplace.name")
+            or "parscoders"
+        ).strip().lower()
+        if site_name == "mock":
             return False
-        await self.send(chat_id, "🔐 حالا ورود به حساب سایت را بررسی می‌کنم…")
-        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id)
+        # Never let a global credential for another marketplace make this site look ready.
+        creds_ready = _site_credentials(site_name, self.store, chat_id=chat_id).ready
+        if not creds_ready:
+            await self.send(
+                chat_id,
+                f"🔐 هنوز نشست «{escape(site_label(site_name))}» متصل نیست؛ /market را برای همین سایت کامل کن.",
+            )
+            return False
+        await self.send(chat_id, f"🔐 حالا ورود به «{escape(site_label(site_name))}» را بررسی می‌کنم…")
+        check = await check_site(
+            self.store, config_path=self.config_path, chat_id=chat_id, site=site_name
+        )
         await self.send(chat_id, check.message())
         if not check.ok:
             try:

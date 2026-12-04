@@ -675,3 +675,52 @@ def test_profile_command_keeps_per_user_queue_and_hides_legacy_global_error(tmp_
     assert "خطای خصوصی کاربر دیگر" not in api.last_text
     assert "profile:retry" in str(api.sent[-1][2])
     assert store.get("users.777.profile.import_pending") == pending
+
+
+def test_successful_per_user_import_does_not_delete_legacy_or_other_users_uploads(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    import time
+
+    from bidpilot.profile_import import ImportedProfile
+
+    monkeypatch.chdir(tmp_path)
+    service, api, store = make_service(tmp_path, monkeypatch)
+    uploads = tmp_path / "data" / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    user_pdf = uploads / "tmp_user_777.pdf"
+    user_pdf.write_bytes(b"private user's pdf")
+    legacy_pdf = uploads / "resume-legacy.pdf"
+    legacy_pdf.write_bytes(b"legacy user's pdf")
+    another_user_pdf = uploads / "tmp_user_888.pdf"
+    another_user_pdf.write_bytes(b"another user's queued pdf")
+    old_time = time.time() - 3 * 60 * 60
+    os.utime(another_user_pdf, (old_time, old_time))
+
+    store.update(
+        {
+            "users.777.profile.import_pending": {"type": "file", "value": str(user_pdf)},
+            "profile.resume_path": str(legacy_pdf),
+        }
+    )
+
+    async def ensure_reader(_chat_id):
+        return True
+
+    async def fake_run_pending(_store, *, save_dir=None, chat_id=None):
+        from bidpilot.profile_import import clear_pending_import
+
+        clear_pending_import(_store, chat_id=chat_id, include_global=False)
+        return ImportedProfile(kind="resume", fields={"full_name": "Ali Eghbali"})
+
+    monkeypatch.setattr(service, "_ensure_pdf_reader", ensure_reader)
+    monkeypatch.setattr("bidpilot.profile_import.run_pending_import", fake_run_pending)
+
+    asyncio.run(service._import_profile_from_pending("777"))
+
+    assert not user_pdf.exists()
+    assert legacy_pdf.exists()
+    assert another_user_pdf.exists()
+    assert store.get("profile.resume_path") == str(legacy_pdf)
+    assert store.get("users.777.profile.resume_path") is None

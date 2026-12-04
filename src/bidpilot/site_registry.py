@@ -423,6 +423,14 @@ class SiteRegistryStore:
             if existing:
                 raise ValueError("این دامنه قبلاً ثبت یا برای بررسی ارسال شده است.")
             site_id = _site_key(host, records)
+            if analysis.login_profile is not None:
+                analysis = analysis.model_copy(
+                    update={
+                        "login_profile": analysis.login_profile.model_copy(
+                            update={"site": site_id}
+                        )
+                    }
+                )
             record = {
                 "site_id": site_id,
                 "name": analysis.site_name,

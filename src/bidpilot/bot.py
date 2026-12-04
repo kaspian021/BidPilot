@@ -4023,7 +4023,12 @@ class BotService:
             await self._connect_marketplace_site(chat_id, site)
             return
         if flow.mark_complete:
-            mark_setup_complete(self.store, complete=not missing_steps(self.store, include_recommended=False))
+            mark_setup_complete(
+                self.store,
+                complete=not missing_steps(
+                    self.store, include_recommended=False, include_credentials=False
+                ),
+            )
             # referral qualification happens async
             try:
                 await self._maybe_qualify_referral(chat_id)

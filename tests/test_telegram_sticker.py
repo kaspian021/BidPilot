@@ -32,7 +32,7 @@ def test_telegram_api_uploads_hourglass_as_multipart_webp():
         try:
             await api.send_sticker("77", STICKER_WEBP)
         finally:
-            await api.aclose()
+            await client.aclose()
 
     asyncio.run(run())
 
@@ -45,6 +45,6 @@ def test_telegram_api_rejects_non_webp_sticker_bytes():
             with pytest.raises(BotAPIError):
                 await api.send_sticker("77", b"not a webp")
         finally:
-            await api.aclose()
+            await client.aclose()
 
     asyncio.run(run())

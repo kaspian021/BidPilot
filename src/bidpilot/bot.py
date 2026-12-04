@@ -4194,6 +4194,34 @@ class BotService:
                 ]
             ]
         }
+        login_profile = analysis.login_profile
+        login_method_lines: list[str] = []
+        if login_profile is not None and login_profile.methods:
+            for method in login_profile.methods:
+                inputs = [
+                    item.label
+                    for phase in method.phases
+                    for item in phase.inputs
+                ]
+                login_method_lines.append(
+                    f"• {escape(method.label)}: "
+                    f"{escape(method.description)}؛ فیلدها: "
+                    f"{escape('، '.join(inputs))}"
+                )
+        elif login_profile is not None:
+            inputs = [
+                item.label
+                for phase in login_profile.phases
+                for item in phase.inputs
+            ]
+            login_method_lines.append(
+                "• روش مشاهده‌شده: " + escape("، ".join(inputs))
+            )
+        login_methods_text = (
+            "\\n".join(login_method_lines)
+            if login_method_lines
+            else "روش امنی برای ورود خودکار در صفحهٔ عمومی قابل تأیید نبود؛ اولین اتصال باید دستی/تعاملی بررسی شود."
+        )
         detail = (
             "🧪 <b>تحلیل سایت کامل شد — منتظر تأیید مدیر</b>\n"
             f"نام: <b>{escape(str(record['name']))}</b>\n"
@@ -4201,7 +4229,11 @@ class BotService:
             f"شناسه: <code>{escape(site_id)}</code>\n"
             f"اطمینان AI: {float(analysis.confidence):.0%}\n"
             f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
-            f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
+            "روش‌های ورود شناسایی‌شده (پیش‌نویس):\\n"
+            + login_methods_text
+            + "\\nفقط فیلدها و انتخابگرهای عمومی تحلیل شده‌اند؛ رمز یا کد دریافت نشده است. "
+            "مسیر تا ورود موفق کاربر فعال نمی‌شود.\\n"
+            + f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\\n"
             f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
             f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
             f"ارزیابی عمومی اعتبار: {escape(analysis.trust_assessment)}\n"

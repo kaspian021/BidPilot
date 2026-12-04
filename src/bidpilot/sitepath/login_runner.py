@@ -325,12 +325,32 @@ class LoginSession:
             for selector in phase.pre_clicks:
                 await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
                 await asyncio.sleep(0.3)
+                if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                    return LoginOutcome(
+                        "external_auth",
+                        "انتخاب روش ورود صفحه را به مقصد بیرونی هدایت کرد؛ اطلاعات حساب ارسال نمی‌شود.",
+                        path=self.path,
+                    )
+            # A tab or method switch may replace the form after the first check.
+            safety_error = await self._phase_safety_error(phase)
+            if safety_error:
+                return LoginOutcome("unsafe_form", safety_error, path=self.path)
             for item, value in zip(phase.inputs, values, strict=True):
                 control = page.locator(item.selector).first
                 await control.wait_for(state="visible", timeout=6_000)
                 # Login identifiers, passwords and OTPs are text values even when
                 # they contain only digits; never apply bid-amount formatting here.
                 await bs._human_fill_input(page, control, "text", value)
+            # Re-check the form after all values are filled but before any submit event.
+            safety_error = await self._phase_safety_error(phase)
+            if safety_error:
+                return LoginOutcome("unsafe_form", safety_error, path=self.path)
+            if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                return LoginOutcome(
+                    "external_auth",
+                    "مقصد ورود پس از تکمیل فرم تغییر کرد؛ اطلاعات حساب ارسال نمی‌شود.",
+                    path=self.path,
+                )
             await page.locator(phase.submit_selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
         except Exception as exc:  # noqa: BLE001 - an element of the stored path is gone
             return LoginOutcome(

@@ -347,6 +347,8 @@ class BotService:
         self._flows: dict[str, Flow] = {}
         #: chats in the middle of an AI-guided site login (see sitepath.login_wizard)
         self._login_wizards: dict[str, Any] = {}
+        #: chats that have asked to submit a custom marketplace URL.
+        self._site_add_waiting: set[str] = set()
         #: the last transport error, surfaced by /status so a silent outage is visible
         self._last_send_error: str = ""
         self._log = log_fn or (lambda message: log.info("%s", message))
@@ -595,6 +597,16 @@ class BotService:
 
         except Exception:
             pass
+        chat_key = str(chat_id)
+        if chat_key in self._site_add_waiting:
+            if text.lower().split(maxsplit=1)[0] in {"/cancel", "لغو", "cancel"}:
+                self._site_add_waiting.discard(chat_key)
+                await self.send(chat_id, "افزودن سایت لغو شد.")
+                return
+            if not text.startswith("/"):
+                await self._process_site_add_input(chat_key, text)
+                return
+            self._site_add_waiting.discard(chat_key)
         if str(chat_id) in self._login_wizards:
             if await self._login_wizard_message(str(chat_id), text, message.get("message_id")):
                 return
@@ -625,11 +637,17 @@ class BotService:
         chat = str(chat_id)
 
         # Admin panel — exclusive to owner, intercepted before other handlers
+        if data.startswith("site-review:"):
+            await self._site_review_callback(chat, data)
+            return
+        if data == "sites:add":
+            await self._begin_site_add(chat)
+            return
         if data.startswith("admin:"):
             await self._handle_admin_callback(chat, data)
             return
 
-        if data.startswith("ch:"):
+        if data.startswith("ch:")
             _, index, choice_index = (data.split(":") + ["", "", ""])[:3]
             flow = self._flows.get(chat)
             if not flow or str(flow.index) != index:
@@ -808,6 +826,11 @@ class BotService:
                 await self._start_flow(chat_id, "market", user_marketplace_questions(self.store, chat_id))
         elif command == "/sites":
             await self._cmd_sites(chat_id)
+        elif command == "/addsite":
+            if rest:
+                await self._process_site_add_input(chat_id, rest)
+            else:
+                await self._begin_site_add(chat_id)
         elif command == "/site":
             await self._cmd_site(chat_id, rest)
         elif command == "/mode":
@@ -1561,6 +1584,21 @@ class BotService:
                 for row in rows
             ]
         }
+        keyboard["inline_keyboard"].append(
+            [{"text": "➕ افزودن سایت جدید", "callback_data": "sites:add"}]
+        )
+        pending = []
+        try:
+            from .site_registry import get_site_registry
+
+            pending = [
+                item for item in get_site_registry().list(status="pending_review")
+                if str(item.get("requested_by")) == str(chat_id)
+            ]
+        except Exception:
+            pending = []
+        for item in pending:
+            lines.append(f"⌛ {escape(str(item.get('name') or item.get('base_url') or 'سایت جدید'))} — در انتظار بررسی مدیر")
         await self.send(chat_id, "\n".join(lines), keyboard)
 
     async def _cmd_site(self, chat_id: str, name: str) -> None:

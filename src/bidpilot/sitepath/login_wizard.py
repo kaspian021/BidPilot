@@ -40,6 +40,7 @@ class LoginWizard:
     manager: LoginPathManager
     send: Send
     delete_message: Callable[[Any], Awaitable[Any]]
+    send_hourglass: Callable[[], Awaitable[Any]] | None = None
     llm: Any | None = None
     user_agent: str = ""
     requester_id: str = ""
@@ -56,8 +57,10 @@ class LoginWizard:
         state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
         owner = str(state.get("relogin_owner") or "")
         if state.get("login_state") == "relearning" and owner and owner != self.requester_id:
+            if self.send_hourglass is not None:
+                await self.send_hourglass()
             await self.send(
-                f"⏳ مسیر ورود «{escape(self.label)}» در حال به‌روزرسانی توسط کاربر دیگری است؛ "
+                f"مسیر ورود «{escape(self.label)}» در حال به‌روزرسانی توسط کاربر دیگری است؛ "
                 "تا پایان آزمون از این سایت استفاده نمی‌کنیم."
             )
             return await self._finish(WizardResult("paused", reason="relearning_by_other"))
@@ -199,6 +202,8 @@ class LoginWizard:
                     )
                     return await self._finish(WizardResult("paused", reason="pending_save_failed"))
         if outcome.status == "structural" and self.version is not None:
+            if self.send_hourglass is not None:
+                await self.send_hourglass()
             if hasattr(self.manager, "mark_relearning"):
                 claimed = self.manager.mark_relearning(
                     self.site, owner_id=self.requester_id, reason="stored_login_path_mismatch"

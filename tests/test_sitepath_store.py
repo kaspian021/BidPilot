@@ -102,6 +102,83 @@ def test_corrupt_file_is_treated_as_empty(tmp_path):
 
 
 
+def test_first_custom_site_login_reuses_registration_analysis_as_inactive_seed(tmp_path, monkeypatch):
+    import bidpilot.site_registry as registry_module
+    from bidpilot.site_registry import SiteAnalysis
+    from bidpilot.sitepath.login_manager import LoginPathManager
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    site = "custom-demo"
+    profile = parse_login_path(
+        {
+            "login_path": "/account/sign-in",
+            "methods": [
+                {
+                    "id": "sms",
+                    "label": "ورود پیامکی",
+                    "description": "شماره موبایل و کد پیامکی",
+                    "phases": [{
+                        "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                        "submit_selector": "#send",
+                    }],
+                    "expects_more": True,
+                }
+            ],
+            "phases": [{
+                "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                "submit_selector": "#send",
+            }],
+        },
+        site=site,
+    )
+    analysis = SiteAnalysis.model_validate(
+        {
+            "is_freelance_marketplace": True,
+            "site_name": "بازار نمونه",
+            "confidence": 0.95,
+            "summary": "بازار پروژه فریلنسری",
+            "evidence": ["فهرست پروژه‌ها", "صفحه جزئیات پروژه"],
+            "login_path": "/account/sign-in",
+            "listing_path": "/projects",
+            "card_selector": "article",
+            "title_selector": "h2 a",
+            "project_link_selector": "h2 a",
+            "detail_path_template": "/projects/{external_id}",
+            "login_profile": profile.model_dump(mode="json"),
+        }
+    )
+
+    class Registry:
+        def get(self, site_id):
+            return {
+                "site_id": site_id,
+                "status": "approved",
+                "analysis": analysis.model_dump(mode="json"),
+            } if site_id == site else None
+
+    monkeypatch.setattr(registry_module, "get_site_registry", lambda: Registry())
+    manager = LoginPathManager(
+        PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
+    )
+    assert manager.mark_relearning(site, owner_id="777", reason="initial_login_learning")
+    session, version = manager.new_session(
+        site=site,
+        base_url="https://custom.example",
+        login_url="https://custom.example/login",
+        llm=None,
+        force_learn=True,
+    )
+    assert version is None
+    assert session.path is not None
+    assert session.path.site == site
+    assert session.path.login_path == "/account/sign-in"
+    assert session.path.methods[0].id == "sms"
+    # The registration-time path remains inactive until this user's real browser login succeeds.
+    assert manager.store.active(site) is None
+    assert manager.pending(site) is None
+    assert not manager.is_available(site)
+
+
 def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
     from bidpilot.sitepath.login_manager import LoginPathManager
     from bidpilot.sitepath.login_runner import LoginOutcome

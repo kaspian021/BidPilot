@@ -269,18 +269,18 @@ class LoginSession:
             # Model-suggested markers are only candidates; each must occur in the
             # real response. Generic markers are a conservative fallback for sites
             # whose login page did not expose a post-login label before authentication.
+            explicit_logout_markers = [
+                marker
+                for marker in self.path.logged_in_markers
+                if re.search(r"(خروج|logout|log\\s*out|sign\\s*out)", marker, re.IGNORECASE)
+            ]
             marker_candidates = [
-                *self.path.logged_in_markers,
+                *explicit_logout_markers,
                 "خروج از حساب",
                 "خروج",
-                "داشبورد",
-                "پروفایل من",
-                "حساب کاربری من",
                 "logout",
+                "log out",
                 "sign out",
-                "dashboard",
-                "my account",
-                "profile",
             ]
             if not any(marker.casefold() in folded for marker in marker_candidates if marker):
                 return False

@@ -118,7 +118,11 @@ class LoginSession:
         request_url = str(getattr(route.request, "url", "") or "")
         if not same_site(request_url, self.base_url):
             if str(getattr(route.request, "resource_type", "")) in {
-                "document", "xhr", "fetch", "script", "websocket"
+                "document",
+                "xhr",
+                "fetch",
+                "script",
+                "websocket",
             }:
                 self._external_request_blocked = True
             await route.abort()
@@ -238,8 +242,7 @@ class LoginSession:
                 ]
                 try:
                     missing = [
-                        selector for selector in selectors
-                        if await self._page.locator(selector).count() == 0
+                        selector for selector in selectors if await self._page.locator(selector).count() == 0
                     ]
                 except Exception as exc:  # noqa: BLE001
                     return LoginOutcome(
@@ -388,9 +391,7 @@ class LoginSession:
                 "log out",
                 "sign out",
             ]
-            explicit_logout = any(
-                marker.casefold() in folded for marker in marker_candidates if marker
-            )
+            explicit_logout = any(marker.casefold() in folded for marker in marker_candidates if marker)
 
             # A marker alone is not sufficient if the login form is still visible.
             for item in self.path.phases[self.phase].inputs:

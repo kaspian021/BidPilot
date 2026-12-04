@@ -4204,6 +4204,23 @@ class BotService:
             f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
             f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
             f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
+            f"ارزیابی عمومی اعتبار: {escape(analysis.trust_assessment)}\n"
+            "صفحات شفافیت پیدا‌شده: "
+            + (
+                "، ".join(escape(item) for item in analysis.trust_signals)
+                if analysis.trust_signals
+                else "هیچ صفحهٔ مشخصی از فهرست معیارها پیدا نشد"
+            )
+            + "\n"
+            "مواردی که در صفحات عمومی پیدا نشد: "
+            + (
+                "، ".join(escape(item) for item in analysis.trust_risks)
+                if analysis.trust_risks
+                else "موردی از فهرست معیارهای عمومی شناسایی نشد"
+            )
+            + "\n"
+            "تذکر: این بررسی فقط نشانه‌های قابل مشاهدهٔ وب‌سایت را می‌سنجد و اعتبار واقعی، سابقهٔ شکایت، "
+            "توان مالی یا پرداخت امن را اثبات نمی‌کند؛ پیش از انتشار، مدیر باید مستقلاً بررسی کند.\n"
             "انتشار سایت به‌تنهایی اجازه ارسال پیشنهاد نمی‌دهد؛ ارسال زنده خاموش می‌ماند و فقط پس از "
             "آزمون مستقل و فعال‌سازی جداگانه توسط مدیر روشن می‌شود."
         )

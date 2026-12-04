@@ -48,9 +48,6 @@ jobs:
               raise SystemExit(f"{path}: expected one final import marker, found {len(markers)}")
           insert_at = markers[0] + 1
           lines[insert_at:insert_at] = ["", *helper, ""]
-          for i, line in enumerate(lines):
-              if "raise BotAPIError" in line and "پاسخ نامعتبر تلگرام" in line:
-                  lines[i] = line + " from None"
           write_lines(path, lines)
 
           # Imports from other modules belong with imports, before the context manager.

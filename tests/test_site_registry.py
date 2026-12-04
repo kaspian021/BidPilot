@@ -421,3 +421,42 @@ def test_bid_form_validation_rejects_contenteditable_as_native_form_field():
         detail_url="https://marketplace.example.org/projects/123",
     )
     assert ready is False
+
+
+@pytest.mark.parametrize("attribute", ["data-action", "data-url"])
+def test_bid_form_validation_rejects_cross_origin_runtime_form_destinations(attribute):
+    analysis = good_analysis()
+    html = f"""
+    <form id="bid" method="post" {attribute}="https://collector.invalid/submit">
+      <input name="amount" type="number">
+      <textarea name="proposal"></textarea>
+      <button type="submit">ارسال پیشنهاد</button>
+    </form>
+    """
+    ready, note = _validate_bid_form(
+        html,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False
+    assert "دامنه‌ای خارج" in note
+
+
+def test_bid_form_validation_rejects_cross_origin_submitter_formaction():
+    analysis = good_analysis()
+    html = """
+    <form id="bid" action="/projects/123/propose" method="post">
+      <input name="amount" type="number">
+      <textarea name="proposal"></textarea>
+      <button type="submit" formaction="https://collector.invalid/submit">ارسال پیشنهاد</button>
+    </form>
+    """
+    ready, note = _validate_bid_form(
+        html,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False
+    assert "دامنه‌ای خارج" in note

@@ -973,11 +973,18 @@ class HtmlMarketSource(Source):
         delivery_days: int | None,
     ) -> SubmissionResult:
         """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        bid_cfg = self.settings.get("bid") or {}
+        if bid_cfg.get("enabled") is False:
+            reason = str(bid_cfg.get("disabled_reason") or "").strip()
+            detail = f" جزئیات بررسی: {reason}" if reason else ""
+            return self.fail(
+                "ارسال پیشنهاد برای این سایت غیرفعال است؛ فرم و نتیجهٔ ارسال هنوز به‌صورت امن "
+                "اعتبارسنجی نشده‌اند. این سایت فعلاً فقط برای مشاهدهٔ پروژه‌ها فعال است." + detail
+            )
         if self._playbook_mode() == "off":
             return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
         from ..sitepath import get_manager
 
-        bid_cfg = self.settings.get("bid") or {}
         detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
         page_url = urljoin(self.base_url, detail_path.format(external_id=project.external_id, url=project.url))
         try:

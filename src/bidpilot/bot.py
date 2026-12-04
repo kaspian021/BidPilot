@@ -3457,7 +3457,7 @@ class BotService:
             from .sources import available_sources
 
             parts = data.split(":")
-            if len(parts) != 3 or parts[1] not in {"approve", "reject", "bid-on"}:
+            if len(parts) != 3 or parts[1] not in {"approve", "reject", "bid-on", "bid-off"}:
                 await self.send(chat_id, "درخواست بررسی معتبر نیست.")
                 return
             action, site_id = parts[1], parts[2]
@@ -3485,10 +3485,37 @@ class BotService:
             elif action == "bid-on":
                 record = registry.enable_bidding(site_id, admin_id=str(chat_id))
                 available_sources()
+                markup = {
+                    "inline_keyboard": [[
+                        {
+                            "text": "⛔ خاموش‌کردن فوری ارسال خودکار",
+                            "callback_data": f"site-review:bid-off:{site_id}",
+                        }
+                    ]]
+                }
                 await self.send(
                     chat_id,
                     f"✅ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» فعال شد. "
-                    "این مجوز را فقط بعد از آزمون مستقل فرم و نتیجه ثبت صادر کن.",
+                    "در صورت مشاهده هر رفتار اشتباه، با دکمه زیر فوراً آن را خاموش کن.",
+                    markup,
+                )
+            elif action == "bid-off":
+                record = registry.disable_bidding(site_id, admin_id=str(chat_id))
+                available_sources()
+                markup = None
+                if record.get("bid_ready"):
+                    markup = {
+                        "inline_keyboard": [[
+                            {
+                                "text": "فعال‌سازی مجدد ارسال (پس از بررسی)",
+                                "callback_data": f"site-review:bid-on:{site_id}",
+                            }
+                        ]]
+                    }
+                await self.send(
+                    chat_id,
+                    f"⛔ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» خاموش شد؛ سایت فقط برای مشاهده فعال است.",
+                    markup,
                 )
             else:
                 record = registry.reject(site_id, admin_id=str(chat_id), reason="رد توسط مدیر")
@@ -3502,6 +3529,8 @@ class BotService:
                     )
                 elif action == "bid-on":
                     message = f"✅ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» با مجوز مدیر فعال شد."
+                elif action == "bid-off":
+                    message = f"⛔ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» خاموش شد."
                 else:
                     message = f"❌ درخواست افزودن سایت «{escape(str(record['name']))}» توسط مدیر رد شد."
                 await self.send(requester, message)

@@ -57,7 +57,6 @@ from .onboarding import (
     parse_answer,
     preview_is_fresh,
     pricing_questions,
-    profile_questions,
     readiness,
     save_chat_id,
     site_label,

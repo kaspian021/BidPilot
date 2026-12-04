@@ -91,9 +91,11 @@ def test_market_config_is_declarative_and_contains_no_credentials():
     assert config["bid"]["fields"]["amount"] == []
 
     verified = good_analysis(bid_ready=True, bid_validation_note="فرم بررسی شد.")
-    verified_config = verified.market_config("https://marketplace.example.org")
+    verified_config = verified.market_config("https://marketplace.example.org", bid_enabled=True)
     assert verified_config["bid"]["enabled"] is True
     assert verified_config["bid"]["browser_submit"] is True
+    # Form verification alone is not permission to submit live bids.
+    assert verified.market_config("https://marketplace.example.org")["bid"]["enabled"] is False
     assert verified_config["bid"]["form_selectors"] == ["form#bid"]
     assert "password" not in str(config).lower()
     assert "cookie=" not in str(config).lower()
@@ -245,3 +247,39 @@ async def test_site_discovery_pins_validated_ip_and_preserves_tls_hostname(monke
     assert request.headers["host"] == "marketplace.example.org"
     assert request.extensions["sni_hostname"] == "marketplace.example.org"
     assert resolver.await_count == 2
+
+
+def test_live_bidding_requires_publication_and_a_second_admin_approval(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    pending = registry.create_pending(
+        "https://verified-market.example.org",
+        good_analysis(bid_ready=True, bid_validation_note="فرم واقعی بررسی شد."),
+        requested_by="123",
+    )
+    assert pending["config"]["bid"]["enabled"] is False
+    assert pending["bid_ready"] is True
+    with pytest.raises(ValueError):
+        registry.enable_bidding(pending["site_id"], admin_id="admin-1")
+
+    approved = registry.approve(pending["site_id"], admin_id="admin-1")
+    assert approved["status"] == "approved"
+    assert approved["config"]["bid"]["enabled"] is False
+    assert approved["bid_enabled"] is False
+
+    enabled = registry.enable_bidding(pending["site_id"], admin_id="admin-2")
+    assert enabled["bid_enabled"] is True
+    assert enabled["bid_enabled_by"] == "admin-2"
+    assert enabled["config"]["bid"]["enabled"] is True
+    assert registry.approved()[0]["config"]["bid"]["enabled"] is True
+
+
+def test_unverified_marketplace_cannot_enable_live_bidding(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    pending = registry.create_pending(
+        "https://read-only-market.example.org",
+        good_analysis(),
+        requested_by="123",
+    )
+    registry.approve(pending["site_id"], admin_id="admin-1")
+    with pytest.raises(ValueError, match="آماده نیست"):
+        registry.enable_bidding(pending["site_id"], admin_id="admin-1")

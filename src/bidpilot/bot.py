@@ -1110,9 +1110,8 @@ class BotService:
             summary_text,
         )
 
-        pending = pending_import(self.store, chat_id=chat_id)
-        if pending is None:
-            pending = pending_import(self.store)
+        scoped_pending = pending_import(self.store, chat_id=chat_id, include_global=False)
+        pending = scoped_pending or pending_import(self.store)
         if not pending:
             return
         # Keep path for cleanup before we clear pending
@@ -1152,7 +1151,8 @@ class BotService:
         from .profile_import import clear_import_error
 
         clear_import_error(self.store, chat_id=chat_id)
-        clear_import_error(self.store)
+        if scoped_pending is None:
+            clear_import_error(self.store)
         body = summary_text(result.fields)
         footer = (
             "🤖 استخراج با هوش مصنوعی انجام شد."

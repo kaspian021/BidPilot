@@ -208,8 +208,10 @@ class SiteAnalysis(BaseModel):
         card_selectors = [self.card_selector, "article.project-card", ".project-card", "article", ".job-card"]
         title_selectors = [self.title_selector, "h2 a", "h3 a", ".project-title a"]
         link_selectors = [self.project_link_selector, "h2 a", "h3 a", "a[href*='/project']"]
-        budget_selectors = [self.budget_selector, ".budget", "[class*='budget']", "[class*='price']"]
-        description_selectors = [self.description_selector, "#project-description", ".project-description", "article"]
+        budget_selectors = [x for x in [self.budget_selector, ".budget", "[class*='budget']", "[class*='price']"] if x]
+        description_selectors = [x for x in [self.description_selector, "#project-description", ".project-description", "article"] if x]
+        prefix, suffix = self.detail_path_template.split("{external_id}")
+        id_regex = re.escape(prefix) + r"([^/?#]+)" + re.escape(suffix)
         return {
             "base_url": base_url,
             "discovery": {
@@ -235,7 +237,7 @@ class SiteAnalysis(BaseModel):
                     "budget": budget_selectors,
                     "description": [".summary", ".excerpt"],
                 },
-                "id_regex": r"/(?:projects?|jobs?|tasks?)/([^/?#]+)",
+                "id_regex": id_regex,
                 "detail_mode": "on_demand",
                 "detail_concurrency": 2,
             },

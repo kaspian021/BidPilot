@@ -163,7 +163,7 @@ async def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, mon
     assert source.settings["list"]["path"] == "/projects"
 
     # Enabling bidding updates the already-registered class without a restart.
-    registry.enable_bidding(record["site_id"], admin_id="owner")
+    registry.enable_bidding(record["site_id"], admin_id="second-admin")
     available_sources()
     assert get_source_class(record["site_id"]).default_settings["bid"]["enabled"] is True
 
@@ -406,7 +406,7 @@ def test_registry_corruption_fails_closed_without_overwriting_existing_file(tmp_
 
 
 def test_bid_form_validation_rejects_contenteditable_as_native_form_field():
-    analysis = good_analysis()
+    analysis = good_analysis(proposal_selector="#proposal")
     html = """
     <form id="bid" action="/projects/123/propose" method="post">
       <input name="amount" type="number">

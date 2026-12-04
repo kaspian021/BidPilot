@@ -82,10 +82,24 @@ class LoginWizard:
             if claimed is False:
                 await self.send("⏳ تحلیل ورود این سایت در حال انجام است؛ این سایت فعلاً متوقف می‌ماند.")
                 return await self._finish(WizardResult("paused", reason="relearning_claimed"))
-        known = self.manager.stored(self.site) is not None and not force_learn
+        known = (
+            self.manager.stored(self.site) is not None
+            or (
+                current_state == "unlearned"
+                and hasattr(self.manager, "registered_profile")
+                and self.manager.registered_profile(self.site) is not None
+            )
+        ) and not force_learn
+        # If registration already analysed this custom site's public login page,
+        # the wizard reuses that draft but still proves it with a real user login.
+        seeded = (
+            current_state == "unlearned"
+            and hasattr(self.manager, "registered_profile")
+            and self.manager.registered_profile(self.site) is not None
+        )
         await self.send(
-            f"🔎 {'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"
-            f"<i>{'چند ثانیه' if known else 'برای اولین بار چند دقیقه طول می‌کشد؛ بعد از این برای همه سریع است'}.</i>"
+            f"🔎 {'در حال آماده‌سازی مسیر تحلیل‌شده' if seeded else 'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"
+            f"<i>{'مسیر اولیه هنگام ثبت سایت تحلیل شده؛ اکنون ورود واقعی را آزمایش می‌کنیم.' if seeded else 'چند ثانیه' if known else 'برای اولین بار چند دقیقه طول می‌کشد؛ بعد از این برای همه سریع است'}.</i>"
         )
         self.session, self.version = self.manager.new_session(
             site=self.site,
@@ -201,7 +215,7 @@ class LoginWizard:
                         f"جزئیات داخلی: {type(exc).__name__}"
                     )
                     return await self._finish(WizardResult("paused", reason="pending_save_failed"))
-        if outcome.status == "structural" and self.version is not None:
+        if outcome.status == "structural" and outcome.path is not None:
             if self.send_hourglass is not None:
                 await self.send_hourglass()
             if hasattr(self.manager, "mark_relearning"):

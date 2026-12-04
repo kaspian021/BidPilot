@@ -815,6 +815,23 @@ def _validate_bid_form(
     return False, "فرم قابل‌ارسال و فیلدهای لازم در صفحه جزئیات پیدا نشدند."
 
 
+def derive_public_trust_report(pages: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Report only public policy/contact pages that were actually fetched on this origin."""
+    observed: list[str] = []
+    for page in pages:
+        page_url = str(page.get("url") or "")
+        identity = f"{urlsplit(page_url).path} {page.get('title') or ''}"
+        for label, pattern in _TRUST_PAGE_LABELS.items():
+            if pattern.search(identity) and label not in observed:
+                observed.append(label)
+    missing = [
+        f"صفحهٔ عمومی «{label}» در صفحات بررسی‌شده پیدا نشد."
+        for label in _TRUST_PAGE_LABELS
+        if label not in observed
+    ]
+    return observed, missing
+
+
 async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     """Fetch bounded public evidence and ask the user's LLM to build a validated site profile."""
     base_url = validate_site_url(base_url)
@@ -877,21 +894,9 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         raise ValueError(f"خروجی تحلیل سایت معتبر نیست: {'.'.join(map(str, first.get('loc', [])))}") from exc
     if not analysis.is_freelance_marketplace or analysis.confidence < 0.80:
         raise ValueError("شواهد کافی برای تأیید یک بازار فریلنسری پیدا نشد؛ این سایت به فهرست اضافه نشد.")
-    observed_signals: list[str] = []
-    for page in pages:
-        page_identity = f"{page.get('url', '')} {page.get('title', '')}"
-        for label, pattern in _TRUST_PAGE_LABELS.items():
-            if pattern.search(page_identity) and label not in observed_signals:
-                observed_signals.append(label)
-    missing_signals = [
-        label for label in _TRUST_PAGE_LABELS if label not in observed_signals
-    ]
-    trust_risks = [
-        f"صفحهٔ عمومی «{label}» در صفحات بررسی‌شده پیدا نشد."
-        for label in missing_signals
-    ]
+    trust_signals, trust_risks = derive_public_trust_report(pages)
     analysis = analysis.model_copy(
-        update={"trust_signals": observed_signals, "trust_risks": trust_risks}
+        update={"trust_signals": trust_signals, "trust_risks": trust_risks}
     )
     # Validate the generated listing selectors against a fetched same-origin listing page.
     listing_url = urljoin(base_url + "/", analysis.listing_path.lstrip("/"))

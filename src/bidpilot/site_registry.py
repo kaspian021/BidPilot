@@ -750,8 +750,10 @@ def _validate_bid_form(
             ):
                 continue
             # A form/action must never send proposal content to another origin.
+            # Validate every endpoint attribute consumed by HtmlMarketSource at
+            # submission time, not only the native HTML action attribute.
             for node, attrs in (
-                (form, ("action",)),
+                (form, ("action", "data-action", "data-url")),
                 (submit, ("formaction", "data-href", "data-url", "data-action")),
             ):
                 for attr in attrs:

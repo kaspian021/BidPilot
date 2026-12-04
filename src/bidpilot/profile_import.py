@@ -765,21 +765,38 @@ def pending_import(
     return {"type": kind, "value": value}
 
 
-def clear_pending_import(store: SettingsStore, chat_id: str | int | None = None) -> None:
+def clear_pending_import(
+    store: SettingsStore,
+    chat_id: str | int | None = None,
+    *,
+    include_global: bool | None = None,
+) -> None:
+    """Clear only the selected queue; chat-scoped operations never erase legacy state by default."""
+    if include_global is None:
+        include_global = chat_id is None
     if chat_id is not None:
         from .per_user import delete_user
 
         delete_user(store, chat_id, PENDING_KEY)
-    store.delete(PENDING_KEY)
+    if include_global:
+        store.delete(PENDING_KEY)
 
 
-def clear_import_error(store: SettingsStore, chat_id: str | int | None = None) -> None:
-    """A successful import (or a fresh manual entry) forgets the last failure."""
+def clear_import_error(
+    store: SettingsStore,
+    chat_id: str | int | None = None,
+    *,
+    include_global: bool | None = None,
+) -> None:
+    """Clear errors only for the queue owner; chat-scoped calls preserve legacy global errors."""
+    if include_global is None:
+        include_global = chat_id is None
     if chat_id is not None:
         from .per_user import delete_user
 
         delete_user(store, chat_id, "profile.import_error")
-    store.delete("profile.import_error")
+    if include_global:
+        store.delete("profile.import_error")
 
 
 async def run_pending_import(
@@ -789,7 +806,10 @@ async def run_pending_import(
     chat_id: str | int | None = None,
 ) -> ImportedProfile | None:
     """Analyse the queued resume/URL, store the fields, clear the queue."""
-    pending = pending_import(store, chat_id=chat_id)
+    scoped_pending = (
+        pending_import(store, chat_id=chat_id, include_global=False) if chat_id is not None else None
+    )
+    pending = scoped_pending or pending_import(store, chat_id=chat_id)
     if pending is None:
         return None
 
@@ -804,7 +824,7 @@ async def run_pending_import(
         result = await import_from_url(pending["value"], store=store, chat_id=chat_id)
 
     save_profile_fields(store, result.fields, source=result.kind, chat_id=chat_id)
-    clear_pending_import(store, chat_id=chat_id)
+    clear_pending_import(store, chat_id=chat_id, include_global=scoped_pending is None)
     return result
 
 

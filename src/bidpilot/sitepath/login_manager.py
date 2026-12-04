@@ -62,6 +62,33 @@ class LoginPathManager:
             and self.stored(site) is not None
         )
 
+    def pending(self, site: str) -> tuple[int, LoginPath] | None:
+        """A sanitized but unproven route; usable only to attempt login, never for bidding."""
+        metadata = self.store.metadata(site)
+        return self.store.get_version(site, metadata.get("pending_version"))
+
+    def save_pending(self, site: str, path: LoginPath, *, owner_id: str) -> int:
+        """Save the first AI analysis provisionally; keep it inactive until a real login succeeds."""
+        metadata = self.store.metadata(site)
+        owner = str(metadata.get("relogin_owner") or "")
+        if owner and owner != str(owner_id):
+            raise RuntimeError("another user owns this marketplace login validation")
+        existing = self.pending(site)
+        if existing is not None and existing[1].fingerprint() == path.fingerprint():
+            version = existing[0]
+        else:
+            version = self.store.save_new(site, path, activate=False)
+        self.store.update_metadata(
+            site,
+            login_state="relearning",
+            relogin_owner=str(owner_id),
+            relogin_started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            pending_version=version,
+            pending_owner=str(owner_id),
+            login_state_reason="awaiting_first_proven_login",
+        )
+        return version
+
     def mark_relearning(self, site: str, *, owner_id: str, reason: str = "path_mismatch") -> None:
         self.store.update_metadata(
             site,
@@ -87,6 +114,8 @@ class LoginPathManager:
             relogin_owner="",
             relogin_started_at="",
             login_state_reason="",
+            pending_version=None,
+            pending_owner="",
             validated_version=version,
         )
 
@@ -116,8 +145,13 @@ class LoginPathManager:
         force_learn: bool = False,
     ) -> tuple[LoginSession, int | None]:
         """(session, stored_version); force_learn bypasses the shared path after drift."""
-        active = None if force_learn else self.stored(site)
-        path = active[1] if active else None
+        state = self.state(site)
+        pending = self.pending(site) if not force_learn else None
+        if pending is not None and state.get("login_state") in {"paused", "relearning", "unlearned"}:
+            selected = pending
+        else:
+            selected = None if force_learn else self.stored(site)
+        path = selected[1] if selected else None
         if path is not None:
             login_url = urljoin(base_url, path.login_path)
         return (
@@ -130,14 +164,28 @@ class LoginPathManager:
                 user_agent=user_agent,
                 hint=hint,
             ),
-            active[0] if active else None,
+            selected[0] if selected else None,
         )
 
     def record(self, site: str, version: int | None, session: LoginSession, outcome: LoginOutcome) -> None:
         """Remember what happened: save proven paths, count structural breakage of stored ones."""
         if outcome.status == "ok" and outcome.path is not None:
-            if version is None or session.learned_live:
-                relearn = self.store.active(site) is not None  # a stored path that kept failing
+            metadata = self.store.metadata(site)
+            pending_version = metadata.get("pending_version")
+            if pending_version is not None and int(pending_version) == int(version or -1):
+                provisional = self.store.get_version(site, int(pending_version))
+                if provisional is not None and provisional[1].fingerprint() == outcome.path.fingerprint():
+                    activated = self.store.activate(site, int(pending_version))
+                    if not activated:
+                        return
+                    new = int(pending_version)
+                else:
+                    new = self.store.save_new(site, outcome.path, activate=True)
+                self.store.record(site, new, True)
+                self.mark_ready(site, version=new)
+                obs.event("login_path_saved", site=site, version=new, method=outcome.path.method)
+            elif version is None or session.learned_live:
+                relearn = self.store.active(site) is not None
                 if relearn:
                     self.store.mark_relearn(site)
                 new = self.store.save_new(

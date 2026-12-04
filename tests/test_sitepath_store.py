@@ -126,7 +126,9 @@ def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
     class S:
         learned_live = False
 
-    manager.record("ponisha", version, S(), LoginOutcome("ok", path=parsed))
+    manager.record(
+        "ponisha", version, S(), LoginOutcome("ok", path=parsed), owner_id="777"
+    )
     assert manager.store.active("ponisha")[0] == version
     assert manager.is_available("ponisha")
     assert manager.state("ponisha")["login_state"] == "ready"

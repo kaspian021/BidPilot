@@ -107,7 +107,7 @@ def test_sms_two_step_flow_asks_for_the_code_second():
         assert "کد پیامکی" in sent[-1] and "پاک" in sent[-1]
         return await wiz.on_text("1234", 2)
 
-    assert run(go()).status == "ok" and deleted == [2]
+    assert run(go()).status == "ok" and deleted == [1, 2]
 
 
 

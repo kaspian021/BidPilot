@@ -266,7 +266,6 @@ def test_two_step_sms_login_is_completed_live():
         srv.shutdown()
 
 
-
 def test_ai_discovery_offers_multiple_login_methods_and_saves_the_used_one():
     srv, base = serve("password")
 
@@ -297,7 +296,6 @@ def test_ai_discovery_offers_multiple_login_methods_and_saves_the_used_one():
         run(go())
     finally:
         srv.shutdown()
-
 
 
 def test_login_form_safety_rejects_get_external_action_and_unbound_inputs():
@@ -437,7 +435,6 @@ def test_login_success_requires_real_authenticated_page_evidence():
     run(go())
     assert _cookie_matches(".fake.test", "www.fake.test")
     assert not _cookie_matches("sub.fake.test", "fake.test")
-
 
 
 def test_same_site_requires_https_origin_or_loopback_test_server():

@@ -45,7 +45,6 @@ from .onboarding import (
     bid_percent,
     mark_preview_ok,
     mark_setup_complete,
-    marketplace_questions,
     missing_steps,
     mode_questions,
     parse_answer,

@@ -337,7 +337,16 @@ async def test_per_user_import_cleanup_preserves_legacy_global_queue_and_error(s
 
     user_file = store.path.parent / "user-resume.pdf"
     user_file.parent.mkdir(parents=True, exist_ok=True)
-    user_file.write_bytes(make_pdf(["Ali Eghbali", "Senior Flutter Developer", "5 years of experience", "Skills: Flutter, Dart, FastAPI"]))
+    user_file.write_bytes(
+        make_pdf(
+            [
+                "Ali Eghbali",
+                "Senior Flutter Developer",
+                "5 years of experience",
+                "Skills: Flutter, Dart, FastAPI",
+            ]
+        )
+    )
     global_pending = {"type": "url", "value": "https://github.com/legacy"}
     store.set("profile.import_pending", global_pending)
     store.set("profile.import_error", "legacy user's import failed")

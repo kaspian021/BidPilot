@@ -1,0 +1,195 @@
+name: Ruff safe autofix preview
+
+on:
+  push:
+    branches: [release/complete-hardening-profile-lint]
+
+permissions:
+  contents: write
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Ruff
+        run: python -m pip install --upgrade ruff
+      - name: Apply safe Ruff fixes
+        run: ruff check --fix src tests || true
+      - name: Resolve semantic Ruff findings
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          def write_lines(path, lines):
+              Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          # Move the compatibility aliases below every import; this resolves E402
+          # without changing their runtime values or names.
+          path = "src/bidpilot/bot.py"
+          lines = Path(path).read_text(encoding="utf-8").splitlines()
+          starts = [i for i, line in enumerate(lines) if line.startswith("# Admin helpers alias - bot.py")]
+          if len(starts) != 1:
+              raise SystemExit(f"{path}: expected one helper block, found {len(starts)}")
+          start = starts[0]
+          ends = [i for i in range(start, len(lines)) if lines[i].startswith('    return "───────────────"')]
+          if len(ends) != 1:
+              raise SystemExit(f"{path}: expected one hr return, found {len(ends)}")
+          end = ends[0]
+          helper = lines[start:end + 1]
+          del lines[start:end + 1]
+          markers = [i for i, line in enumerate(lines) if line == "from .sitecheck import check_site"]
+          if len(markers) != 1:
+              raise SystemExit(f"{path}: expected one final import marker, found {len(markers)}")
+          insert_at = markers[0] + 1
+          lines[insert_at:insert_at] = ["", *helper, ""]
+          for i, line in enumerate(lines[:-1]):
+              if line.strip() == "except ValueError:" and "پاسخ نامعتبر تلگرام" in lines[i + 1]:
+                  lines[i] = line.replace("except ValueError:", "except ValueError as exc:")
+                  lines[i + 1] = lines[i + 1] + " from exc"
+          write_lines(path, lines)
+
+          # Imports from other modules belong with imports, before the context manager.
+          path = "src/bidpilot/per_user.py"
+          lines = Path(path).read_text(encoding="utf-8").splitlines()
+          starts = [i for i, line in enumerate(lines) if line.startswith("from .llm_providers import DEFAULT_PROVIDER")]
+          if len(starts) != 1:
+              raise SystemExit(f"{path}: expected one llm provider import, found {len(starts)}")
+          start = starts[0]
+          if start + 1 >= len(lines) or lines[start + 1] != "from .settings_store import SettingsStore":
+              raise SystemExit(f"{path}: expected SettingsStore next to LLM imports")
+          imported = lines[start:start + 2]
+          del lines[start:start + 2]
+          typing_lines = [i for i, line in enumerate(lines) if line == "from typing import Any"]
+          if len(typing_lines) != 1:
+              raise SystemExit(f"{path}: expected one typing import, found {len(typing_lines)}")
+          at = typing_lines[0] + 1
+          lines[at:at] = ["", *imported]
+          write_lines(path, lines)
+
+          # Unused local: the call creates/loads the DB user and must remain for its side effect.
+          path = "src/bidpilot/subscriptions/manager.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          old = "        user = await self.get_or_create_user(chat_id)"
+          if text.count(old) != 1:
+              raise SystemExit(f"{path}: expected one create-user assignment")
+          p.write_text(text.replace(old, "        await self.get_or_create_user(chat_id)", 1), encoding="utf-8")
+
+          # Explicitly indicate equal lengths are required; the length is checked above this loop.
+          path = "src/bidpilot/sitepath/login_runner.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          if text.count("zip(phase.inputs, values)") != 1:
+              raise SystemExit(f"{path}: expected one inputs/values zip")
+          p.write_text(text.replace("zip(phase.inputs, values)", "zip(phase.inputs, values, strict=True)", 1), encoding="utf-8")
+
+          # Remove a discarded first item while keeping the newest incident record.
+          path = "src/bidpilot/digest.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          old = "first, last = items[0], items[-1]"
+          if text.count(old) != 1:
+              raise SystemExit(f"{path}: expected one unused first/last assignment")
+          p.write_text(text.replace(old, "last = items[-1]", 1), encoding="utf-8")
+
+          # Rename the single-letter line variable for readability.
+          path = "src/bidpilot/logging_utils.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          for old, new in (
+              ('[l for l in lines if f" {level} " in l or f"| {level}" in l or level in l]',
+               '[line for line in lines if f" {level} " in line or f"| {level}" in line or level in line]'),
+              ("[l for l in lines if g in l.lower()]",
+               "[line for line in lines if g in line.lower()]"),
+          ):
+              if text.count(old) != 1:
+                  raise SystemExit(f"{path}: expected exactly one ambiguous line comprehension: {old}")
+              text = text.replace(old, new, 1)
+          p.write_text(text, encoding="utf-8")
+
+          # ContextVar defaults must be immutable; None gives every context a fresh empty mapping.
+          path = "src/bidpilot/obs.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          replacements = (
+              ('_ctx: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("bidpilot_ctx", default={})',
+               '_ctx: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("bidpilot_ctx", default=None)'),
+              ("dict(_ctx.get())", "dict(_ctx.get() or {})"),
+              ("ctx = _ctx.get()", "ctx = _ctx.get() or {}"),
+              ("{**_ctx.get(), **{k: v for k, v in fields.items() if v is not None}}",
+               "{**(_ctx.get() or {}), **{k: v for k, v in fields.items() if v is not None}}"),
+          )
+          for old, new in replacements:
+              if text.count(old) != 1:
+                  raise SystemExit(f"{path}: expected exactly one ContextVar use: {old}")
+              text = text.replace(old, new, 1)
+          p.write_text(text, encoding="utf-8")
+          semicolon_edits = [
+              (
+                  "tests/test_obs.py",
+                  '        f = Path(rel); f.parent.mkdir(parents=True, exist_ok=True); f.write_text("x")',
+                  [
+                      "        f = Path(rel)",
+                      "        f.parent.mkdir(parents=True, exist_ok=True)",
+                      '        f.write_text("x")',
+                  ],
+              ),
+              (
+                  "tests/test_obs.py",
+                  '        f.parent.mkdir(parents=True, exist_ok=True); f.write_text("keep")',
+                  [
+                      "        f.parent.mkdir(parents=True, exist_ok=True)",
+                      '        f.write_text("keep")',
+                  ],
+              ),
+              (
+                  "tests/test_sitepath_manager.py",
+                  "    asyncio.run(h.bid()); asyncio.run(h.bid())",
+                  [
+                      "    asyncio.run(h.bid())",
+                      "    asyncio.run(h.bid())",
+                  ],
+              ),
+              (
+                  "tests/test_sitepath_store.py",
+                  '    store.mark_relearn("ponisha"); store.mark_relearn("ponisha")',
+                  [
+                      '    store.mark_relearn("ponisha")',
+                      '    store.mark_relearn("ponisha")',
+                  ],
+              ),
+          ]
+          for path, old, new_lines in semicolon_edits:
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              if text.count(old) != 1:
+                  raise SystemExit(f"{path}: expected one semicolon statement: {old}")
+              p.write_text(text.replace(old, chr(10).join(new_lines), 1), encoding="utf-8")
+          PY
+      - name: Validate generated Python before formatting
+        run: |
+          nl -ba src/bidpilot/bot.py | sed -n '125,160p'
+          python -m py_compile src/bidpilot/bot.py src/bidpilot/per_user.py src/bidpilot/obs.py
+      - name: Format and verify
+        run: |
+          ruff check --fix src tests
+          ruff format src tests
+          ruff check src tests
+          ruff format --check src tests
+      - name: Commit verified formatting and lint fixes
+        run: |
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add src tests
+            git commit -m "chore: resolve Ruff lint baseline"
+            git push origin HEAD:chore/ruff-autofix-preview
+          else
+            echo "No Ruff changes to commit."
+          fi

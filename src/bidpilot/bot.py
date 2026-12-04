@@ -4017,7 +4017,8 @@ class BotService:
                 + self._menu_hint(),
                 self._menu_keyboard(),
             )
-            await self._post_setup(chat_id)
+            selected_site = str(self.store.get("marketplace.name") or "parscoders").strip().lower()
+            await self._connect_marketplace_site(chat_id, selected_site)
             return
         if flow.name == "profile":
             error = str(self.store.get("profile.import_error") or "")

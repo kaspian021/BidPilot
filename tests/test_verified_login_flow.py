@@ -53,9 +53,7 @@ async def test_owner_global_auto_method_starts_the_selected_sites_ai_login(tmp_p
 async def test_post_setup_never_uses_another_sites_global_credentials(tmp_path, monkeypatch):
     service, _api, store = make_service(tmp_path, monkeypatch)
     store.set("marketplace.name", "parscoders")
-    save_site_credentials(
-        store, "parscoders", method="cookie", cookie="PHPSESSID=unrelated-site-session"
-    )
+    save_site_credentials(store, "parscoders", method="cookie", cookie="PHPSESSID=unrelated-site-session")
     calls = []
 
     async def fake_check(*args, **kwargs):

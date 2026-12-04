@@ -587,7 +587,7 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
             raise ValueError("الگوی صفحه جزئیات با لینک واقعی یک پروژه مطابقت ندارد.")
         detail_html = await _fetch_public_html(client, project_url, base_url)
         detail_soup = BeautifulSoup(detail_html, "lxml")
-        detail_text = re.sub(r"\\s+", " ", detail_soup.get_text(" ", strip=True))
+        detail_text = re.sub(r"\s+", " ", detail_soup.get_text(" ", strip=True))
         if len(detail_text) < 100:
             raise ValueError("صفحه جزئیات پروژه محتوای قابل‌استفاده‌ای ندارد.")
         login_url = urljoin(base_url + "/", analysis.login_path.lstrip("/"))

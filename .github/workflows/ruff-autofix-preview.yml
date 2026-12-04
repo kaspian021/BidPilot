@@ -189,7 +189,7 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add src tests
             git commit -m "chore: resolve Ruff lint baseline"
-            git push origin HEAD:chore/ruff-autofix-preview
+            git push origin "HEAD:${GITHUB_REF_NAME}"
           else
             echo "No Ruff changes to commit."
           fi

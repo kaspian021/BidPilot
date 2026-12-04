@@ -722,11 +722,26 @@ def _validate_bid_form(
             amount = form.select_one(analysis.amount_selector)
             proposal = form.select_one(analysis.proposal_selector)
             submit = form.select_one(analysis.submit_selector)
-            if amount is None or amount.name not in {"input", "select"}:
+            if amount is None or amount.name not in {"input", "select"} or not amount.get("name"):
                 continue
             if amount.name == "input" and str(amount.get("type") or "text").lower() not in {"text", "number"}:
                 continue
+            if proposal is None or not proposal.get("name"):
+                continue
             if str(form.get("method") or "get").lower() != "post":
+                continue
+            # Runtime currently submits the native form action/method directly.
+            # Reject submitter overrides it does not faithfully implement.
+            form_id = str(form.get("id") or "")
+            submitter_form = str(submit.get("form") or "")
+            if submitter_form and (not form_id or submitter_form != form_id):
+                continue
+            if str(submit.get("formmethod") or "post").lower() != "post":
+                continue
+            enctype = str(form.get("enctype") or "application/x-www-form-urlencoded").lower()
+            if enctype != "application/x-www-form-urlencoded":
+                continue
+            if str(submit.get("formenctype") or enctype).lower() != "application/x-www-form-urlencoded":
                 continue
             if proposal is None or not (
                 proposal.name == "textarea"

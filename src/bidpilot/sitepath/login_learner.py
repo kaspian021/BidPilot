@@ -193,14 +193,18 @@ async def describe_login_page(
                     answer.setdefault("user_note", first.get("user_note", ""))
             path = parse_login_path({**answer, "origin": origin}, site=site)
             candidates = [
-                [*method.phases[0].pre_clicks,
-                 *(item.selector for item in method.phases[0].inputs),
-                 method.phases[0].submit_selector]
+                [
+                    *method.phases[0].pre_clicks,
+                    *(item.selector for item in method.phases[0].inputs),
+                    method.phases[0].submit_selector,
+                ]
                 for method in path.methods
             ] or [
-                [*path.phases[0].pre_clicks,
-                 *(item.selector for item in path.phases[0].inputs),
-                 path.phases[0].submit_selector]
+                [
+                    *path.phases[0].pre_clicks,
+                    *(item.selector for item in path.phases[0].inputs),
+                    path.phases[0].submit_selector,
+                ]
             ]
             valid_methods = []
             for index, selectors in enumerate(candidates):

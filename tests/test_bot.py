@@ -237,8 +237,8 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
         TOKEN,  # telegram bot token
         "1",  # provider: Groq (first free preset)
         "gsk-free-key",  # API key
-        "2",  # marketplace: parscoders (choices are sorted: mock, parscoders)
-        "1",  # auth method: username + password
+        "parscoders",  # explicit marketplace id; dynamic registry order is not stable
+        "credentials",  # username + password
         "ali",  # username
         "secret-pass",  # password
         "manual",  # profile source: the old manual questions

@@ -137,6 +137,11 @@ class SiteAnalysis(BaseModel):
     days_selector: str = ""
     submit_selector: str = ""
     success_markers: list[str] = Field(default_factory=list, max_length=6)
+    # Server-owned findings; values emitted by the LLM are discarded before validation.
+    bid_ready: bool = False
+    bid_validation_note: str = Field(
+        default="فرم ارسال پیشنهاد هنوز به‌صورت امن اعتبارسنجی نشده است.", max_length=240
+    )
 
     @field_validator("site_name")
     @classmethod
@@ -184,6 +189,14 @@ class SiteAnalysis(BaseModel):
     @classmethod
     def _selectors(cls, value: str) -> str:
         return check_selector(value) if value else ""
+
+    @field_validator("bid_validation_note")
+    @classmethod
+    def _bid_validation_note(cls, value: str) -> str:
+        value = re.sub(r"\s+", " ", value).strip()
+        if any(ord(ch) < 32 for ch in value):
+            raise ValueError("bid_validation_note contains control characters")
+        return value
 
     @field_validator("success_markers")
     @classmethod
@@ -250,25 +263,19 @@ class SiteAnalysis(BaseModel):
             },
             "bid": {
                 "mode": "form",
-                "browser_submit": True,
-                "form_selectors": [self.bid_form_selector] if self.bid_form_selector else [
-                    "form:has(textarea[name*='proposal'])",
-                    "form:has(textarea[name*='message'])",
-                    "form:has(textarea)",
-                ],
+                # Custom-site bidding stays disabled until the real detail-page
+                # form and its required controls have been validated.
+                "enabled": self.bid_ready,
+                "disabled_reason": "" if self.bid_ready else self.bid_validation_note,
+                "browser_submit": self.bid_ready,
+                "form_selectors": [self.bid_form_selector] if self.bid_ready else [],
                 "fields": {
-                    "amount": [self.amount_selector] if self.amount_selector else [
-                        "input[name*='amount']", "input[name*='price']", "input[name*='budget']"
-                    ],
-                    "description": [self.proposal_selector] if self.proposal_selector else [
-                        "textarea[name*='proposal']", "textarea[name*='message']", "textarea"
-                    ],
-                    "days": [self.days_selector] if self.days_selector else [
-                        "input[name*='day']", "input[name*='delivery']", "select[name*='day']"
-                    ],
+                    "amount": [self.amount_selector] if self.bid_ready else [],
+                    "description": [self.proposal_selector] if self.bid_ready else [],
+                    "days": [self.days_selector] if self.bid_ready and self.days_selector else [],
                 },
                 "include_hidden": True,
-                "success_text_contains": self.success_markers or ["با موفقیت ثبت شد", "پیشنهاد شما ثبت شد"],
+                "success_text_contains": self.success_markers if self.bid_ready else [],
                 "failure_text_contains": ["قبلاً پیشنهاد", "قبلا پیشنهاد", "وارد شوید", "اعتبار کافی", "خطا"],
             },
             "auth": {
@@ -457,11 +464,30 @@ def _page_snapshot(url: str, html: str) -> tuple[str, dict[str, Any], list[tuple
 
 
 async def _fetch_public_html(client: httpx.AsyncClient, url: str, base_url: str) -> str:
+    """Fetch same-origin HTML over a socket pinned to a validated public IP.
+
+    Checking DNS and then requesting the hostname leaves a resolve/connect
+    time-of-check/time-of-use race. Connect to the validated IP directly while
+    preserving the original Host header and TLS SNI for certificate checks.
+    """
     if not _same_origin(url, base_url):
         raise ValueError("navigation خارج از دامنه ثبت‌شده متوقف شد.")
-    host = urlsplit(url).hostname or ""
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
     before = await _resolve_public_host(host)
-    async with client.stream("GET", url, follow_redirects=False) as response:
+    pinned_ip = sorted(before, key=lambda item: (ipaddress.ip_address(item).version, item))[0]
+    ip_authority = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    port = parsed.port or 443
+    pinned_url = urlunsplit(
+        (parsed.scheme, f"{ip_authority}:{port}", parsed.path or "/", parsed.query, "")
+    )
+    async with client.stream(
+        "GET",
+        pinned_url,
+        headers={"Host": host},
+        extensions={"sni_hostname": host},
+        follow_redirects=False,
+    ) as response:
         if response.status_code in (301, 302, 303, 307, 308):
             raise ValueError("سایت به آدرس دیگری هدایت می‌کند؛ برای جلوگیری از تغییر دامنه، تحلیل متوقف شد.")
         response.raise_for_status()
@@ -475,6 +501,7 @@ async def _fetch_public_html(client: httpx.AsyncClient, url: str, base_url: str)
             if total > _MAX_HTML_BYTES:
                 raise ValueError("حجم صفحه برای تحلیل بیش از حد مجاز است.")
             chunks.append(chunk)
+    # The connection itself was pinned; this extra check detects DNS churn.
     after = await _resolve_public_host(host)
     if before != after:
         raise ValueError("پاسخ DNS هنگام بررسی تغییر کرد؛ برای امنیت، تحلیل متوقف شد.")
@@ -524,6 +551,70 @@ Do not mark a site as a marketplace merely because the homepage says "jobs" or "
 Do not infer or claim that login is supported by API/OAuth unless the page makes that visible."""
 
 
+def _validate_bid_form(
+    html: str, analysis: SiteAnalysis, *, base_url: str, detail_url: str
+) -> tuple[bool, str]:
+    """Confirm selectors for live bids against the actual project-detail DOM."""
+    if not (
+        analysis.bid_form_selector
+        and analysis.amount_selector
+        and analysis.proposal_selector
+        and analysis.submit_selector
+    ):
+        return False, "سلکتور فرم، مبلغ، متن پیشنهاد یا دکمه ارسال کامل نیست."
+    if not analysis.success_markers:
+        return False, "عبارت اختصاصی تأیید موفقیت ارسال پیشنهاد از سایت استخراج نشده است."
+    try:
+        soup = BeautifulSoup(html, "lxml")
+        forms = soup.select(analysis.bid_form_selector)
+        for form in forms[:5]:
+            if form.name != "form":
+                continue
+            amount = form.select_one(analysis.amount_selector)
+            proposal = form.select_one(analysis.proposal_selector)
+            submit = form.select_one(analysis.submit_selector)
+            if amount is None or amount.name not in {"input", "select"}:
+                continue
+            if amount.name == "input" and str(amount.get("type") or "text").lower() not in {
+                "text", "number", "hidden"
+            }:
+                continue
+            if proposal is None or not (
+                proposal.name == "textarea"
+                or (
+                    proposal.name == "input"
+                    and str(proposal.get("type") or "text").lower() in {"text", "search"}
+                )
+                or proposal.has_attr("contenteditable")
+            ):
+                continue
+            if submit is None or submit.name not in {"button", "input"}:
+                continue
+            if submit.name == "input" and str(submit.get("type") or "").lower() not in {
+                "submit", "button"
+            }:
+                continue
+            if submit.name == "button" and str(submit.get("type") or "submit").lower() not in {
+                "submit", "button"
+            } and not any(submit.get(key) for key in ("data-href", "data-url", "data-action")):
+                continue
+            if any(node.has_attr("disabled") for node in (amount, proposal, submit)):
+                continue
+            # A form/action must never send proposal content to another origin.
+            for node, attrs in (
+                (form, ("action",)),
+                (submit, ("formaction", "data-href", "data-url", "data-action")),
+            ):
+                for attr in attrs:
+                    target = str(node.get(attr) or "").strip()
+                    if target and not _same_origin(urljoin(detail_url, target), base_url):
+                        return False, "مسیر ارسال فرم به دامنه‌ای خارج از سایت اشاره می‌کند."
+            return True, "فرم و فیلدهای مبلغ، پیشنهاد، ارسال و نشانگر موفقیت بررسی شدند."
+    except Exception:
+        return False, "ساختار فرم یا selectorهای ارسال پیشنهاد قابل بررسی نبودند."
+    return False, "فرم قابل‌ارسال و فیلدهای لازم در صفحه جزئیات پیدا نشدند."
+
+
 async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     """Fetch bounded public evidence and ask the user's LLM to build a validated site profile."""
     base_url = validate_site_url(base_url)
@@ -555,6 +646,9 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     raw = parse_json_object(getattr(response, "text", "") or "")
     if not raw:
         raise ValueError("هوش مصنوعی نتوانست نتیجهٔ ساختاریافته تولید کند.")
+    # Verification fields are server-owned; never accept them from the LLM.
+    raw.pop("bid_ready", None)
+    raw.pop("bid_validation_note", None)
     try:
         analysis = SiteAnalysis.model_validate(raw)
     except ValidationError as exc:
@@ -592,6 +686,12 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         detail_text = re.sub(r"\s+", " ", detail_soup.get_text(" ", strip=True))
         if len(detail_text) < 100:
             raise ValueError("صفحه جزئیات پروژه محتوای قابل‌استفاده‌ای ندارد.")
+        bid_ready, bid_note = _validate_bid_form(
+            detail_html, analysis, base_url=base_url, detail_url=project_url
+        )
+        analysis = analysis.model_copy(
+            update={"bid_ready": bid_ready, "bid_validation_note": bid_note}
+        )
         login_url = urljoin(base_url + "/", analysis.login_path.lstrip("/"))
         login_html = await _fetch_public_html(client, login_url, base_url)
         _login_title, login_snapshot, login_links = _page_snapshot(login_url, login_html)

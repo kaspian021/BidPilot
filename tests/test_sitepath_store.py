@@ -83,6 +83,56 @@ def test_corrupt_file_is_treated_as_empty(tmp_path):
     assert PlaybookStore(tmp_path).active("ponisha") is None
 
 
+
+def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
+    from bidpilot.sitepath.login_manager import LoginPathManager
+    from bidpilot.sitepath.login_runner import LoginOutcome
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    parsed = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+                    "submit_selector": "#submit",
+                }
+            ],
+        },
+        site="ponisha",
+    )
+    manager = LoginPathManager(
+        PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
+    )
+
+    # First AI analysis is persisted as a draft but never used for other users/bids.
+    version = manager.save_pending("ponisha", parsed, owner_id="777")
+    assert manager.store.active("ponisha") is None
+    assert manager.pending("ponisha")[0] == version
+    assert not manager.is_available("ponisha")
+    assert manager.state("ponisha")["login_state"] == "relearning"
+
+    # A later attempt can reuse the sanitized draft without calling the LLM again.
+    session, reused_version = manager.new_session(
+        site="ponisha",
+        base_url="https://ponisha.ir",
+        login_url="https://ponisha.ir/login",
+        llm=None,
+        force_learn=False,
+    )
+    assert reused_version == version and session.path.fingerprint() == parsed.fingerprint()
+
+    # Only the browser's proven success promotes that draft to the shared active path.
+    class S:
+        learned_live = False
+
+    manager.record("ponisha", version, S(), LoginOutcome("ok", path=parsed))
+    assert manager.store.active("ponisha")[0] == version
+    assert manager.is_available("ponisha")
+    assert manager.state("ponisha")["login_state"] == "ready"
+    assert manager.store.metadata("ponisha")["pending_version"] is None
+
+
 def test_login_manager_saves_only_proven_paths_and_relearns_broken_ones(tmp_path):
     from bidpilot.sitepath.login_manager import LoginPathManager
     from bidpilot.sitepath.login_runner import LoginOutcome

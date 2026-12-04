@@ -604,7 +604,7 @@ class BotService:
                         except ValueError:
                             await self.send(
                                 chat_id,
-                                f"❌ مقدار نامعتبر: <code>{esc(text)}</code> — فقط عدد بفرست (مثلا 350000).\\nلغو: /cancel",
+                                f"❌ مقدار نامعتبر: <code>{esc(text)}</code> — فقط عدد بفرست (مثلا 350000).\nلغو: /cancel",
                             )
                             return
                         except Exception as e:
@@ -2490,7 +2490,7 @@ class BotService:
                 if field == "limits":
                     await self.send(
                         chat_id,
-                        f"سقف‌ها برای <b>{esc(pid)}</b> — یکی را انتخاب کن یا دستی بفرست:\\n<code>/admin_set plan:{pid} limits max_bids_per_hour 20</code>\\n<code>/admin_set plan:{pid} limits max_bids_per_day 100</code>\\nبرای تغییر سریع، فقط عدد را بفرست و من از تو می‌پرسم کدام سقف.",
+                        f"سقف‌ها برای <b>{esc(pid)}</b> — یکی را انتخاب کن یا دستی بفرست:\n<code>/admin_set plan:{pid} limits max_bids_per_hour 20</code>\n<code>/admin_set plan:{pid} limits max_bids_per_day 100</code>\nبرای تغییر سریع، فقط عدد را بفرست و من از تو می‌پرسم کدام سقف.",
                         {
                             "inline_keyboard": [
                                 [
@@ -2528,7 +2528,7 @@ class BotService:
                         )
                         await self.send(
                             chat_id,
-                            f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\\nلغو: /cancel",
+                            f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\nلغو: /cancel",
                         )
                         return
                 if field == "recommend":
@@ -2549,7 +2549,7 @@ class BotService:
                 )
                 await self.send(
                     chat_id,
-                    f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\\nلغو: /cancel",
+                    f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\nلغو: /cancel",
                 )
                 return
         if cmd == "revenue":
@@ -2869,7 +2869,7 @@ class BotService:
                             admin_ui.logs_keyboard(self.store),
                         )
                     else:
-                        text = "\\n".join(lines)
+                        text = "\n".join(lines)
                         if len(text) > 3800:
                             import tempfile
                             from pathlib import Path as _P
@@ -2886,7 +2886,7 @@ class BotService:
                             except Exception:
                                 await self.send(
                                     chat_id,
-                                    f"<pre>{escape(text[:3800])}</pre>\\n<i>... ادامه دارد — {len(lines)} خط</i>",
+                                    f"<pre>{escape(text[:3800])}</pre>\n<i>... ادامه دارد — {len(lines)} خط</i>",
                                     admin_ui.logs_keyboard(self.store),
                                 )
                         else:
@@ -2894,7 +2894,7 @@ class BotService:
                                 chat_id,
                                 f"<b>📜 {len(lines)} خط آخر"
                                 + (f" — {escape(lvl)}" if lvl else "")
-                                + "</b>\\n<pre>"
+                                + "</b>\n<pre>"
                                 + escape(text)
                                 + "</pre>",
                                 admin_ui.logs_keyboard(self.store),
@@ -2921,7 +2921,7 @@ class BotService:
                     stats = clear_logs(self.store)
                     await self.send(
                         chat_id,
-                        f"🧹 لاگ‌ها پاک شد — {stats.get('lines', 0)} خط ({stats.get('size', 0)} بایت) حذف شد.\\n<i>لاگ‌نویسی ادامه دارد.</i>",
+                        f"🧹 لاگ‌ها پاک شد — {stats.get('lines', 0)} خط ({stats.get('size', 0)} بایت) حذف شد.\n<i>لاگ‌نویسی ادامه دارد.</i>",
                         admin_ui.logs_keyboard(self.store),
                     )
                     self._log_admin_action(
@@ -3202,8 +3202,8 @@ class BotService:
             kind = "فایل PDF" if pending["type"] == "file" else "همان لینک"
             if error:
                 message = (
-                    "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\\n"
-                    f"<pre>{escape(error[:400])}</pre>\\n"
+                    "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\n"
+                    f"<pre>{escape(error[:400])}</pre>\n"
                     f"{kind} هنوز نگه داشته شده است؛ می‌توانی بدون ارسال دوباره، تلاش کنی."
                 )
             else:
@@ -4218,7 +4218,7 @@ class BotService:
                 "• روش مشاهده‌شده: " + escape("، ".join(inputs))
             )
         login_methods_text = (
-            "\\n".join(login_method_lines)
+            "\n".join(login_method_lines)
             if login_method_lines
             else "روش امنی برای ورود خودکار در صفحهٔ عمومی قابل تأیید نبود؛ اولین اتصال باید دستی/تعاملی بررسی شود."
         )
@@ -4229,11 +4229,11 @@ class BotService:
             f"شناسه: <code>{escape(site_id)}</code>\n"
             f"اطمینان AI: {float(analysis.confidence):.0%}\n"
             f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
-            "روش‌های ورود شناسایی‌شده (پیش‌نویس):\\n"
+            "روش‌های ورود شناسایی‌شده (پیش‌نویس):\n"
             + login_methods_text
-            + "\\nفقط فیلدها و انتخابگرهای عمومی تحلیل شده‌اند؛ رمز یا کد دریافت نشده است. "
-            "مسیر تا ورود موفق کاربر فعال نمی‌شود.\\n"
-            + f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\\n"
+            + "\nفقط فیلدها و انتخابگرهای عمومی تحلیل شده‌اند؛ رمز یا کد دریافت نشده است. "
+            "مسیر تا ورود موفق کاربر فعال نمی‌شود.\n"
+            + f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
             f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
             f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
             f"ارزیابی عمومی اعتبار: {escape(analysis.trust_assessment)}\n"

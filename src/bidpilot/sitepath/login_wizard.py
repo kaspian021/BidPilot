@@ -82,7 +82,7 @@ class LoginWizard:
             if claimed is False:
                 await self.send("⏳ تحلیل ورود این سایت در حال انجام است؛ این سایت فعلاً متوقف می‌ماند.")
                 return await self._finish(WizardResult("paused", reason="relearning_claimed"))
-        known = (self.manager.stored(self.site) is not None or pending is not None) and not force_learn
+        known = self.manager.stored(self.site) is not None and not force_learn
         await self.send(
             f"🔎 {'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"
             f"<i>{'چند ثانیه' if known else 'برای اولین بار چند دقیقه طول می‌کشد؛ بعد از این برای همه سریع است'}.</i>"

@@ -1438,14 +1438,16 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
         path_state = login_manager.state(name) if name != "mock" else {"login_state": "ready", "has_path": True}
         path_ready = name == "mock" or login_manager.is_available(name)
         summary = "بدون نیاز به ورود" if name == "mock" else creds.summary
-        if name != "mock" and creds.ready and not path_ready:
+        if name != "mock" and creds.ready and not creds.verified:
+            summary += " · نشست هنوز از طریق سایت تأیید نشده"
+        if name != "mock" and not path_ready:
             summary += " · مسیر ورود هنوز تأیید نشده"
         rows.append(
             {
                 "site": name,
                 "label": site_label(name),
                 "active": (name in selected) if chat_id is not None else name == active,
-                "ready": name == "mock" or (creds.ready and path_ready),
+                "ready": name == "mock" or (creds.verified_ready and path_ready),
                 "login_path_ready": path_ready,
                 "login_state": path_state.get("login_state", "unlearned"),
                 "method": creds.method,

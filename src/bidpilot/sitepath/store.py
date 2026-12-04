@@ -209,6 +209,37 @@ class PlaybookStore:
             self._save(site, data)
             return True
 
+    def activate_provisional(self, site: str, version: int, *, owner_id: str) -> bool:
+        """Promote a draft only for its current validator, clearing the global pause atomically."""
+        with _lock:
+            data = self._load(site)
+            metadata = data.get("metadata")
+            if not isinstance(metadata, dict):
+                return False
+            if (
+                str(metadata.get("login_state") or "") != "relearning"
+                or str(metadata.get("relogin_owner") or "") != str(owner_id)
+                or int(metadata.get("pending_version") or -1) != int(version)
+                or str(metadata.get("pending_owner") or "") != str(owner_id)
+                or self._entry(data, version) is None
+            ):
+                return False
+            data["active"] = int(version)
+            metadata.update(
+                {
+                    "login_state": "ready",
+                    "relogin_owner": "",
+                    "relogin_started_at": "",
+                    "pending_version": None,
+                    "pending_owner": "",
+                    "login_state_reason": "",
+                    "validated_version": int(version),
+                }
+            )
+            data["metadata"] = metadata
+            self._save(site, data)
+            return True
+
     # --------------------------------------------------------------- reading
     def _entry(self, data: dict[str, Any], version: int | None) -> dict[str, Any] | None:
         for entry in data["versions"]:

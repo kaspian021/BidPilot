@@ -18,7 +18,7 @@ from urllib.parse import urljoin, urlsplit
 
 from ..sources import browser_submit as bs
 from . import login_learner as ll
-from .login_schema import LoginInput, LoginPath
+from .login_schema import LoginInput, LoginMethodOption, LoginPath
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +68,7 @@ class LoginOutcome:
     #: The (possibly completed) path — save it only after status == "ok".
     path: LoginPath | None = None
     user_note: str = ""
+    options: list[LoginMethodOption] = field(default_factory=list)
 
 
 class LoginSession:
@@ -164,10 +165,37 @@ class LoginSession:
                     status = "captcha" if learned.captcha else "transient" if learned.transient else "failed"
                     return LoginOutcome(status, f"صفحهٔ ورود تحلیل نشد ({learned.reason}).")
                 self.path, self.learned_live = learned.path, True
+            if self.path.methods:
+                if len(self.path.methods) == 1:
+                    return self.select_method(self.path.methods[0].id)
+                return LoginOutcome(
+                    "choose_method",
+                    "چند روش ورود در این سایت شناسایی شد.",
+                    options=list(self.path.methods),
+                    path=self.path,
+                )
             return self._need_input()
         except Exception as exc:  # noqa: BLE001
             log.warning("[LOGIN] open failed site=%s error_type=%s", self.site, type(exc).__name__)
             return LoginOutcome("transient", f"باز کردن صفحهٔ ورود با خطا متوقف شد ({type(exc).__name__}).")
+
+    def select_method(self, method_id: str) -> LoginOutcome:
+        """Select one AI-verified method without changing other saved alternatives."""
+        assert self.path is not None
+        method = next((item for item in self.path.methods if item.id == method_id), None)
+        if method is None:
+            return LoginOutcome("failed", "روش ورود انتخاب‌شده در مسیر ذخیره‌شده وجود ندارد.")
+        self.phase = 0
+        self.path = self.path.model_copy(
+            update={
+                "active_method_id": method.id,
+                "phases": method.phases,
+                "logged_in_markers": method.logged_in_markers,
+                "user_note": method.user_note,
+                "expects_more": method.expects_more,
+            }
+        )
+        return self._need_input()
 
     def _need_input(self) -> LoginOutcome:
         assert self.path is not None
@@ -289,4 +317,19 @@ class LoginSession:
         ]
         if not jar:
             return LoginOutcome("failed", "ورود انجام شد ولی سایت کوکی نشست نداد.", path=self.path)
+        if self.path.methods and self.path.active_method_id:
+            completed = [
+                option.model_copy(
+                    update={
+                        "phases": self.path.phases,
+                        "logged_in_markers": self.path.logged_in_markers,
+                        "user_note": self.path.user_note,
+                        "expects_more": False,
+                    }
+                )
+                if option.id == self.path.active_method_id
+                else option
+                for option in self.path.methods
+            ]
+            self.path = self.path.model_copy(update={"methods": completed, "expects_more": False})
         return LoginOutcome("ok", "ورود انجام شد.", cookie_header="; ".join(jar), path=self.path)

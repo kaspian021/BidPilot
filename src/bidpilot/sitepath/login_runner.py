@@ -282,8 +282,9 @@ class LoginSession:
                 "log out",
                 "sign out",
             ]
-            if not any(marker.casefold() in folded for marker in marker_candidates if marker):
-                return False
+            explicit_logout = any(
+                marker.casefold() in folded for marker in marker_candidates if marker
+            )
 
             # A marker alone is not sufficient if the login form is still visible.
             for item in self.path.phases[self.phase].inputs:
@@ -292,7 +293,28 @@ class LoginSession:
                         return False
                 except Exception:  # noqa: BLE001 - a missing old selector is not evidence of success
                     return False
-            return True
+            if explicit_logout:
+                return True
+
+            # Some marketplaces hide the logout label after auth. In that case,
+            # require both a same-site redirect away from the login page and an
+            # actual root-path session/auth cookie (not merely a CSRF cookie).
+            current_path = urlsplit(str(page.url)).path.rstrip("/") or "/"
+            login_path = urlsplit(urljoin(self.base_url, self.path.login_path)).path.rstrip("/") or "/"
+            if current_path == login_path:
+                return False
+            cookies = await self._context.cookies()
+            session_cookie = re.compile(
+                r"(session|sess|auth|token|jwt|(^|[_-])sid($|[_-])|phpsessid)",
+                re.IGNORECASE,
+            )
+            return any(
+                c.get("name")
+                and session_cookie.search(str(c.get("name")))
+                and _cookie_matches(str(c.get("domain", "")), urlsplit(self.base_url).hostname or "")
+                and str(c.get("path") or "/") == "/"
+                for c in cookies
+            )
         except Exception:  # noqa: BLE001 - navigating
             return False
 

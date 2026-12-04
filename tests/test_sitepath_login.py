@@ -319,7 +319,9 @@ def test_login_success_requires_real_authenticated_page_evidence():
     )
 
     class Locator:
-        first = None
+        @property
+        def first(self):
+            return self
 
         async def is_visible(self):
             return False

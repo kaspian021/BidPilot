@@ -94,19 +94,40 @@ class LoginMethodOption(BaseModel):
     user_note: str = Field(default="", max_length=240)
     expects_more: bool = False
 
-    @field_validator("label", "description", "logged_in_markers")
+    @field_validator("label")
     @classmethod
-    def _safe_text(cls, value: Any) -> Any:
-        values = value if isinstance(value, list) else [value]
-        for item in values:
-            if item and not _LABEL_OK.match(str(item)):
-                raise ValueError("unsafe login method text")
+    def _safe_label(cls, value: str) -> str:
+        if not _LABEL_OK.match(value):
+            raise ValueError("unsafe login method label")
         return value
+
+    @field_validator("description")
+    @classmethod
+    def _safe_description(cls, value: str) -> str:
+        if value and (
+            len(value) > 180
+            or any(ord(char) < 32 or char in "<>{}`\\" for char in value)
+            or _SECRET_LIKE.search(value)
+        ):
+            raise ValueError("unsafe login method description")
+        return value
+
+    @field_validator("logged_in_markers")
+    @classmethod
+    def _safe_markers(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if not _TEXT_OK.match(value):
+                raise ValueError("unsafe login method marker")
+        return values
 
     @field_validator("user_note")
     @classmethod
     def _safe_note(cls, value: str) -> str:
-        if value and (_SECRET_LIKE.search(value) or not _LABEL_OK.match(value)):
+        if value and (
+            len(value) > 240
+            or _SECRET_LIKE.search(value)
+            or any(ord(char) < 32 or char in "<>{}`\\" for char in value)
+        ):
             raise ValueError("unsafe login method note")
         return value
 

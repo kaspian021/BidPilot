@@ -61,9 +61,11 @@ class LoginWizard:
                 "تا پایان آزمون از این سایت استفاده نمی‌کنیم."
             )
             return await self._finish(WizardResult("paused", reason="relearning_by_other"))
-        force_learn = state.get("login_state") in {"paused", "relearning"}
-        if state.get("login_state") == "paused" and hasattr(self.manager, "mark_relearning"):
-            self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason="retry_after_pause")
+        current_state = state.get("login_state")
+        force_learn = current_state in {"paused", "relearning", "unlearned"}
+        if current_state in {"paused", "unlearned"} and hasattr(self.manager, "mark_relearning"):
+            reason = "initial_login_learning" if current_state == "unlearned" else "retry_after_pause"
+            self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason=reason)
         known = self.manager.stored(self.site) is not None and not force_learn
         await self.send(
             f"🔎 {'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"

@@ -3423,7 +3423,7 @@ class BotService:
         site_id = str(record["site_id"])
         admin_markup = {
             "inline_keyboard": [[
-                {"text": "✅ تأیید و انتشار برای همه", "callback_data": f"site-review:approve:{site_id}"},
+                {"text": "✅ انتشار سایت (فقط مشاهده)", "callback_data": f"site-review:approve:{site_id}"},
                 {"text": "❌ رد درخواست", "callback_data": f"site-review:reject:{site_id}"},
             ]]
         }
@@ -3435,8 +3435,10 @@ class BotService:
             f"اطمینان AI: {float(analysis.confidence):.0%}\n"
             f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
             f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
-            "سلکتورهای فهرست با صفحه زنده تطبیق داده شدند. مسیر ورود هر کاربر هنگام اتصال حساب "
-            "با LoginWizard اثبات می‌شود؛ مسیر پیشنهاد نیز پیش از ارسال واقعی باید آزمایش شود."
+            f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
+            f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
+            "انتشار سایت به‌تنهایی اجازه ارسال پیشنهاد نمی‌دهد؛ ارسال زنده خاموش می‌ماند و فقط پس از "
+            "آزمون مستقل و فعال‌سازی جداگانه توسط مدیر روشن می‌شود."
         )
         await self.send(chat_id, detail)
         admins = [str(x) for x in self.store.get_list("telegram.chat_ids") if self._require_admin(str(x))]
@@ -3455,33 +3457,53 @@ class BotService:
             from .sources import available_sources
 
             parts = data.split(":")
-            if len(parts) != 3 or parts[1] not in {"approve", "reject"}:
+            if len(parts) != 3 or parts[1] not in {"approve", "reject", "bid-on"}:
                 await self.send(chat_id, "درخواست بررسی معتبر نیست.")
                 return
             action, site_id = parts[1], parts[2]
             registry = SiteRegistryStore()
-            record = (
-                registry.approve(site_id, admin_id=str(chat_id))
-                if action == "approve"
-                else registry.reject(site_id, admin_id=str(chat_id), reason="رد توسط مدیر")
-            )
             if action == "approve":
-                # Refreshes the dynamic source registry; only approved sites appear in /market.
+                record = registry.approve(site_id, admin_id=str(chat_id))
+                # Only approved sites appear in /market; they remain read-only for bids.
+                available_sources()
+                markup = None
+                if record.get("bid_ready"):
+                    markup = {
+                        "inline_keyboard": [[
+                            {
+                                "text": "فعال‌سازی ارسال خودکار (فقط پس از آزمون)",
+                                "callback_data": f"site-review:bid-on:{site_id}",
+                            }
+                        ]]
+                    }
+                await self.send(
+                    chat_id,
+                    f"✅ سایت «{escape(str(record['name']))}» منتشر شد و در Sites و Market قرار گرفت.\n"
+                    "ارسال پیشنهاد هنوز خاموش است؛ ابتدا ورود و فرم را با حساب آزمایشی بررسی کن.",
+                    markup,
+                )
+            elif action == "bid-on":
+                record = registry.enable_bidding(site_id, admin_id=str(chat_id))
                 available_sources()
                 await self.send(
                     chat_id,
-                    f"✅ سایت «{escape(str(record['name']))}» تأیید و به فهرست عمومی Sites و Market اضافه شد.\n"
-                    "کاربر می‌تواند از /sites آن را فعال کند و سپس از /market حسابش را متصل کند.",
+                    f"✅ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» فعال شد. "
+                    "این مجوز را فقط بعد از آزمون مستقل فرم و نتیجه ثبت صادر کن.",
                 )
             else:
+                record = registry.reject(site_id, admin_id=str(chat_id), reason="رد توسط مدیر")
                 await self.send(chat_id, f"❌ درخواست سایت «{escape(str(record['name']))}» رد شد.")
             requester = str(record.get("requested_by") or "")
             if requester and requester != str(chat_id):
-                message = (
-                    f"✅ سایت «{escape(str(record['name']))}» توسط مدیر تأیید شد و اکنون در /sites و /market قابل انتخاب است."
-                    if action == "approve"
-                    else f"❌ درخواست افزودن سایت «{escape(str(record['name']))}» توسط مدیر رد شد."
-                )
+                if action == "approve":
+                    message = (
+                        f"✅ سایت «{escape(str(record['name']))}» منتشر شد و اکنون در /sites و /market قابل انتخاب است. "
+                        "ارسال خودکار پیشنهاد تا فعال‌سازی جداگانه مدیر خاموش است."
+                    )
+                elif action == "bid-on":
+                    message = f"✅ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» با مجوز مدیر فعال شد."
+                else:
+                    message = f"❌ درخواست افزودن سایت «{escape(str(record['name']))}» توسط مدیر رد شد."
                 await self.send(requester, message)
             try:
                 self._log_admin_action(chat_id, f"site_{action}", site_id=site_id, requested_by=requester)

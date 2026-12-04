@@ -45,9 +45,20 @@ def _bare(host: str) -> str:
 
 
 def same_site(url_a: str, url_b: str) -> bool:
-    """Same site ignoring a leading ``www.`` (karlancer.com <-> www.karlancer.com)."""
-    a, b = urlsplit(url_a), urlsplit(url_b)
-    return a.scheme == b.scheme and _bare(a.hostname or "") == _bare(b.hostname or "")
+    """Same HTTPS origin, allowing only a leading www alias."""
+    try:
+        a, b = urlsplit(url_a), urlsplit(url_b)
+        if a.username or a.password or b.username or b.password:
+            return False
+        a_port = a.port or (443 if a.scheme == "https" else 80 if a.scheme == "http" else None)
+        b_port = b.port or (443 if b.scheme == "https" else 80 if b.scheme == "http" else None)
+        return (
+            a.scheme == b.scheme == "https"
+            and _bare(a.hostname or "") == _bare(b.hostname or "")
+            and a_port == b_port == 443
+        )
+    except ValueError:
+        return False
 
 
 def _cookie_matches(domain: str, host: str) -> bool:
@@ -94,6 +105,59 @@ class LoginSession:
         self._pw: Any = None
         self._browser: Any = None
         self._page: Any = None
+        self._external_request_blocked = False
+
+    async def _guard_external_request(self, route: Any) -> None:
+        """Never let the login browser send secrets or auth requests to another origin."""
+        request_url = str(getattr(route.request, "url", "") or "")
+        if not same_site(request_url, self.base_url):
+            if str(getattr(route.request, "resource_type", "")) in {
+                "document", "xhr", "fetch", "script", "websocket"
+            }:
+                self._external_request_blocked = True
+            await route.abort()
+            return
+        await route.continue_()
+
+    async def _phase_safety_error(self, phase: Any) -> str:
+        """Require a same-origin POST form and ensure every secret field belongs to it."""
+        assert self._page is not None
+        try:
+            selectors = [item.selector for item in phase.inputs]
+            details = await self._page.locator(phase.submit_selector).first.evaluate(
+                """(submit, selectors) => {
+                    const form = submit.form || submit.closest('form');
+                    if (!form) return {error: 'missing_form'};
+                    const action = submit.getAttribute('formaction') || form.getAttribute('action') || location.href;
+                    const method = (submit.getAttribute('formmethod') || form.getAttribute('method') || 'get').toLowerCase();
+                    const target = (submit.getAttribute('formtarget') || form.getAttribute('target') || '').toLowerCase();
+                    const inputsSameForm = selectors.every(selector => {
+                        const input = document.querySelector(selector);
+                        const owner = input && (input.form || input.closest('form'));
+                        return Boolean(input && owner === form);
+                    });
+                    return {
+                        action: new URL(action, location.href).href,
+                        method,
+                        target,
+                        inputsSameForm
+                    };
+                }""",
+                selectors,
+            )
+            if not isinstance(details, dict) or details.get("error"):
+                return "دکمهٔ ورود به فرم استاندارد و قابل‌اعتبارسنجی متصل نیست؛ ورود خودکار مجاز نیست."
+            if str(details.get("method") or "").lower() != "post":
+                return "فرم ورود از روش POST امن استفاده نمی‌کند؛ ورود خودکار متوقف شد."
+            if not same_site(str(details.get("action") or ""), self.base_url):
+                return "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود."
+            if str(details.get("target") or "") not in {"", "_self"}:
+                return "فرم ورود در پنجره یا مقصد دیگری باز می‌شود؛ ورود خودکار متوقف شد."
+            if not bool(details.get("inputsSameForm")):
+                return "فیلدهای ورود و دکمهٔ ارسال متعلق به یک فرم نیستند؛ ورود خودکار متوقف شد."
+            return ""
+        except Exception as exc:  # noqa: BLE001 - unknown form semantics fail closed
+            return f"ساختار فرم ورود قابل‌اعتبارسنجی نیست ({type(exc).__name__})؛ ورود خودکار متوقف شد."
 
     # ------------------------------------------------------------------ life
     @property
@@ -127,6 +191,9 @@ class LoginSession:
                 options["user_agent"] = self.user_agent.strip()
             context = await self._browser.new_context(**options)
             await bs._block_page_noise(context)
+            # Same-origin-only routing is defence in depth; form destinations are also
+            # checked explicitly before any password or OTP is requested.
+            await context.route("**/*", self._guard_external_request)
             self._page = await context.new_page()
             self._page.set_default_timeout(12_000)
             nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
@@ -139,10 +206,10 @@ class LoginSession:
                         path=self.path,
                     )
                 return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
-            if not same_site(str(self._page.url), self.base_url):
+            if not same_site(str(self._page.url), self.base_url) or self._external_request_blocked:
                 return LoginOutcome(
                     "external_auth",
-                    "صفحهٔ ورود به دامنهٔ دیگری هدایت می‌شود؛ ورود خودکار به ارائه‌دهندهٔ بیرونی مجاز نیست.",
+                    "صفحهٔ ورود به دامنه یا سرویس بیرونی وابسته است؛ اطلاعات حساب به آن مقصد ارسال نمی‌شود.",
                     path=self.path,
                 )
             if await ll.has_captcha(self._page):
@@ -188,6 +255,15 @@ class LoginSession:
                     status = "captcha" if learned.captcha else "transient" if learned.transient else "failed"
                     return LoginOutcome(status, f"صفحهٔ ورود تحلیل نشد ({learned.reason}).")
                 self.path, self.learned_live = learned.path, True
+            phases_to_check = (
+                [method.phases[0] for method in self.path.methods]
+                if self.path.methods
+                else [self.path.phases[0]]
+            )
+            for phase in phases_to_check:
+                safety_error = await self._phase_safety_error(phase)
+                if safety_error:
+                    return LoginOutcome("unsafe_form", safety_error, path=self.path)
             if self.path.methods:
                 if len(self.path.methods) == 1:
                     return self.select_method(self.path.methods[0].id)
@@ -236,6 +312,9 @@ class LoginSession:
         page, phase = self._page, self.path.phases[self.phase]
         if len(values) != len(phase.inputs):
             return LoginOutcome("failed", "تعداد مقدارها با فرم ورود نمی‌خواند.")
+        safety_error = await self._phase_safety_error(phase)
+        if safety_error:
+            return LoginOutcome("unsafe_form", safety_error, path=self.path)
         try:
             for selector in phase.pre_clicks:
                 await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
@@ -303,7 +382,7 @@ class LoginSession:
             login_path = urlsplit(urljoin(self.base_url, self.path.login_path)).path.rstrip("/") or "/"
             if current_path == login_path:
                 return False
-            cookies = await self._context.cookies()
+            cookies = await page.context.cookies()
             session_cookie = re.compile(
                 r"(session|sess|auth|token|jwt|(^|[_-])sid($|[_-])|phpsessid)",
                 re.IGNORECASE,
@@ -324,10 +403,10 @@ class LoginSession:
         while (elapsed := time.monotonic() - start) < _SETTLE_S:
             await asyncio.sleep(0.5)
             # Never submit or continue credentials on an external identity provider.
-            if not same_site(str(page.url), self.base_url):
+            if not same_site(str(page.url), self.base_url) or self._external_request_blocked:
                 return LoginOutcome(
                     "external_auth",
-                    "سایت به ارائه‌دهندهٔ ورود بیرونی هدایت شد؛ ادامهٔ ورود خودکار متوقف شد.",
+                    "سایت به دامنهٔ ورود بیرونی وابسته است؛ اطلاعات حساب به آن دامنه ارسال نمی‌شود.",
                     path=self.path,
                 )
             if await ll.has_captcha(page):

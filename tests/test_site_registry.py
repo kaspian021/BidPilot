@@ -288,6 +288,12 @@ def test_live_bidding_requires_publication_and_a_second_admin_approval(tmp_path)
     assert enabled["config"]["bid"]["enabled"] is True
     assert registry.approved()[0]["config"]["bid"]["enabled"] is True
 
+    disabled = registry.disable_bidding(pending["site_id"], admin_id="admin-3")
+    assert disabled["bid_enabled"] is False
+    assert disabled["bid_disabled_by"] == "admin-3"
+    assert disabled["config"]["bid"]["enabled"] is False
+    assert registry.approved()[0]["config"]["bid"]["browser_submit"] is False
+
 
 def test_unverified_marketplace_cannot_enable_live_bidding(tmp_path):
     registry = SiteRegistryStore(tmp_path)

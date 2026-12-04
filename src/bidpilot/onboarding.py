@@ -426,7 +426,18 @@ DEFAULT_SITE = "parscoders"
 
 
 def site_label(site: str) -> str:
-    return SITE_LABELS.get(site, (site, ""))[0]
+    known = SITE_LABELS.get(site)
+    if known:
+        return known[0]
+    try:
+        from .site_registry import get_site_registry
+
+        record = get_site_registry().get(site)
+        if record and record.get("status") == "approved":
+            return str(record.get("name") or site)
+    except Exception:
+        pass
+    return site
 
 
 def _marketplace_choices() -> list[Choice]:
@@ -434,7 +445,7 @@ def _marketplace_choices() -> list[Choice]:
 
     choices: list[Choice] = []
     for name in available_sources():
-        label, description = SITE_LABELS.get(name, (name, "افزودن سایت جدید فقط با یک فایل YAML."))
+        label, description = SITE_LABELS.get(name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot"))
         choices.append(Choice(name, label, description))
     # the mock source is useful first, the real ones after
     choices.sort(key=lambda c: (c.value == "mock", c.value))

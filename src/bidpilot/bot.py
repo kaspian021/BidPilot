@@ -4027,6 +4027,13 @@ class BotService:
             if site == "mock":
                 await self.send(chat_id, "✅ سایت آزمایشی به حساب کاربری نیاز ندارد.")
                 return
+            # Make the site selected in /market the primary active marketplace,
+            # while preserving other selected sites within the subscription cap.
+            from .user_sites import set_user_sites, user_sites
+
+            entitlements = await self._entitlements(chat_id)
+            selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
+            set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
             await self._start_smart_login(chat_id, site)
             return
         if flow.name == "market_login_cookie":

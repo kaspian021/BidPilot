@@ -3162,7 +3162,7 @@ class BotService:
         from .per_user import get_user
         from .profile_import import pending_import
 
-        user_pending = pending_import(self.store, chat_id=chat_id)
+        user_pending = pending_import(self.store, chat_id=chat_id, include_global=False)
         if user_pending is not None:
             pending = user_pending
             error = str(get_user(self.store, chat_id, "profile.import_error") or "")

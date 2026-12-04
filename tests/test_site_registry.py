@@ -11,6 +11,7 @@ from bidpilot.site_registry import (
     SiteRegistryStore,
     _fetch_public_html,
     _validate_bid_form,
+    derive_public_trust_report,
     reset_site_registry_cache,
     validate_site_url,
 )
@@ -55,6 +56,28 @@ def good_analysis(**overrides):
         "https://example.org/?next=/",
     ],
 )
+def test_public_trust_screening_reports_only_fetched_transparency_pages():
+    signals, risks = derive_public_trust_report(
+        [
+            {"url": "https://market.example/about-us", "title": "درباره ما"},
+            {"url": "https://market.example/contact", "title": "تماس با ما"},
+            {"url": "https://market.example/legal/privacy-policy", "title": "Privacy Policy"},
+            {"url": "https://market.example/projects", "title": "پروژه‌ها"},
+        ]
+    )
+    assert "شناسه و معرفی مجموعه" in signals
+    assert "راه ارتباط با سایت" in signals
+    assert "سیاست حریم خصوصی" in signals
+    assert not any("حریم خصوصی" in risk for risk in risks)
+    assert any("شرایط و قوانین" in risk for risk in risks)
+    assert any("سیاست پرداخت" in risk for risk in risks)
+
+    # No page evidence means no positive trust signal; missing information is explicit.
+    empty_signals, empty_risks = derive_public_trust_report([])
+    assert empty_signals == []
+    assert len(empty_risks) == 6
+
+
 def test_site_url_rejects_non_public_or_non_origin_urls(url):
     with pytest.raises(ValueError):
         validate_site_url(url)

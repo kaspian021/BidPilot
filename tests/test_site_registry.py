@@ -323,6 +323,7 @@ async def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, mon
     assert cls.default_base_url == "https://new-freelance-market.example.org"
     assert cls.default_settings["bid"]["enabled"] is False
     source = create_source(record["site_id"], {}, AppConfig(), get_secrets())
+    monkeypatch.setattr(HtmlMarketSource, "_verified_login_gate", lambda self: (True, ""))
     assert source.base_url == "https://new-freelance-market.example.org"
     assert source.settings["list"]["path"] == "/projects"
 

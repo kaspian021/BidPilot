@@ -4037,9 +4037,12 @@ class BotService:
             await self._start_smart_login(chat_id, site)
             return
         if flow.name == "market_login_cookie":
-            from .per_user import get_user
+            from .per_user import get_user, set_user
 
             site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
+            # Replacing a session always invalidates the old live-test mark.
+            for field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
             await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
             await self._post_setup(chat_id, site=site)
             return
@@ -4389,6 +4392,9 @@ class BotService:
                 await self.send(chat_id, "⏸ وضعیت مسیر ورود قابل تأیید نیست؛ سایت برای امنیت متوقف می‌ماند.")
                 return
         if result.status == "ok" and result.cookie_header:
+            # A freshly issued cookie is unverified until the site's own adapter accepts it.
+            for field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self._maybe_qualify_referral(chat_id)

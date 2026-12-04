@@ -702,8 +702,8 @@ class BotService:
         if data == "profile:restart":
             from .profile_import import clear_pending_import
 
-            clear_pending_import(self.store)
-            await self._start_flow(chat, "profile", profile_questions(self.store))
+            clear_pending_import(self.store, chat_id=chat)
+            await self._start_profile_onboarding(chat)
             return
         if data == "cmd:check":
             await self._cmd_check(chat)
@@ -802,7 +802,7 @@ class BotService:
             )
         elif command == "/profile":
             if is_llm_onboarding_done(self.store, chat_id):
-                await self._start_profile_onboarding(chat_id)
+                await self._cmd_profile(chat_id)
             else:
                 await self.send(chat_id, "⚠️ اول باید کلید هوش مصنوعی را تأیید کنی: /llm")
                 await self._start_llm_onboarding(chat_id)
@@ -1040,10 +1040,10 @@ class BotService:
             await self.send(
                 chat_id,
                 f"⚠️ {escape(str(exc))}\n\n"
-                "اطلاعات قبلی پروفایل حفظ شد (چیزی پاک نشد).\n"
-                "می‌توانی دوباره با /profile فایل/لینک بدهی، یا «ورود دستی» را انتخاب کنی.",
+                "اطلاعات قبلی پروفایل حفظ شد. فایل/لینک در صف باقی ماند تا بتوانی دوباره تلاش کنی.\n"
+                "پس از رفع مشکل، دکمهٔ تلاش دوباره را بزن.",
+                {"inline_keyboard": [[{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}]]},
             )
-            self._cleanup_upload_file(pending_path)
             return
         except Exception as exc:
             log.exception("Profile import failed")
@@ -1051,9 +1051,9 @@ class BotService:
             await self.send(
                 chat_id,
                 f"⚠️ تحلیل پروفایل انجام نشد: {escape(str(exc))}\n"
-                "اطلاعات فعلی حفظ شد؛ با /profile دوباره تلاش کن یا دستی وارد کن.",
+                "اطلاعات فعلی حفظ شد و فایل/لینک در صف باقی ماند. پس از رفع مشکل دوباره تلاش کن.",
+                {"inline_keyboard": [[{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}]]},
             )
-            self._cleanup_upload_file(pending_path)
             return
 
         if result is None:
@@ -2554,18 +2554,23 @@ class BotService:
         self.store.set("admin.pending_broadcast", text)
 
     async def _cmd_profile(self, chat_id: str) -> None:
-        """A failed import keeps its queue: offer the retry before asking again."""
+        """Resume a failed per-user import before starting a new profile flow."""
+        from .per_user import get_user
         from .profile_import import pending_import
 
-        pending = pending_import(self.store)
-        error = str(self.store.get("profile.import_error") or "")
+        pending = pending_import(self.store, chat_id=chat_id) or pending_import(self.store)
+        error = str(
+            get_user(self.store, chat_id, "profile.import_error")
+            or self.store.get("profile.import_error")
+            or ""
+        )
         if pending and error:
             kind = "فایل PDF" if pending["type"] == "file" else "همان لینک"
             await self.send(
                 chat_id,
                 "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\n"
                 f"<pre>{escape(error[:400])}</pre>\n"
-                f"{kind} هنوز ذخیره است — می‌توانم بدون اینکه دوباره بفرستی، از نو پردازشش کنم.",
+                f"{kind} هنوز نگه داشته شده است؛ می‌توانی بدون ارسال دوباره، تلاش کنی.",
                 {
                     "inline_keyboard": [
                         [{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}],
@@ -2574,13 +2579,13 @@ class BotService:
                 },
             )
             return
-        await self._start_flow(chat_id, "profile", profile_questions(self.store))
+        await self._start_profile_onboarding(chat_id)
 
     async def _retry_profile_import(self, chat_id: str) -> None:
         from .deps import ensure, has
         from .profile_import import pending_import
 
-        if pending_import(self.store) is None:
+        if pending_import(self.store, chat_id=chat_id) is None and pending_import(self.store) is None:
             await self.send(
                 chat_id,
                 "چیزی در صف نیست (فایل/لینک قبلی پاک شده).\n/profile را بزن و از نو بفرست.",

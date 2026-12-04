@@ -65,7 +65,6 @@ def test_store_versions_stats_rollback_and_cap(tmp_path):
     assert store.sites() == ["ponisha"]
 
 
-
 def test_site_metadata_round_trips_without_touching_path_versions(tmp_path):
     store = PlaybookStore(tmp_path, suffix=".login")
     assert store.metadata("ponisha") == {}
@@ -88,9 +87,7 @@ def test_route_claim_is_exclusive_and_manual_only_disables_automatic_replay(tmp_
     assert manager.mark_relearning("ponisha", owner_id="first", reason="initial")
     assert not manager.mark_relearning("ponisha", owner_id="second", reason="race")
     assert manager.state("ponisha")["relogin_owner"] == "first"
-    manager.mark_manual_only(
-        "ponisha", reason="external_identity_provider", owner_id="first"
-    )
+    manager.mark_manual_only("ponisha", reason="external_identity_provider", owner_id="first")
     assert manager.state("ponisha")["login_state"] == "manual_only"
     assert manager.is_available("ponisha")
     assert manager.stored("ponisha") is None
@@ -117,17 +114,21 @@ def test_first_custom_site_login_reuses_registration_analysis_as_inactive_seed(t
                     "id": "sms",
                     "label": "ورود پیامکی",
                     "description": "شماره موبایل و کد پیامکی",
-                    "phases": [{
-                        "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
-                        "submit_selector": "#send",
-                    }],
+                    "phases": [
+                        {
+                            "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                            "submit_selector": "#send",
+                        }
+                    ],
                     "expects_more": True,
                 }
             ],
-            "phases": [{
-                "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
-                "submit_selector": "#send",
-            }],
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                    "submit_selector": "#send",
+                }
+            ],
         },
         site=site,
     )
@@ -150,16 +151,18 @@ def test_first_custom_site_login_reuses_registration_analysis_as_inactive_seed(t
 
     class Registry:
         def get(self, site_id):
-            return {
-                "site_id": site_id,
-                "status": "approved",
-                "analysis": analysis.model_dump(mode="json"),
-            } if site_id == site else None
+            return (
+                {
+                    "site_id": site_id,
+                    "status": "approved",
+                    "analysis": analysis.model_dump(mode="json"),
+                }
+                if site_id == site
+                else None
+            )
 
     monkeypatch.setattr(registry_module, "get_site_registry", lambda: Registry())
-    manager = LoginPathManager(
-        PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
-    )
+    manager = LoginPathManager(PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path))
     assert manager.mark_relearning(site, owner_id="777", reason="initial_login_learning")
     session, version = manager.new_session(
         site=site,
@@ -212,7 +215,10 @@ def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
         learned_live = False
 
     manager.record(
-        "ponisha", version, S(), LoginOutcome("bad_login", message="wrong password"),
+        "ponisha",
+        version,
+        S(),
+        LoginOutcome("bad_login", message="wrong password"),
         owner_id="777",
     )
     assert manager.store.active("ponisha") is None
@@ -229,9 +235,7 @@ def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
     assert reused_version == version and session.path.fingerprint() == parsed.fingerprint()
 
     # Only the browser's proven success promotes that draft to the shared active path.
-    manager.record(
-        "ponisha", version, S(), LoginOutcome("ok", path=parsed), owner_id="777"
-    )
+    manager.record("ponisha", version, S(), LoginOutcome("ok", path=parsed), owner_id="777")
     assert manager.store.active("ponisha")[0] == version
     assert manager.is_available("ponisha")
     assert manager.state("ponisha")["login_state"] == "ready"

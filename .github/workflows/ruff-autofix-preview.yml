@@ -48,6 +48,10 @@ jobs:
               raise SystemExit(f"{path}: expected one final import marker, found {len(markers)}")
           insert_at = markers[0] + 1
           lines[insert_at:insert_at] = ["", *helper, ""]
+          for i, line in enumerate(lines[:-1]):
+              if line.strip() == "except ValueError:" and "پاسخ نامعتبر تلگرام" in lines[i + 1]:
+                  lines[i] = line.replace("except ValueError:", "except ValueError as exc:")
+                  lines[i + 1] = lines[i + 1] + " from exc"
           write_lines(path, lines)
 
           # Imports from other modules belong with imports, before the context manager.
@@ -133,6 +137,7 @@ jobs:
           python -m py_compile src/bidpilot/bot.py src/bidpilot/per_user.py src/bidpilot/obs.py
       - name: Format and verify
         run: |
+          ruff check --fix src tests
           ruff format src tests
           ruff check src tests
           ruff format --check src tests

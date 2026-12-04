@@ -56,8 +56,9 @@ class LoginInput(BaseModel):
 
     @model_validator(mode="after")
     def _secret_kinds(self) -> LoginInput:
-        if self.kind in ("password", "otp"):
-            self.secret = True
+        # All login parameters (including phone/email/user identifiers) are
+        # private user data; delete their Telegram messages after processing.
+        self.secret = True
         return self
 
 

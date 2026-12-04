@@ -71,6 +71,23 @@ class LoginPathManager:
         metadata = self.store.metadata(site)
         return self.store.get_version(site, metadata.get("pending_version"))
 
+    def registered_profile(self, site: str) -> LoginPath | None:
+        """Return the inactive login analysis created during custom-site registration."""
+        try:
+            from ..site_registry import SiteAnalysis, get_site_registry
+
+            record = get_site_registry().get(site)
+            if not record or record.get("status") != "approved":
+                return None
+            analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
+            profile = analysis.login_profile
+            if profile is None or profile.site != site:
+                return None
+            return profile
+        except Exception as exc:  # noqa: BLE001 - absence of a seed falls back to live analysis
+            log.info("[LOGIN_PATH] registered seed unavailable site=%s error=%s", site, type(exc).__name__)
+            return None
+
     def save_pending(self, site: str, path: LoginPath, *, owner_id: str) -> int:
         """Save the first AI analysis provisionally; keep it inactive until a real login succeeds."""
         version = self.store.save_provisional(site, path, owner_id=owner_id)
@@ -160,6 +177,16 @@ class LoginPathManager:
         pending = self.pending(site) if not force_learn else None
         if pending is not None and state.get("login_state") in {"paused", "relearning", "unlearned"}:
             selected = pending
+        elif (
+            force_learn
+            and state.get("login_state") == "relearning"
+            and state.get("login_state_reason") == "initial_login_learning"
+            and self.store.active(site) is None
+        ):
+            # Custom-site registration already discovered the public login methods.
+            # Use that route as an inactive seed; the first real user must still prove it.
+            seed = self.registered_profile(site)
+            selected = (None, seed) if seed is not None else None
         else:
             selected = None if force_learn else self.stored(site)
         path = selected[1] if selected else None

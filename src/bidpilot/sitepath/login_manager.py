@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -27,13 +28,31 @@ class LoginPathManager:
         metadata = self.store.metadata(site)
         active = self.store.active(site)
         status = str(metadata.get("login_state") or ("ready" if active else "unlearned"))
+        if active is None and status == "ready":
+            status = "unlearned"
+        if status == "relearning":
+            started_raw = str(metadata.get("relogin_started_at") or "")
+            try:
+                started = datetime.fromisoformat(started_raw)
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - started > timedelta(minutes=10):
+                    # Recover abandoned learning sessions; the next user may claim the analysis.
+                    status = "paused"
+            except ValueError:
+                status = "paused"
         if active is not None and status == "ready":
             stats = self.store.stats(site, active[0])
             if int(stats.get("streak", 0)) >= RELEARN_AFTER:
                 # Repeated structural mismatches pause the shared route even when
                 # the daily re-analysis quota has been reached.
                 status = "paused"
-        return {**metadata, "login_state": status, "has_path": active is not None}
+        return {
+            **metadata,
+            "login_state": status,
+            "relogin_owner": "" if status == "paused" else str(metadata.get("relogin_owner") or ""),
+            "has_path": active is not None,
+        }
 
     def is_available(self, site: str) -> bool:
         state = self.state(site)
@@ -48,6 +67,7 @@ class LoginPathManager:
             site,
             login_state="relearning",
             relogin_owner=str(owner_id),
+            relogin_started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             login_state_reason=str(reason)[:160],
         )
 
@@ -56,6 +76,7 @@ class LoginPathManager:
             site,
             login_state="paused",
             relogin_owner="",
+            relogin_started_at="",
             login_state_reason=str(reason)[:160],
         )
 
@@ -64,6 +85,7 @@ class LoginPathManager:
             site,
             login_state="ready",
             relogin_owner="",
+            relogin_started_at="",
             login_state_reason="",
             validated_version=version,
         )

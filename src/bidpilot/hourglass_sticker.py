@@ -5,7 +5,6 @@ from __future__ import annotations
 from base64 import b64decode
 
 STICKER_WEBP = b64decode(
-    (
         "UklGRu4lAABXRUJQVlA4WAoAAAAQAAAA/wAA/wAAQUxQSK4VAAABD8egbSRH7+zzJ90bgIjIxTdFzgeTY8RAY1tNQnaNQzJ+"
         "zHAQSW7Y/B1/1pUsqSEQEROQT5IwoxVQYEBtVb9tkiEjMkZUQJO4Udov5CctZBOxz6LxNSuSLkuPOYKLBLJdoZ6QqBeK6kn9"
         "iaRBdYWmXkmggRXJI8yA3CLDhfnoWhZ9y4tNNsE25G/9b/tvttq2bSNJU7f7rDVRt0EP2z6OE7sP27Zt27Zt29ptzWbk+68k"
@@ -141,7 +140,6 @@ STICKER_WEBP = b64decode(
         "1WEfRV0taNL+WzS0/pxanREQ+GBr9CVri7gwxnZOblxTa1BTZgHcnapBNxGQxC3vlyVD3rZhCK3RL9tYV+E9b9cuzhqscz8x"
         "H2uuRlEiOMWxfK8V/ng58hY5ICT/iH2c9UDSE21yS8qKdXbImP+3e77SFkYp+/LksZCr/LW+bHh49ZpUGRjsqeXDkJ4VQKNq"
         "jGpXfTmao/cGKj76wP4ZcXixqUADa0uITeKekjpxqbIfeHx3gyU2NRmKeRfrjnxeBiTLo7+XFKkcCohW8Y4IfbVanN2AAA=="
-    )
 )
 
 __all__ = ["STICKER_WEBP"]

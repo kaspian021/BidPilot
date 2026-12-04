@@ -338,6 +338,9 @@ def test_login_success_requires_real_authenticated_page_evidence():
     async def go():
         session = LoginSession(site="fake", base_url="https://fake.test", path=path)
         session._page = Page()
+        session._context = type(
+            "Context", (), {"cookies": lambda self: _async_cookies([])}
+        )()
         assert not await session._logged_in(5.0)
         session._page = type(
             "AuthenticatedPage",

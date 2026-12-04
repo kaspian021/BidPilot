@@ -78,6 +78,8 @@ async def test_manual_site_cookie_is_deleted_from_telegram_before_persistence(tm
     assert ("777", 4242) in api.deleted
     assert get_user(store, "777", "credentials.ponisha.cookie") == "sessionid=private-cookie-value"
     assert "private-cookie-value" not in " ".join(text for _, text, _ in api.sent)
+    # Per-user credential paths are encrypted at rest, even for manually supplied cookies.
+    assert "private-cookie-value" not in store.path.read_text(encoding="utf-8")
 
 
 async def test_first_chat_claims_ownership_and_setup_starts(tmp_path, monkeypatch):

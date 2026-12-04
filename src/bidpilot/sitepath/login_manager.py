@@ -22,8 +22,47 @@ class LoginPathManager:
     def __init__(self, store: PlaybookStore | None = None) -> None:
         self.store = store or PlaybookStore(Path("data/sitepaths"), suffix=".login", parser=parse_login_path)
 
+    def state(self, site: str) -> dict[str, Any]:
+        """Operational state shared by every user of this marketplace."""
+        metadata = self.store.metadata(site)
+        active = self.store.active(site)
+        status = str(metadata.get("login_state") or ("ready" if active else "unlearned"))
+        return {**metadata, "login_state": status, "has_path": active is not None}
+
+    def is_available(self, site: str) -> bool:
+        state = self.state(site)
+        return bool(state["has_path"] and state["login_state"] == "ready")
+
+    def mark_relearning(self, site: str, *, owner_id: str, reason: str = "path_mismatch") -> None:
+        self.store.update_metadata(
+            site,
+            login_state="relearning",
+            relogin_owner=str(owner_id),
+            login_state_reason=str(reason)[:160],
+        )
+
+    def mark_paused(self, site: str, *, reason: str) -> None:
+        self.store.update_metadata(
+            site,
+            login_state="paused",
+            relogin_owner="",
+            login_state_reason=str(reason)[:160],
+        )
+
+    def mark_ready(self, site: str, *, version: int | None = None) -> None:
+        self.store.update_metadata(
+            site,
+            login_state="ready",
+            relogin_owner="",
+            login_state_reason="",
+            validated_version=version,
+        )
+
     def stored(self, site: str) -> tuple[int, LoginPath] | None:
-        """The shared path, unless it keeps failing and a re-learn is allowed."""
+        """The shared path, unless it is globally paused or needs a refresh."""
+        state = self.state(site)
+        if state["login_state"] in {"paused", "relearning"}:
+            return None
         active = self.store.active(site)
         if active is None:
             return None
@@ -42,9 +81,10 @@ class LoginPathManager:
         llm: Any | None,
         user_agent: str = "",
         hint: str = "",
+        force_learn: bool = False,
     ) -> tuple[LoginSession, int | None]:
-        """(session, stored_version). With a stored path the LLM is not needed at all."""
-        active = self.stored(site)
+        """(session, stored_version); force_learn bypasses the shared path after drift."""
+        active = None if force_learn else self.stored(site)
         path = active[1] if active else None
         if path is not None:
             login_url = urljoin(base_url, path.login_path)
@@ -72,9 +112,12 @@ class LoginPathManager:
                     site, outcome.path.model_copy(update={"origin": "relearned" if relearn else "learned"})
                 )
                 self.store.record(site, new, True)
+                self.store.record(site, new, True)
+                self.mark_ready(site, version=new)
                 obs.event("login_path_saved", site=site, version=new, method=outcome.path.method)
             else:
                 self.store.record(site, version, True)
+                self.mark_ready(site, version=version)
         elif outcome.status == "structural" and version is not None:
             streak = self.store.record(site, version, False)
             obs.event("login_path_broken", site=site, version=version, streak=streak)

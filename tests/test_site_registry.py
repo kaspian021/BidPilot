@@ -13,6 +13,7 @@ from bidpilot.site_registry import (
     _fetch_public_html,
     _validate_bid_form,
     derive_public_trust_report,
+    select_site_discovery_paths,
     reset_site_registry_cache,
     validate_site_url,
 )
@@ -42,6 +43,29 @@ def good_analysis(**overrides):
     }
     data.update(overrides)
     return SiteAnalysis.model_validate(data)
+
+
+def test_custom_site_evidence_budget_reserves_space_for_trust_and_login_pages():
+    links = [
+        (f"/projects/{i}", f"Project {i}") for i in range(10)
+    ] + [
+        ("/login", "ورود"),
+        ("/about-us", "About us"),
+        ("/contact", "تماس با ما"),
+        ("/terms", "Terms and Conditions"),
+        ("/privacy", "Privacy Policy"),
+        ("/payments", "Payment and Refund"),
+        ("/complaints", "Dispute and Complaint"),
+    ]
+    selected = select_site_discovery_paths(links, limit=8)
+
+    assert len(selected) == 8
+    assert len([path for path in selected if path.startswith("/projects/")]) == 2
+    assert "/login" in selected
+    assert sum(
+        path in selected
+        for path in ("/about-us", "/contact", "/terms", "/privacy", "/payments", "/complaints")
+    ) == 5
 
 
 def test_public_trust_screening_reports_only_fetched_transparency_pages():

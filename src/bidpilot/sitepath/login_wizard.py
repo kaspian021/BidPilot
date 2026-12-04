@@ -307,8 +307,8 @@ class LoginWizard:
                 await self.send(f"ℹ️ {escape(outcome.user_note)}")
             if any(item.secret for item in self.inputs):
                 await self.send(
-                    "🔒 رمز و کد فقط برای همین ورود استفاده می‌شوند؛ پیام ورودی محرمانه حذف می‌شود "
-                    "و مقدار آن وارد مسیر مشترک سایت نخواهد شد."
+                    "🔒 اطلاعات ورود فقط در حافظهٔ همین نشست مرورگر مصرف می‌شوند؛ "
+                    "پیام ورودی پس از دریافت پاک می‌شود و مقدار آن وارد مسیر مشترک سایت نمی‌شود."
                 )
             await self._ask_next()
             return None

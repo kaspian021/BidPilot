@@ -16,6 +16,7 @@ from bidpilot.models import Budget, Project, Proposal, SubmissionResult, Submiss
 from bidpilot.sources.base import SourceError
 from bidpilot.sources.parscoders.adapter import ParscodersSource
 
+
 @pytest.fixture(autouse=True)
 def _allow_adapter_contract_tests_to_reach_the_http_form(monkeypatch):
     """These tests cover the adapter's HTTP/form contract, not the login-path gate."""

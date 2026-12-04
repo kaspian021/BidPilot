@@ -224,7 +224,11 @@ class SiteAnalysis(BaseModel):
         result = []
         for value in values:
             value = re.sub(r"\s+", " ", str(value)).strip()
-            if len(value) >= 10 and len(value) <= 80 and not re.search(r"(password|cookie|token)\s*[=:]", value, re.I):
+            if (
+                len(value) >= 10
+                and len(value) <= 80
+                and not re.search(r"(password|cookie|token)\\s*[=:]", value, re.I)
+            ):
                 result.append(value)
         return result
 

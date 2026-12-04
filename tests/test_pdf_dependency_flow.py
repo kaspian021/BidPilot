@@ -112,7 +112,7 @@ def test_failed_install_shows_a_command_that_works_in_this_venv(tmp_path, monkey
 
     assert ok is False
     assert sys.executable in api.last_text
-    assert store.get("profile.import_error")
+    assert store.get("users.777.profile.import_error")
     assert "ورود دستی" in api.last_text
 
 

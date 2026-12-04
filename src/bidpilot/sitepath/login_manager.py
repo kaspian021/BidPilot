@@ -56,6 +56,10 @@ class LoginPathManager:
 
     def is_available(self, site: str) -> bool:
         state = self.state(site)
+        if state["login_state"] == "manual_only":
+            # The site requires CAPTCHA or an external identity provider. A user's
+            # own manually issued session may be used, but no shared auto-login path.
+            return True
         return bool(
             state["has_path"]
             and state["login_state"] == "ready"
@@ -78,6 +82,24 @@ class LoginPathManager:
         return self.store.claim_metadata(
             site,
             owner_id=owner_id,
+            login_state_reason=str(reason)[:160],
+        )
+
+    def mark_manual_only(
+        self, site: str, *, reason: str, owner_id: str | None = None
+    ) -> None:
+        """Disable shared automation and require each user to authenticate manually."""
+        metadata = self.store.metadata(site)
+        current_owner = str(metadata.get("relogin_owner") or "")
+        if owner_id is not None and current_owner and current_owner != str(owner_id):
+            return
+        self.store.update_metadata(
+            site,
+            login_state="manual_only",
+            relogin_owner="",
+            relogin_started_at="",
+            pending_version=None,
+            pending_owner="",
             login_state_reason=str(reason)[:160],
         )
 
@@ -111,7 +133,7 @@ class LoginPathManager:
     def stored(self, site: str) -> tuple[int, LoginPath] | None:
         """The shared path, unless it is globally paused or needs a refresh."""
         state = self.state(site)
-        if state["login_state"] in {"paused", "relearning"}:
+        if state["login_state"] in {"paused", "relearning", "manual_only"}:
             return None
         active = self.store.active(site)
         if active is None:

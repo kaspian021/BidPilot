@@ -84,6 +84,107 @@ class PlaybookStore:
             self._save(site, data)
             return dict(metadata)
 
+    def claim_metadata(
+        self, site: str, *, owner_id: str, lease_minutes: int = 10, **values: Any
+    ) -> bool:
+        """Claim a shared site operation without stealing another live user's lease."""
+        with _lock:
+            data = self._load(site)
+            metadata = data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+            now = datetime.now(timezone.utc)
+            if str(metadata.get("login_state") or "") == "relearning":
+                owner = str(metadata.get("relogin_owner") or "")
+                started_raw = str(metadata.get("relogin_started_at") or "")
+                expired = True
+                try:
+                    started = datetime.fromisoformat(started_raw)
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=timezone.utc)
+                    expired = now - started > timedelta(minutes=lease_minutes)
+                except ValueError:
+                    expired = True
+                if owner and owner != str(owner_id) and not expired:
+                    return False
+            metadata.update(values)
+            metadata["login_state"] = "relearning"
+            metadata["relogin_owner"] = str(owner_id)
+            metadata["relogin_started_at"] = now.isoformat(timespec="seconds")
+            data["metadata"] = metadata
+            self._save(site, data)
+            return True
+
+    def save_provisional(
+        self, site: str, playbook: Any, *, owner_id: str, lease_minutes: int = 10
+    ) -> int | None:
+        """Atomically save an inactive login path under the exclusive validation lease."""
+        with _lock:
+            data = self._load(site)
+            metadata = data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+            now = datetime.now(timezone.utc)
+            if str(metadata.get("login_state") or "") == "relearning":
+                owner = str(metadata.get("relogin_owner") or "")
+                started_raw = str(metadata.get("relogin_started_at") or "")
+                expired = True
+                try:
+                    started = datetime.fromisoformat(started_raw)
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=timezone.utc)
+                    expired = now - started > timedelta(minutes=lease_minutes)
+                except ValueError:
+                    expired = True
+                if owner and owner != str(owner_id) and not expired:
+                    return None
+            pending = self._entry(data, metadata.get("pending_version"))
+            if pending:
+                try:
+                    existing = self._parse(pending["playbook"], site=site)
+                except (PlaybookError, KeyError, TypeError, ValueError):
+                    existing = None
+            else:
+                existing = None
+            if existing is not None and existing.fingerprint() == playbook.fingerprint():
+                version = int(pending["version"])
+            else:
+                next_version = max((int(e.get("version", 0)) for e in data["versions"]), default=0) + 1
+                data["versions"].append(
+                    {
+                        "version": next_version,
+                        "playbook": json.loads(playbook.model_dump_json()),
+                        "fingerprint": playbook.fingerprint(),
+                        "stats": {"ok": 0, "fail": 0, "streak": 0, "last_ok": None, "last_fail": None},
+                        "previous": data.get("active"),
+                    }
+                )
+                version = next_version
+            keep = {data.get("active"), version}
+            active_entry = self._entry(data, data.get("active"))
+            if active_entry and active_entry.get("previous") is not None:
+                keep.add(active_entry["previous"])
+            ordered = sorted(data["versions"], key=lambda e: e["version"])
+            while len(ordered) > _KEEP_VERSIONS:
+                victim = next((e for e in ordered if e["version"] not in keep), None)
+                if victim is None:
+                    break
+                ordered.remove(victim)
+            data["versions"] = ordered
+            metadata.update(
+                {
+                    "login_state": "relearning",
+                    "relogin_owner": str(owner_id),
+                    "relogin_started_at": now.isoformat(timespec="seconds"),
+                    "pending_version": version,
+                    "pending_owner": str(owner_id),
+                    "login_state_reason": "awaiting_first_proven_login",
+                }
+            )
+            data["metadata"] = metadata
+            self._save(site, data)
+            return version
+
     def get_version(self, site: str, version: int | None) -> tuple[int, Any] | None:
         """Load a validated historical or provisional path without making it active."""
         if version is None:

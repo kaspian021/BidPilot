@@ -229,7 +229,9 @@ class LoginWizard:
                 return await self._handle(fresh)
             if hasattr(self.manager, "mark_paused"):
                 self.manager.mark_paused(
-                    self.site, reason=f"relearn_failed:{fresh.status}"
+                    self.site,
+                    reason=f"relearn_failed:{fresh.status}",
+                    owner_id=self.requester_id,
                 )
             await self.send(
                 f"❌ تحلیل دوبارهٔ مسیر ورود «{escape(self.label)}» کامل نشد. "

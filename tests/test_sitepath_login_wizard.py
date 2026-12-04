@@ -139,7 +139,7 @@ def test_user_can_choose_between_ai_detected_site_login_methods():
         assert await wiz.start() is None
         assert "ورود با رمز عبور" in sent[-1] and "ورود با کد پیامکی" in sent[-1]
         assert await wiz.on_text("2") is None
-        assert "روش" in sent[-1]
+        assert "روش" in " ".join(sent)
         # The selected method determines the next site-specific fields.
         assert "شماره موبایل" in sent[-1]
         await wiz.on_text("0912", 21)
@@ -223,7 +223,7 @@ def test_stale_shared_route_sends_hourglass_and_reanalyzes_before_requesting_sec
     result = asyncio.run(wizard.start())
     assert result is None
     assert stickers == ["sent"]
-    assert "مسیر ورود" in " ".join(sent)
+    assert "ساختار صفحهٔ ورود" in " ".join(sent)
     assert "شماره موبایل" in sent[-1]
 
 

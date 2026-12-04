@@ -121,6 +121,24 @@ class HtmlMarketSource(Source):
         if not isinstance(defaults, dict):
             defaults = load_yaml_settings(self.config_file)
         merged = merge_settings(defaults, settings or {})
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            # User/source overrides must not be able to unlock or rewrite the
+            # administrator-controlled custom-marketplace submission path.
+            trusted_bid = dict(defaults.get("bid") or {})
+            effective_bid = dict(merged.get("bid") or {})
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    effective_bid[key] = trusted_bid[key]
+                else:
+                    effective_bid.pop(key, None)
+            merged["bid"] = effective_bid
         if not merged.get("base_url") and self.default_base_url:
             merged["base_url"] = self.default_base_url
         super().__init__(merged, config, secrets, client)
@@ -974,6 +992,15 @@ class HtmlMarketSource(Source):
     ) -> SubmissionResult:
         """Built-in flow, the shared AI-learned site path, and self-healing between them."""
         bid_cfg = self.settings.get("bid") or {}
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
+            if trusted_bid.get("enabled") is not True:
+                reason = str(trusted_bid.get("disabled_reason") or "").strip()
+                detail = f" جزئیات بررسی: {reason}" if reason else ""
+                return self.fail(
+                    "ارسال پیشنهاد برای این سایت با مجوز مدیر فعال نشده است؛ سایت فقط برای مشاهده فعال است."
+                    + detail
+                )
         if bid_cfg.get("enabled") is False:
             reason = str(bid_cfg.get("disabled_reason") or "").strip()
             detail = f" جزئیات بررسی: {reason}" if reason else ""

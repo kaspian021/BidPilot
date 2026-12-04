@@ -225,23 +225,19 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     await service.handle_update(message(777, "/start"))
 
-    # the login check after setup must not hit the network in a unit test
-    from bidpilot import bot as bot_module
-    from bidpilot.sitecheck import SiteCheck
+    # Setup must hand off to the selected site's AI login flow, not a universal credential form.
+    started = []
 
-    async def fake_check(*args, **kwargs):
-        return SiteCheck("parscoders", "پارس‌کدرز", True, "وارد حساب شدیم ✅", projects=3)
+    async def fake_start(chat_id, site):
+        started.append((chat_id, site))
 
-    monkeypatch.setattr(bot_module, "check_site", fake_check)
+    monkeypatch.setattr(service, "_start_smart_login", fake_start)
 
     answers = [
         TOKEN,  # telegram bot token
         "1",  # provider: Groq (first free preset)
         "gsk-free-key",  # API key
         "parscoders",  # explicit marketplace id; dynamic registry order is not stable
-        "credentials",  # username + password
-        "ali",  # username
-        "secret-pass",  # password
         "manual",  # profile source: the old manual questions
         "علی",  # first name
         "علی رضایی",  # full name
@@ -267,7 +263,6 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
     assert store.get("llm.provider") == "groq"
     assert store.get("llm.api_key") == "gsk-free-key"
     assert store.get("marketplace.name") == "parscoders"
-    assert store.get("credentials.parscoders.username") == "ali"
     assert store.get("profile.full_name") == "علی رضایی"
     assert store.get("proposal.tone") == TONE_CHOICES[1].value
     assert store.get("proposal.style_instructions") == "روی تحویل مرحله‌ای تأکید کن"
@@ -276,9 +271,10 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
     assert store.get("pricing.ratio") == 0.6
     assert store.get("runtime.submit_mode") == "dry_run"
     assert any("تنظیمات ذخیره شد" in text for _, text, _ in api.sent)
-    # after setup the bot proves the login and offers the start button
-    assert any("وارد حساب" in text for _, text, _ in api.sent)
-    assert "شروع فعالیت" in str(api.sent[-1][2])  # the start button is attached
+    # Initial setup hands off to the selected marketplace's own login analyser.
+    assert started == [("777", "parscoders")]
+    assert store.get("credentials.parscoders.username") is None
+    assert store.get("credentials.parscoders.password") is None
 
 
 def ready_store(store: SettingsStore) -> None:
@@ -634,8 +630,9 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
 
     called = []
 
-    async def fake_post_setup(chat_id):
+    async def fake_post_setup(chat_id, *, site=None):
         called.append(chat_id)
+        assert site == "ponisha"
         return True
 
     monkeypatch.setattr("bidpilot.profile_import._provider_for_user", no_provider)

@@ -301,6 +301,77 @@ def test_ai_discovery_offers_multiple_login_methods_and_saves_the_used_one():
 
 
 
+def test_login_form_safety_rejects_get_external_action_and_unbound_inputs():
+    from bidpilot.sitepath.login_schema import LoginPhase
+
+    class Locator:
+        def __init__(self, details):
+            self.details = details
+            self.first = self
+
+        async def evaluate(self, _script, _selectors):
+            return self.details
+
+    class Page:
+        def __init__(self, details):
+            self.details = details
+
+        def locator(self, _selector):
+            return Locator(self.details)
+
+    phase = LoginPhase(
+        inputs=[
+            {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
+            {"kind": "password", "label": "رمز عبور", "selector": "#password"},
+        ],
+        submit_selector="#submit",
+    )
+
+    async def go():
+        session = LoginSession(site="fake", base_url="https://fake.test", path=None)
+        session._page = Page(
+            {
+                "action": "https://fake.test/login",
+                "method": "post",
+                "target": "_self",
+                "inputsSameForm": True,
+            }
+        )
+        assert await session._phase_safety_error(phase) == ""
+
+        session._page = Page(
+            {
+                "action": "https://identity-provider.test/collect",
+                "method": "post",
+                "target": "_self",
+                "inputsSameForm": True,
+            }
+        )
+        assert "دامنه" in await session._phase_safety_error(phase)
+
+        session._page = Page(
+            {
+                "action": "https://fake.test/login",
+                "method": "get",
+                "target": "_self",
+                "inputsSameForm": True,
+            }
+        )
+        assert "POST" in await session._phase_safety_error(phase)
+
+        session._page = Page(
+            {
+                "action": "https://fake.test/login",
+                "method": "post",
+                "target": "_self",
+                "inputsSameForm": False,
+            }
+        )
+        assert "متعلق به یک فرم" in await session._phase_safety_error(phase)
+
+    run(go())
+
+
 def test_login_success_requires_real_authenticated_page_evidence():
     from bidpilot.sitepath.login_runner import _cookie_matches
 

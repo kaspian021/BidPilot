@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import Path
 
 import pytest
 
@@ -127,3 +128,24 @@ def test_turning_logging_off_removes_diagnostics_but_keeps_real_data(tmp_path, m
     assert not any(getattr(h, "_bidpilot_events", False) for h in logging.getLogger().handlers)
     obs.event("after_off")
     assert not (tmp_path / "data/logs/events.jsonl").exists()
+
+
+def test_purge_removes_everything_diagnostic_and_keeps_site_data(tmp_path, monkeypatch):
+    from bidpilot import logging_utils as lu
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(lu, "LOG_DIR", Path("data/logs"))
+    monkeypatch.setattr(lu, "DEBUG_DIR", Path("data/browser_debug"))
+    monkeypatch.setattr(lu, "LEGACY_LOG_FILE", Path("data/bidpilot.log"))
+    for rel in ("data/logs/bidpilot.log", "data/logs/bidpilot.log.2", "data/logs/events.jsonl.1",
+                "data/logs/digest.md", "data/logs/odd.txt", "data/browser_debug/x.png",
+                "data/browser_debug/y.html", "data/browser_debug/z.bin", "data/debug/inspect.html",
+                "data/bidpilot.log"):
+        f = Path(rel); f.parent.mkdir(parents=True, exist_ok=True); f.write_text("x")
+    keep = [Path("data/sitepaths/ponisha.json"), Path("data/bidpilot.sqlite3")]
+    for f in keep:
+        f.parent.mkdir(parents=True, exist_ok=True); f.write_text("keep")
+    out = lu.purge_diagnostics()
+    assert out == {"removed": 10, "locked": 0} and lu.LAST_PURGE == out
+    assert not Path("data/logs").exists() and not Path("data/browser_debug").exists()
+    assert all(f.exists() for f in keep)

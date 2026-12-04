@@ -13,6 +13,7 @@ File: ``data/logs/bidpilot.log`` with rotation (5 MB x 5 = 30 MB max).
 from __future__ import annotations
 
 import logging
+import time
 import os
 import re
 from datetime import datetime, timezone
@@ -209,11 +210,6 @@ def setup_file_logging(
 
         obs.enable_events(False)
         purge_diagnostics()
-        try:
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
-            os.chmod(LOG_DIR, 0o700)
-        except Exception:
-            pass
         return
 
     # Enabled — create handler
@@ -332,29 +328,77 @@ def tail_logs(n: int = 50, level: str | None = None, grep: str | None = None) ->
 DEBUG_DIR = Path("data/browser_debug")
 
 
-def purge_diagnostics() -> dict[str, int]:
-    """Delete log/diagnostic *files only* (never the database, settings or vault)."""
-    removed = {"logs": 0, "debug": 0}
-    targets = [p for pattern in ("bidpilot.log*", "events.jsonl*", "digest.md") for p in LOG_DIR.glob(pattern)]
-    targets += list(LEGACY_LOG_FILE.parent.glob(LEGACY_LOG_FILE.name + "*"))
-    for p in targets:
+LAST_PURGE: dict[str, int] = {"removed": 0, "locked": 0}
+_DIAGNOSTIC_DIRS = (Path("data/debug"),)
+
+
+def _release_log_handlers() -> None:
+    """Close every file handler writing under the log/debug dirs (Windows cannot delete open files)."""
+    roots = [LOG_DIR.resolve(), DEBUG_DIR.resolve()]
+    loggers = [logging.getLogger()] + [lg for lg in logging.root.manager.loggerDict.values() if isinstance(lg, logging.Logger)]
+    for lg in loggers:
+        for h in list(lg.handlers):
+            target = getattr(h, "baseFilename", None)
+            if not target:
+                continue
+            try:
+                inside = any(r == Path(target).resolve().parent or r in Path(target).resolve().parents for r in roots)
+            except OSError:
+                inside = False
+            if inside or getattr(h, "_bidpilot_file", False) or getattr(h, "_bidpilot_events", False):
+                try:
+                    lg.removeHandler(h)
+                    h.close()
+                except Exception:
+                    pass
+
+
+def _remove_file(path: Path) -> bool:
+    """Delete ``path``; if the OS keeps it locked, empty it and retry. True when it is gone."""
+    for attempt in range(3):
         try:
-            p.unlink()
-            removed["logs"] += 1
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt == 0:
+                try:
+                    path.write_bytes(b"")  # at least drop the content
+                except OSError:
+                    pass
+            time.sleep(0.05)
+    return False
+
+
+def purge_diagnostics() -> dict[str, int]:
+    """Delete log/diagnostic *files only* (never the database, settings, vault or site paths).
+
+    Everything inside ``data/logs`` and ``data/browser_debug`` (and ``data/debug``) goes — text log,
+    rotated copies, events.jsonl, digest — plus the legacy ``data/bidpilot.log*``. Returns
+    ``{"removed": n, "locked": m}``; the same numbers are kept in :data:`LAST_PURGE`.
+    """
+    _release_log_handlers()
+    removed = locked = 0
+    targets: list[Path] = []
+    for folder in (LOG_DIR, DEBUG_DIR, *_DIAGNOSTIC_DIRS):
+        if folder.exists():
+            targets += [p for p in folder.rglob("*") if p.is_file()]
+    targets += [p for p in LEGACY_LOG_FILE.parent.glob(LEGACY_LOG_FILE.name + "*") if p.is_file()]
+    for p in targets:
+        if _remove_file(p):
+            removed += 1
+        else:
+            locked += 1
+    for folder in (LOG_DIR, DEBUG_DIR, *_DIAGNOSTIC_DIRS):
+        try:
+            for sub in sorted((d for d in folder.rglob("*") if d.is_dir()), reverse=True):
+                sub.rmdir()
+            folder.rmdir()  # only succeeds when empty
         except OSError:
             pass
-    for ext in ("*.png", "*.html"):
-        for p in DEBUG_DIR.glob(ext):
-            try:
-                p.unlink()
-                removed["debug"] += 1
-            except OSError:
-                pass
-    try:
-        DEBUG_DIR.rmdir()  # only succeeds when empty
-    except OSError:
-        pass
-    return removed
+    LAST_PURGE.update(removed=removed, locked=locked)
+    return dict(LAST_PURGE)
 
 
 def clear_logs(store: SettingsStore | None = None) -> dict[str, Any]:

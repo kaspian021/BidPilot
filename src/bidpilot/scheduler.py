@@ -333,10 +333,12 @@ class Scheduler:
             cycle_ctx.__exit__(None, None, None)
             try:
                 from .digest import write_digest
-                from .logging_utils import is_logging_enabled
+                from .logging_utils import is_logging_enabled, purge_diagnostics
 
                 if is_logging_enabled(self._store):
                     await asyncio.get_running_loop().run_in_executor(None, write_digest)
+                else:  # logging is OFF: nothing diagnostic may linger (also catches files made by other parts)
+                    await asyncio.get_running_loop().run_in_executor(None, purge_diagnostics)
             except Exception:  # pragma: no cover - never break the loop
                 pass
             if all_paused:

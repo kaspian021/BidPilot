@@ -1151,7 +1151,7 @@ class BotService:
         try:
             from .logging_utils import setup_file_logging
             setup_file_logging(self.store)
-            self._log_event("INFO", "system", "logging reconfigured", enabled=str(self.store.get("admin.logging.enabled")), level=str(self.store.get("admin.logging.level") or "DEBUG"))
+            self._log_event("INFO", "system", "logging reconfigured", enabled=str(self.store.get("admin.logging.enabled")), log_level=str(self.store.get("admin.logging.level") or "DEBUG"))
         except Exception as e:
             log.warning("Refresh logging failed: %s", e)
 
@@ -2258,7 +2258,13 @@ class BotService:
                     cur = is_logging_enabled(self.store)
                     set_logging_enabled(self.store, not cur)
                     self._refresh_logging()
-                    await self.send(chat_id, f"{'🟢 لاگ فعال شد' if not cur else '🔴 لاگ غیرفعال شد'} — سطح: <code>{escape(get_logging_level(self.store))}</code>\\n<i>از این لحظه همه جزئیات {'ثبت می‌شود' if not cur else 'دیگر ثبت نمی‌شود'}.</i>")
+                    purge_note = ""
+                    if cur:  # just switched OFF -> say what was cleaned
+                        from .logging_utils import LAST_PURGE
+                        purge_note = f"\n🧹 {LAST_PURGE['removed']} فایل لاگ/دیباگ پاک شد."
+                        if LAST_PURGE["locked"]:
+                            purge_note += f" ⚠️ {LAST_PURGE['locked']} فایل را سیستم‌عامل قفل کرده بود (محتوایش خالی شد؛ با خاموش/روشن‌کردن ربات پاک می‌شود)."
+                    await self.send(chat_id, f"{'🟢 لاگ فعال شد' if not cur else '🔴 لاگ غیرفعال شد'} — سطح: <code>{escape(get_logging_level(self.store))}</code>\n<i>از این لحظه همه جزئیات {'ثبت می‌شود' if not cur else 'دیگر ثبت نمی‌شود'}.</i>{purge_note}")
                     await self.send(chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store))
                     self._log_admin_action(chat_id, "logs:toggle", enabled=str(not cur))
                 except Exception as e:
@@ -2271,7 +2277,7 @@ class BotService:
                     set_logging_level(self.store, lvl)
                     self._refresh_logging()
                     desc = {'DEBUG': 'همه جزئیات حتی ریزترین خطاها', 'INFO': 'رویدادهای مهم', 'WARNING': 'فقط هشدارها', 'ERROR': 'فقط خطاهای بحرانی'}.get(lvl, lvl)
-                    await self.send(chat_id, f"✅ سطح لاگ → <b>{escape(lvl)}</b>\\n<i>{escape(desc)}</i>")
+                    await self.send(chat_id, f"✅ سطح لاگ → <b>{escape(lvl)}</b>\n<i>{escape(desc)}</i>")
                     await self.send(chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store))
                     self._log_admin_action(chat_id, "logs:level", level=lvl)
                 except Exception as e:

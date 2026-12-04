@@ -987,6 +987,51 @@ def _validate_bid_form(
     return False, "فرم قابل‌ارسال و فیلدهای لازم در صفحه جزئیات پیدا نشدند."
 
 
+def select_site_discovery_paths(
+    links: list[tuple[str, str]], *, limit: int = _MAX_PAGES - 1
+) -> list[str]:
+    """Reserve bounded evidence slots for projects, login and trust pages."""
+    projects: list[str] = []
+    login_pages: list[str] = []
+    trust_pages: dict[str, str] = {}
+    remaining: list[str] = []
+    for path, label in links:
+        if not path.startswith("/") or path.startswith("//"):
+            continue
+        if path not in remaining:
+            remaining.append(path)
+        identity = f"{path} {label}"
+        if _PROJECT_WORDS.search(path) or _PROJECT_WORDS.search(label):
+            if path not in projects:
+                projects.append(path)
+        if _LOGIN_WORDS.search(path) or _LOGIN_WORDS.search(label):
+            if path not in login_pages:
+                login_pages.append(path)
+        for category, pattern in _TRUST_PAGE_LABELS.items():
+            if pattern.search(identity):
+                trust_pages.setdefault(category, path)
+                break
+
+    selected: list[str] = []
+
+    def add(items: list[str] | tuple[str, ...], cap: int | None = None) -> None:
+        added = 0
+        for item in items:
+            if item not in selected and added < (cap if cap is not None else limit):
+                selected.append(item)
+                added += 1
+            if len(selected) >= limit:
+                return
+
+    # Two independent project pages provide marketplace-specific listing/detail evidence;
+    # one login page supports method discovery; remaining slots cover public trust signals.
+    add(projects, 2)
+    add(login_pages, 1)
+    add(tuple(trust_pages.values()), 5)
+    add(remaining)
+    return selected[:limit]
+
+
 def derive_public_trust_report(pages: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     """Report only public policy/contact pages that were actually fetched on this origin."""
     observed: list[str] = []
@@ -1016,25 +1061,8 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         homepage = await _fetch_public_html(client, base_url + "/", base_url)
         title, snap, links = _page_snapshot(base_url + "/", homepage)
         pages = [snap]
-        candidates: list[str] = []
-        for path, label in links:
-            if (
-                _PROJECT_WORDS.search(path)
-                or _PROJECT_WORDS.search(label)
-                or _LOGIN_WORDS.search(path)
-                or _LOGIN_WORDS.search(label)
-                or _TRUST_WORDS.search(path)
-                or _TRUST_WORDS.search(label)
-            ) and path not in candidates:
-                candidates.append(path)
-        candidates.sort(
-            key=lambda item: (
-                0 if _PROJECT_WORDS.search(item) else
-                1 if _LOGIN_WORDS.search(item) else
-                2
-            )
-        )
-        for path in candidates[: _MAX_PAGES - 1]:
+        candidates = select_site_discovery_paths(links, limit=_MAX_PAGES - 1)
+        for path in candidates:
             try:
                 url = urljoin(base_url + "/", path.lstrip("/"))
                 html = await _fetch_public_html(client, url, base_url)

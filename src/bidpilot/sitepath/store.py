@@ -84,6 +84,30 @@ class PlaybookStore:
             self._save(site, data)
             return dict(metadata)
 
+    def get_version(self, site: str, version: int | None) -> tuple[int, Any] | None:
+        """Load a validated historical or provisional path without making it active."""
+        if version is None:
+            return None
+        with _lock:
+            data = self._load(site)
+            entry = self._entry(data, version)
+            if not entry:
+                return None
+            try:
+                return int(entry["version"]), self._parse(entry["playbook"], site=site)
+            except (PlaybookError, KeyError, TypeError, ValueError):
+                return None
+
+    def activate(self, site: str, version: int) -> bool:
+        """Atomically promote a previously validated provisional path."""
+        with _lock:
+            data = self._load(site)
+            if not self._entry(data, version):
+                return False
+            data["active"] = int(version)
+            self._save(site, data)
+            return True
+
     # --------------------------------------------------------------- reading
     def _entry(self, data: dict[str, Any], version: int | None) -> dict[str, Any] | None:
         for entry in data["versions"]:

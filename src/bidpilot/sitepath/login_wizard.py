@@ -73,7 +73,9 @@ class LoginWizard:
             reason = "initial_login_learning" if current_state == "unlearned" else "retry_after_pause"
             claimed = self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason=reason)
             if claimed is False:
-                await self.send("⏳ کاربر دیگری همین حالا تحلیل ورود این سایت را آغاز کرده است؛ تا پایان آزمون صبر کن.")
+                await self.send(
+                    "⏳ کاربر دیگری همین حالا تحلیل ورود این سایت را آغاز کرده است؛ تا پایان آزمون صبر کن."
+                )
                 return await self._finish(WizardResult("paused", reason="relearning_claimed"))
         elif current_state == "relearning" and not owner and hasattr(self.manager, "mark_relearning"):
             claimed = self.manager.mark_relearning(
@@ -137,9 +139,7 @@ class LoginWizard:
                 if 0 <= index < len(self.method_options):
                     selected = self.method_options[index]
             if selected is None:
-                await self.send(
-                    "⚠️ شمارهٔ روش ورود معتبر نیست؛ یکی از شماره‌های فهرست را بفرست یا /cancel."
-                )
+                await self.send("⚠️ شمارهٔ روش ورود معتبر نیست؛ یکی از شماره‌های فهرست را بفرست یا /cancel.")
                 return None
             self.method_options = []
             await self.send(f"✅ روش «{escape(selected.label)}» انتخاب شد.")
@@ -172,9 +172,7 @@ class LoginWizard:
             and str(state.get("relogin_owner") or "") == self.requester_id
             and hasattr(self.manager, "mark_paused")
         ):
-            self.manager.mark_paused(
-                self.site, reason="relearn_cancelled", owner_id=self.requester_id
-            )
+            self.manager.mark_paused(self.site, reason="relearn_cancelled", owner_id=self.requester_id)
         if self.session is not None:
             await self.session.close()
 
@@ -197,9 +195,7 @@ class LoginWizard:
 
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
-        self.manager.record(
-            self.site, self.version, self.session, outcome, owner_id=self.requester_id
-        )
+        self.manager.record(self.site, self.version, self.session, outcome, owner_id=self.requester_id)
         if outcome.status in {"need_input", "choose_method"} and outcome.path is not None:
             state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
             if state.get("login_state") == "relearning" and hasattr(self.manager, "save_pending"):
@@ -258,9 +254,7 @@ class LoginWizard:
                     "این محدودیت را دور نمی‌زنیم و رمز را به مقصد دیگری نمی‌فرستیم؛ "
                     "ورود خودکار برای همه متوقف شد و فقط اتصال نشست شخصی پس از ورود دستی مجاز است."
                 )
-                return await self._finish(
-                    WizardResult("fallback", reason=fresh.status)
-                )
+                return await self._finish(WizardResult("fallback", reason=fresh.status))
             if hasattr(self.manager, "mark_paused"):
                 self.manager.mark_paused(
                     self.site,
@@ -282,9 +276,7 @@ class LoginWizard:
             for index, option in enumerate(self.method_options, 1):
                 description = f" — {escape(option.description)}" if option.description else ""
                 lines.append(f"{index}) <b>{escape(option.label)}</b>{description}")
-                kinds = {
-                    item.kind for phase in option.phases for item in phase.inputs
-                }
+                kinds = {item.kind for phase in option.phases for item in phase.inputs}
                 if "password" in kinds and "otp" in kinds:
                     security = "نیازمند گذرواژه و کد یک‌بارمصرف؛ هر دو فقط برای همین ورود مصرف می‌شوند."
                 elif "password" in kinds:

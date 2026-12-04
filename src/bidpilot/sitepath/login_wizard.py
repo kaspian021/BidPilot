@@ -232,6 +232,20 @@ class LoginWizard:
             if fresh.status in {"need_input", "choose_method"}:
                 await self.send("✅ فرم جدید تحلیل شد؛ حالا اطلاعات لازم همین سایت را وارد کن.")
                 return await self._handle(fresh)
+            if fresh.status in {"captcha", "external_auth"}:
+                if hasattr(self.manager, "mark_manual_only"):
+                    self.manager.mark_manual_only(
+                        self.site,
+                        reason=f"manual_login_required:{fresh.status}",
+                        owner_id=self.requester_id,
+                    )
+                await self.send(
+                    "🔐 این سایت کپچا یا ورود بیرونی دارد. آن را دور نمی‌زنیم و رمز را به دامنهٔ دیگری نمی‌فرستیم؛ "
+                    "ورود خودکار برای همه متوقف شد و فقط اتصال امنِ نشستِ دستی پس از ورود خودت فعال است."
+                )
+                return await self._finish(
+                    WizardResult("fallback", reason=fresh.status)
+                )
             if hasattr(self.manager, "mark_paused"):
                 self.manager.mark_paused(
                     self.site,
@@ -290,13 +304,15 @@ class LoginWizard:
             await self._ask_next()
             return None
         reasons = {
-            "captcha": "این سایت کپچا دارد و ربات نمی‌تواند (و نباید) آن را دور بزند.",
-            "structural": "ظاهر صفحهٔ ورود نسبت به دفعهٔ قبل عوض شده؛ مسیر ورود دوباره یاد گرفته می‌شود، چند دقیقهٔ دیگر دوباره امتحان کن.",
+            "captcha": "این سایت کپچا دارد؛ ربات آن را دور نمی‌زند.",
+            "external_auth": "این سایت ورود را به یک دامنه یا سرویس هویت بیرونی می‌سپارد؛ اطلاعات حساب به آن دامنه ارسال نمی‌شود.",
+            "structural": "ساختار صفحهٔ ورود تغییر کرده و مسیر دوباره بررسی می‌شود.",
             "transient": f"الان به صفحهٔ ورود دسترسی نداشتم ({escape(outcome.message)}).",
         }
         await self.send(
             "⚠️ "
             + reasons.get(outcome.status, f"ورود خودکار نشد: {escape(outcome.message)}")
-            + "\nبا روش «کوکی نشست» حسابت را وصل می‌کنیم؛ همان‌جا راهنما هست."
+            + "\nاگر ورود به کپچا یا سرویس بیرونی وابسته است، پس از ورود دستی فقط نشست همین سایت را متصل کن؛ "
+            "این کار مسیر خودکار ورود را تأیید نمی‌کند."
         )
         return await self._finish(WizardResult("fallback", reason=outcome.status))

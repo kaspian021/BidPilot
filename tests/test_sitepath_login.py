@@ -349,6 +349,24 @@ def test_login_success_requires_real_authenticated_page_evidence():
             },
         )()
         assert await session._logged_in(5.0)
+        session._page = type(
+            "CookieAuthenticatedPage",
+            (),
+            {
+                "url": "https://fake.test/dashboard",
+                "evaluate": lambda self, *_: _async_text("به پنل کاربری خوش آمدید"),
+                "locator": lambda self, selector: Locator(),
+            },
+        )()
+        session._context = type(
+            "Context",
+            (),
+            {"cookies": lambda self: _async_cookies([{"name": "sessionid", "domain": "fake.test", "path": "/"}])},
+        )()
+        assert await session._logged_in(5.0)
+
+    async def _async_cookies(value):
+        return value
 
     async def _async_text(value):
         return value

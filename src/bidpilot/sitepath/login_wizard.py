@@ -68,9 +68,17 @@ class LoginWizard:
         force_learn = current_state in {"paused", "relearning", "unlearned"} and pending is None
         if current_state in {"paused", "unlearned"} and hasattr(self.manager, "mark_relearning"):
             reason = "initial_login_learning" if current_state == "unlearned" else "retry_after_pause"
-            self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason=reason)
+            claimed = self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason=reason)
+            if claimed is False:
+                await self.send("⏳ کاربر دیگری همین حالا تحلیل ورود این سایت را آغاز کرده است؛ تا پایان آزمون صبر کن.")
+                return await self._finish(WizardResult("paused", reason="relearning_claimed"))
         elif current_state == "relearning" and not owner and hasattr(self.manager, "mark_relearning"):
-            self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason="recover_unowned_lease")
+            claimed = self.manager.mark_relearning(
+                self.site, owner_id=self.requester_id, reason="recover_unowned_lease"
+            )
+            if claimed is False:
+                await self.send("⏳ تحلیل ورود این سایت در حال انجام است؛ این سایت فعلاً متوقف می‌ماند.")
+                return await self._finish(WizardResult("paused", reason="relearning_claimed"))
         known = (self.manager.stored(self.site) is not None or pending is not None) and not force_learn
         await self.send(
             f"🔎 {'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"
@@ -147,7 +155,9 @@ class LoginWizard:
             and str(state.get("relogin_owner") or "") == self.requester_id
             and hasattr(self.manager, "mark_paused")
         ):
-            self.manager.mark_paused(self.site, reason="relearn_cancelled")
+            self.manager.mark_paused(
+                self.site, reason="relearn_cancelled", owner_id=self.requester_id
+            )
         if self.session is not None:
             await self.session.close()
 
@@ -170,7 +180,9 @@ class LoginWizard:
 
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
-        self.manager.record(self.site, self.version, self.session, outcome)
+        self.manager.record(
+            self.site, self.version, self.session, outcome, owner_id=self.requester_id
+        )
         if outcome.status in {"need_input", "choose_method"} and outcome.path is not None:
             state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
             if state.get("login_state") == "relearning" and hasattr(self.manager, "save_pending"):
@@ -188,9 +200,15 @@ class LoginWizard:
                     return await self._finish(WizardResult("paused", reason="pending_save_failed"))
         if outcome.status == "structural" and self.version is not None:
             if hasattr(self.manager, "mark_relearning"):
-                self.manager.mark_relearning(
+                claimed = self.manager.mark_relearning(
                     self.site, owner_id=self.requester_id, reason="stored_login_path_mismatch"
                 )
+                if claimed is False:
+                    await self.send(
+                        "⏳ کاربر دیگری تحلیل مسیر ورود همین سایت را آغاز کرده است؛ "
+                        "این تلاش متوقف شد و مسیر برای همه غیرفعال می‌ماند."
+                    )
+                    return await self._finish(WizardResult("paused", reason="relearning_claimed"))
             await self.send(
                 f"⏳ ساختار صفحهٔ ورود «{escape(self.label)}» با مسیر ذخیره‌شده هماهنگ نیست. "
                 "فعلاً سایت برای همه متوقف شد؛ همین حالا مسیر جدید را تحلیل می‌کنم و پس از ورود موفق دوباره فعال می‌شود."

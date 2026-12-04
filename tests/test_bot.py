@@ -724,3 +724,24 @@ def test_successful_per_user_import_does_not_delete_legacy_or_other_users_upload
     assert another_user_pdf.exists()
     assert store.get("profile.resume_path") == str(legacy_pdf)
     assert store.get("users.777.profile.resume_path") is None
+
+
+def test_cleanup_upload_file_cannot_escape_uploads_or_follow_symlinks(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path, monkeypatch)
+    uploads = service._uploads_dir()
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    sibling_dir = uploads.parent / f"{uploads.name}_backup"
+    sibling_dir.mkdir(parents=True, exist_ok=True)
+    outside = sibling_dir / "private.pdf"
+    outside.write_bytes(b"do not delete")
+
+    service._cleanup_upload_file(str(outside))
+    assert outside.exists()
+
+    symlink = uploads / "linked.pdf"
+    symlink.symlink_to(outside)
+    service._cleanup_upload_file(str(symlink))
+
+    assert outside.exists()
+    assert not symlink.exists()

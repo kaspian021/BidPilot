@@ -981,7 +981,7 @@ class BotService:
         if ok:
             await self.send(chat_id, "✅ نصب شد؛ حالا فایل را می‌خوانم…")
             return True
-        self._note_import_error("pypdf نصب نیست")
+        self._note_import_error("pypdf نصب نیست", chat_id)
         await self.send(
             chat_id,
             "❌ نصب خودکار انجام نشد (اینترنت یا دسترسی نوشتن محیط مجازی).\n\n"

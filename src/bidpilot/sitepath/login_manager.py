@@ -69,36 +69,25 @@ class LoginPathManager:
 
     def save_pending(self, site: str, path: LoginPath, *, owner_id: str) -> int:
         """Save the first AI analysis provisionally; keep it inactive until a real login succeeds."""
-        metadata = self.store.metadata(site)
-        owner = str(metadata.get("relogin_owner") or "")
-        if owner and owner != str(owner_id):
+        version = self.store.save_provisional(site, path, owner_id=owner_id)
+        if version is None:
             raise RuntimeError("another user owns this marketplace login validation")
-        existing = self.pending(site)
-        if existing is not None and existing[1].fingerprint() == path.fingerprint():
-            version = existing[0]
-        else:
-            version = self.store.save_new(site, path, activate=False)
-        self.store.update_metadata(
-            site,
-            login_state="relearning",
-            relogin_owner=str(owner_id),
-            relogin_started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            pending_version=version,
-            pending_owner=str(owner_id),
-            login_state_reason="awaiting_first_proven_login",
-        )
         return version
 
-    def mark_relearning(self, site: str, *, owner_id: str, reason: str = "path_mismatch") -> None:
-        self.store.update_metadata(
+    def mark_relearning(self, site: str, *, owner_id: str, reason: str = "path_mismatch") -> bool:
+        return self.store.claim_metadata(
             site,
-            login_state="relearning",
-            relogin_owner=str(owner_id),
-            relogin_started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            owner_id=owner_id,
             login_state_reason=str(reason)[:160],
         )
 
-    def mark_paused(self, site: str, *, reason: str) -> None:
+    def mark_paused(
+        self, site: str, *, reason: str, owner_id: str | None = None
+    ) -> None:
+        metadata = self.store.metadata(site)
+        current_owner = str(metadata.get("relogin_owner") or "")
+        if owner_id is not None and current_owner and current_owner != str(owner_id):
+            return
         self.store.update_metadata(
             site,
             login_state="paused",
@@ -167,15 +156,32 @@ class LoginPathManager:
             selected[0] if selected else None,
         )
 
-    def record(self, site: str, version: int | None, session: LoginSession, outcome: LoginOutcome) -> None:
+    def record(
+        self,
+        site: str,
+        version: int | None,
+        session: LoginSession,
+        outcome: LoginOutcome,
+        *,
+        owner_id: str | None = None,
+    ) -> None:
         """Remember what happened: save proven paths, count structural breakage of stored ones."""
         if outcome.status == "ok" and outcome.path is not None:
             metadata = self.store.metadata(site)
             pending_version = metadata.get("pending_version")
             if pending_version is not None and int(pending_version) == int(version or -1):
                 provisional = self.store.get_version(site, int(pending_version))
+                pending_owner = str(metadata.get("pending_owner") or "")
+                if owner_id is not None and pending_owner != str(owner_id):
+                    return
                 if provisional is not None and provisional[1].fingerprint() == outcome.path.fingerprint():
-                    activated = self.store.activate(site, int(pending_version))
+                    activated = (
+                        self.store.activate_provisional(
+                            site, int(pending_version), owner_id=str(owner_id or pending_owner)
+                        )
+                        if owner_id is not None
+                        else self.store.activate(site, int(pending_version))
+                    )
                     if not activated:
                         return
                     new = int(pending_version)

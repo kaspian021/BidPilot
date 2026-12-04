@@ -4145,7 +4145,7 @@ class BotService:
                         "inline_keyboard": [
                             [
                                 {
-                                    "text": "فعال‌سازی ارسال خودکار (فقط پس از آزمون)",
+                                    "text": "فعال‌سازی پس از آزمون مستقل (فقط مدیر دوم)",
                                     "callback_data": f"site-review:bid-on:{site_id}",
                                 }
                             ]
@@ -4185,7 +4185,7 @@ class BotService:
                         "inline_keyboard": [
                             [
                                 {
-                                    "text": "فعال‌سازی مجدد ارسال (پس از بررسی)",
+                                    "text": "فعال‌سازی مجدد پس از آزمون (فقط مدیر دوم)",
                                     "callback_data": f"site-review:bid-on:{site_id}",
                                 }
                             ]

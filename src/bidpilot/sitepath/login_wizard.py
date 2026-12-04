@@ -15,7 +15,7 @@ from typing import Any
 
 from .login_manager import LoginPathManager
 from .login_runner import LoginOutcome, LoginSession
-from .login_schema import LoginInput
+from .login_schema import LoginInput, LoginMethodOption
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +46,7 @@ class LoginWizard:
     session: LoginSession | None = None
     version: int | None = None
     inputs: list[LoginInput] = field(default_factory=list)
+    method_options: list[LoginMethodOption] = field(default_factory=list)
     values: list[str] = field(default_factory=list)
     bad_attempts: int = 0
     finished: bool = False
@@ -82,7 +83,7 @@ class LoginWizard:
     # --------------------------------------------------------------- messages
     async def on_text(self, text: str, message_id: Any = None) -> WizardResult | None:
         """Called with each message of the user while the wizard is active."""
-        if self.finished or self.session is None or not self.inputs:
+        if self.finished or self.session is None or (not self.inputs and not self.method_options):
             return None
         state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
         owner = str(state.get("relogin_owner") or "")
@@ -93,6 +94,25 @@ class LoginWizard:
             )
             await self.cancel()
             return WizardResult("paused", reason="relearning_by_other")
+        if self.method_options:
+            choice = text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+            selected = next(
+                (item for item in self.method_options if item.id == choice),
+                None,
+            )
+            if selected is None and choice.isdigit():
+                index = int(choice) - 1
+                if 0 <= index < len(self.method_options):
+                    selected = self.method_options[index]
+            if selected is None:
+                await self.send(
+                    "⚠️ شمارهٔ روش ورود معتبر نیست؛ یکی از شماره‌های فهرست را بفرست یا /cancel."
+                )
+                return None
+            self.method_options = []
+            await self.send(f"✅ روش «{escape(selected.label)}» انتخاب شد.")
+            outcome = self.session.select_method(selected.id)
+            return await self._handle(outcome)
         current = self.inputs[len(self.values)]
         if current.secret and message_id is not None:
             try:
@@ -164,7 +184,7 @@ class LoginWizard:
                 force_learn=True,
             )
             fresh = await self.session.open()
-            if fresh.status in {"need_input"}:
+            if fresh.status in {"need_input", "choose_method"}:
                 await self.send("✅ فرم جدید تحلیل شد؛ حالا اطلاعات لازم همین سایت را وارد کن.")
                 return await self._handle(fresh)
             if hasattr(self.manager, "mark_paused"):
@@ -177,6 +197,18 @@ class LoginWizard:
                 "کپچا یا خطای شبکه به‌معنی اشتباه بودن رمز نیست."
             )
             return await self._finish(WizardResult("paused", reason=fresh.status))
+        if outcome.status == "choose_method":
+            self.method_options = list(outcome.options)
+            lines = [
+                f"🔐 <b>روش‌های ورود شناسایی‌شده برای «{escape(self.label)}»</b>",
+                "یکی از روش‌های زیر را انتخاب کن:",
+            ]
+            for index, option in enumerate(self.method_options, 1):
+                description = f" — {escape(option.description)}" if option.description else ""
+                lines.append(f"{index}) <b>{escape(option.label)}</b>{description}")
+            lines.append("شمارهٔ روش را بفرست؛ برای لغو /cancel.")
+            await self.send("\n".join(lines))
+            return None
         if outcome.status == "need_input":
             self.inputs, self.values = outcome.inputs, []
             if outcome.user_note:

@@ -170,7 +170,7 @@ jobs:
               text = p.read_text(encoding="utf-8")
               if text.count(old) != 1:
                   raise SystemExit(f"{path}: expected one semicolon statement: {old}")
-              p.write_text(text.replace(old, "\\n".join(new_lines), 1), encoding="utf-8")
+              p.write_text(text.replace(old, chr(10).join(new_lines), 1), encoding="utf-8")
           PY
       - name: Validate generated Python before formatting
         run: |

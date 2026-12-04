@@ -78,7 +78,8 @@ async def test_post_setup_passes_the_exact_site_selected_for_login(tmp_path, mon
         return SiteCheck("ponisha", "پونیشا", True, "ورود تأیید شد", method="cookie")
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
-    assert await service._post_setup("777", site="ponisha")
+    # Credentials alone are not enough: this fixture deliberately has no proven shared route.
+    assert not await service._post_setup("777", site="ponisha")
     assert calls and calls[0]["site"] == "ponisha"
 
 
@@ -131,22 +132,17 @@ async def test_failed_password_login_is_not_kept(tmp_path, monkeypatch):
     assert any("نگه داشته نشد" in text for text in api.texts)
 
 
-async def test_step3_onboarding_finish_also_tests_the_login(tmp_path, monkeypatch):
-    """The main per-user onboarding path must not skip the login test."""
+async def test_step3_onboarding_finish_starts_selected_site_login_wizard(tmp_path, monkeypatch):
+    """Initial onboarding uses the same per-site login discovery as /market."""
     service, api, store = make_service(tmp_path, monkeypatch)
-    store.set("marketplace.name", "parscoders")
-    save_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw-secret")
-    calls = []
+    set_user(store, "777", "marketplace.login_site", "ponisha")
+    started = []
 
-    async def fake_check(*args, **kwargs):
-        calls.append(kwargs)
-        return SiteCheck(
-            "parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="credentials", projects=3
-        )
+    async def fake_start(chat_id, site):
+        started.append((chat_id, site))
 
-    monkeypatch.setattr(bot_module, "check_site", fake_check)
+    monkeypatch.setattr(service, "_start_smart_login", fake_start)
     await service._finish_flow("777", Flow(name="user_market_style_pricing"))
 
-    assert calls, "step-3 finish never tested the marketplace login"
-    assert site_credentials("parscoders", store).verified_ready is True
-    assert any("رمزنگاری‌شده" in text for text in api.texts)
+    assert started == [("777", "ponisha")]
+    assert not any("ورود به سایت چطور انجام شود" in text for text in api.texts)

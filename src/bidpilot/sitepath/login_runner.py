@@ -51,8 +51,9 @@ def same_site(url_a: str, url_b: str) -> bool:
 
 
 def _cookie_matches(domain: str, host: str) -> bool:
+    """Accept host-only or parent-domain cookies, never child-subdomain cookies."""
     d, h = _bare(domain.lstrip(".")), _bare(host)
-    return bool(d) and (d == h or h.endswith("." + d) or d.endswith("." + h))
+    return bool(d) and (d == h or h.endswith("." + d))
 
 
 _DIGITS = re.compile(r"^[\d۰-۹٠-٩+\s\-]+$")
@@ -254,21 +255,46 @@ class LoginSession:
         return await self._after_submit()
 
     async def _logged_in(self, elapsed: float) -> bool:
+        """Require positive evidence from the actual post-submit page, not just a redirect."""
         assert self.path is not None and self._page is not None
         page = self._page
         try:
             body = str(await page.evaluate("() => (document.body ? document.body.innerText : '')"))
-            if any(m in body for m in self.path.logged_in_markers):
-                return True
-            last = self.phase >= len(self.path.phases) - 1
-            if not last or self.path.expects_more:
+            folded = " ".join(body.casefold().split())
+            login_only = any(
+                marker.casefold() in folded
+                for marker in ("ورود به حساب", "ورود به سایت", "sign in", "log in", "login")
+            )
+            if login_only:
                 return False
-            still = False
+
+            # Model-suggested markers are only candidates; each must occur in the
+            # real response. Generic markers are a conservative fallback for sites
+            # whose login page did not expose a post-login label before authentication.
+            marker_candidates = [
+                *self.path.logged_in_markers,
+                "خروج از حساب",
+                "خروج",
+                "داشبورد",
+                "پروفایل من",
+                "حساب کاربری من",
+                "logout",
+                "sign out",
+                "dashboard",
+                "my account",
+                "profile",
+            ]
+            if not any(marker.casefold() in folded for marker in marker_candidates if marker):
+                return False
+
+            # A marker alone is not sufficient if the login form is still visible.
             for item in self.path.phases[self.phase].inputs:
-                if await page.locator(item.selector).first.is_visible():
-                    still = True
-            on_login = urlsplit(str(page.url)).path.rstrip("/").startswith(self.path.login_path.rstrip("/"))
-            return not still and (not on_login or elapsed > 2.0)
+                try:
+                    if await page.locator(item.selector).first.is_visible():
+                        return False
+                except Exception:  # noqa: BLE001 - a missing old selector is not evidence of success
+                    return False
+            return True
         except Exception:  # noqa: BLE001 - navigating
             return False
 

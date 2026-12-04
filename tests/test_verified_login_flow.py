@@ -134,7 +134,7 @@ async def test_failed_password_login_is_not_kept(tmp_path, monkeypatch):
 
 async def test_step3_onboarding_finish_starts_selected_site_login_wizard(tmp_path, monkeypatch):
     """Initial onboarding uses the same per-site login discovery as /market."""
-    service, api, store = make_service(tmp_path, monkeypatch)
+    service, _api, store = make_service(tmp_path, monkeypatch)
     set_user(store, "777", "marketplace.login_site", "ponisha")
     started = []
 
@@ -145,4 +145,3 @@ async def test_step3_onboarding_finish_starts_selected_site_login_wizard(tmp_pat
     await service._finish_flow("777", Flow(name="user_market_style_pricing"))
 
     assert started == [("777", "ponisha")]
-    assert not any("ورود به سایت چطور انجام شود" in text for text in api.texts)

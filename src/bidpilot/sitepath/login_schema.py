@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .schema import PlaybookError, _SECRET_LIKE, _TEXT_OK, check_selector
+from .schema import _SECRET_LIKE, _TEXT_OK, PlaybookError, check_selector
 
 MAX_PHASES = 3
 MAX_INPUTS = 4
@@ -55,7 +55,7 @@ class LoginInput(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _secret_kinds(self) -> "LoginInput":
+    def _secret_kinds(self) -> LoginInput:
         if self.kind in ("password", "otp"):
             self.secret = True
         return self
@@ -130,7 +130,7 @@ class LoginPath(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _shape(self) -> "LoginPath":
+    def _shape(self) -> LoginPath:
         for index, phase in enumerate(self.phases):
             kinds = [i.kind for i in phase.inputs]
             if len(set(kinds)) != len(kinds) and "extra" not in kinds:

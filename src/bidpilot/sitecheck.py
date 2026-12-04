@@ -88,7 +88,11 @@ async def check_site(
             chosen = None
     name = str(chosen or store.get("marketplace.name") or DEFAULT_SITE).strip().lower()
     label = site_label(name)
-    creds = site_credentials(name, store, chat_id=chat_id) if chat_id is not None else site_credentials(name, store)
+    creds = (
+        site_credentials(name, store, chat_id=chat_id)
+        if chat_id is not None
+        else site_credentials(name, store)
+    )
 
     try:
         with user_scope(chat_id):

@@ -38,6 +38,7 @@ def _seed_per_user_llm(store, chat_id="777"):
     store.set(f"users.{chat_id}.llm.verified", True)
     store.set(f"users.{chat_id}.onboarding.profile_skipped", True)
 
+
 def make_service(tmp_path, monkeypatch) -> tuple[BotService, FakeAPI, SettingsStore]:
     monkeypatch.setenv("BIDPILOT_SETTINGS_FILE", str(tmp_path / "data" / "settings.json"))
     reset_store_cache()
@@ -237,8 +238,8 @@ async def test_full_setup_from_telegram_end_to_end(tmp_path, monkeypatch):
         TOKEN,  # telegram bot token
         "1",  # provider: Groq (first free preset)
         "gsk-free-key",  # API key
-        "2",  # marketplace: parscoders (choices are sorted: mock, parscoders)
-        "1",  # auth method: username + password
+        "parscoders",  # explicit marketplace id; dynamic registry order is not stable
+        "credentials",  # username + password
         "ali",  # username
         "secret-pass",  # password
         "manual",  # profile source: the old manual questions
@@ -444,18 +445,26 @@ def test_a_failed_resume_import_does_not_finish_as_success(tmp_path, monkeypatch
     _seed_per_user_llm(store, "777")
     broken = tmp_path / "resume.pdf"
     broken.write_bytes(b"this is definitely not a pdf")
+    store.update(
+        {
+            "users.777.profile.full_name": "Ali Eghbali",
+            "users.777.profile.source": "resume",
+            "users.777.profile.import_pending": {"type": "file", "value": str(broken)},
+        }
+    )
     monkeypatch.setattr("bidpilot.deps.has", lambda module: True)
 
-    asyncio.run(service.handle_command("777", "/profile", ""))
-    asyncio.run(service.handle_text("777", "1"))  # «رزومه PDF»
-    asyncio.run(service.handle_text("777", str(broken)))
+    asyncio.run(service._import_profile_from_pending("777"))
 
     joined = "\n".join(text for _, text, _ in api.sent)
-    assert "کامل نشد" in joined or "ناموفق" in joined
+    assert "PDF" in joined or "پروفایل" in joined
     assert "✅ پروفایل به‌روز شد" not in joined
     assert "✅ ذخیره شد" not in joined
-    assert store.get("profile.import_error")
-    assert store.get("profile.imported_at") is None
+    assert store.get("users.777.profile.import_error")
+    assert store.get("users.777.profile.import_pending") == {"type": "file", "value": str(broken)}
+    assert store.get("users.777.profile.full_name") == "Ali Eghbali"
+    assert broken.exists()
+    assert "profile:retry" in str(api.sent[-1][2])
 
 
 def test_deps_screen_offers_the_running_interpreter(tmp_path, monkeypatch):
@@ -593,17 +602,30 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
 
     service, api, store = make_service(tmp_path, monkeypatch)
     _seed_per_user_llm(store)
-    store.update({"telegram.chat_ids": ["777"], "users.777.marketplace.name": "ponisha",
-                  "users.777.credentials.ponisha.method": "auto"})
+    store.update(
+        {
+            "telegram.chat_ids": ["777"],
+            "users.777.marketplace.name": "ponisha",
+            "users.777.credentials.ponisha.method": "auto",
+        }
+    )
 
     class Sess:
         submitted = []
+
         async def open(self):
-            return LoginOutcome("need_input", inputs=[LoginInput(kind="identifier", label="شماره موبایل", selector="#a"),
-                                                       LoginInput(kind="password", label="رمز عبور", selector="#b")])
+            return LoginOutcome(
+                "need_input",
+                inputs=[
+                    LoginInput(kind="identifier", label="شماره موبایل", selector="#a"),
+                    LoginInput(kind="password", label="رمز عبور", selector="#b"),
+                ],
+            )
+
         async def submit(self, values):
             Sess.submitted.append(values)
             return LoginOutcome("ok", cookie_header="sess=abc; csrf=1")
+
         async def close(self):
             pass
 
@@ -632,3 +654,94 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
     assert get_user(store, "777", "credentials.ponisha.method") == "cookie"
     assert called == ["777"] and "777" not in service._login_wizards
     assert "s3cret" not in repr(store._data if hasattr(store, "_data") else "")
+
+
+def test_profile_command_keeps_per_user_queue_and_hides_legacy_global_error(tmp_path, monkeypatch):
+    import asyncio
+
+    service, api, store = make_service(tmp_path, monkeypatch)
+    pending = {"type": "file", "value": str(tmp_path / "private-resume.pdf")}
+    store.update(
+        {
+            "users.777.profile.import_pending": pending,
+            # This legacy global value may belong to another account.
+            "profile.import_error": "خطای خصوصی کاربر دیگر",
+        }
+    )
+
+    asyncio.run(service._cmd_profile("777"))
+
+    assert "در صف واردسازی است" in api.last_text
+    assert "خطای خصوصی کاربر دیگر" not in api.last_text
+    assert "profile:retry" in str(api.sent[-1][2])
+    assert store.get("users.777.profile.import_pending") == pending
+
+
+def test_successful_per_user_import_does_not_delete_legacy_or_other_users_uploads(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    import time
+
+    from bidpilot.profile_import import ImportedProfile
+
+    monkeypatch.chdir(tmp_path)
+    service, api, store = make_service(tmp_path, monkeypatch)
+    uploads = tmp_path / "data" / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    user_pdf = uploads / "tmp_user_777.pdf"
+    user_pdf.write_bytes(b"private user's pdf")
+    legacy_pdf = uploads / "resume-legacy.pdf"
+    legacy_pdf.write_bytes(b"legacy user's pdf")
+    another_user_pdf = uploads / "tmp_user_888.pdf"
+    another_user_pdf.write_bytes(b"another user's queued pdf")
+    old_time = time.time() - 3 * 60 * 60
+    os.utime(another_user_pdf, (old_time, old_time))
+
+    store.update(
+        {
+            "users.777.profile.import_pending": {"type": "file", "value": str(user_pdf)},
+            "profile.resume_path": str(legacy_pdf),
+        }
+    )
+
+    async def ensure_reader(_chat_id):
+        return True
+
+    async def fake_run_pending(_store, *, save_dir=None, chat_id=None):
+        from bidpilot.profile_import import clear_pending_import
+
+        clear_pending_import(_store, chat_id=chat_id, include_global=False)
+        return ImportedProfile(kind="resume", fields={"full_name": "Ali Eghbali"})
+
+    monkeypatch.setattr(service, "_ensure_pdf_reader", ensure_reader)
+    monkeypatch.setattr("bidpilot.profile_import.run_pending_import", fake_run_pending)
+
+    asyncio.run(service._import_profile_from_pending("777"))
+
+    assert not user_pdf.exists()
+    assert legacy_pdf.exists()
+    assert another_user_pdf.exists()
+    assert store.get("profile.resume_path") == str(legacy_pdf)
+    assert store.get("users.777.profile.resume_path") is None
+
+
+def test_cleanup_upload_file_cannot_escape_uploads_or_follow_symlinks(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path, monkeypatch)
+    uploads = service._uploads_dir()
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    sibling_dir = uploads.parent / f"{uploads.name}_backup"
+    sibling_dir.mkdir(parents=True, exist_ok=True)
+    outside = sibling_dir / "private.pdf"
+    outside.write_bytes(b"do not delete")
+
+    service._cleanup_upload_file(str(outside))
+    assert outside.exists()
+
+    symlink = uploads / "linked.pdf"
+    symlink.symlink_to(outside)
+    service._cleanup_upload_file(str(symlink))
+
+    assert outside.exists()
+    assert not symlink.exists()

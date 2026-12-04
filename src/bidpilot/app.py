@@ -139,7 +139,9 @@ class Application:
             except Exception as exc:  # noqa: BLE001
                 log.warning("could not announce the plan change: %s", exc)
 
-    def _make_pipeline(self, repo: Repository, session, user: str | None, subscription_manager, live, max_projects) -> BidPipeline:
+    def _make_pipeline(
+        self, repo: Repository, session, user: str | None, subscription_manager, live, max_projects
+    ) -> BidPipeline:
         limiter = RateLimiter(
             self.config.runtime,
             repo,
@@ -208,7 +210,13 @@ class Application:
         if ent is not None:
             await self._announce_plan_change(ent)
             if len(names) > ent.max_sites:
-                log.info("[APP][PLAN-SITES] user=%s plan=%s runs %s of %s sites", user, ent.plan_id, ent.max_sites, len(names))
+                log.info(
+                    "[APP][PLAN-SITES] user=%s plan=%s runs %s of %s sites",
+                    user,
+                    ent.plan_id,
+                    ent.max_sites,
+                    len(names),
+                )
                 names = names[: ent.max_sites]
             cap = int(max_projects or self.config.runtime.max_projects_per_poll or ent.max_projects_per_poll)
             max_projects = max(1, min(cap, ent.max_projects_per_poll))
@@ -357,7 +365,10 @@ class Application:
                 if cooldown and not self._first_time("js", source, cooldown):
                     log.debug("JavaScript alert throttled for %s", source)
                     continue
-                detail = next((str(e) for e in report.errors if str(e).strip()), "سایت اجرای JavaScript در مرورگر را لازم دانست.")
+                detail = next(
+                    (str(e) for e in report.errors if str(e).strip()),
+                    "سایت اجرای JavaScript در مرورگر را لازم دانست.",
+                )
                 pause = int(getattr(self.config.runtime, "javascript_cooldown_seconds", 1800) or 0)
                 pause_text = f" حدود {max(1, pause // 60)} دقیقه" if pause else ""
                 await self._send(
@@ -375,11 +386,15 @@ class Application:
                 )
             elif report.limit_code in ("hour", "day", "month"):
                 # one message per cap window, not one per poll
-                if self._first_time("limit-" + report.limit_code, "", min(max(report.limit_retry_after, 300), 3600)):
+                if self._first_time(
+                    "limit-" + report.limit_code, "", min(max(report.limit_retry_after, 300), 3600)
+                ):
                     ent = self._last_entitlements
                     upsell = ""
                     if ent is not None and ent.plan_id != "elite":
-                        upsell = "\nظرفیت بیشتر می‌خواهی؟ /plans — یا با دعوت دوستان رایگان ارتقا بگیر: /invite"
+                        upsell = (
+                            "\nظرفیت بیشتر می‌خواهی؟ /plans — یا با دعوت دوستان رایگان ارتقا بگیر: /invite"
+                        )
                     await self._send(
                         Event(
                             kind=EventKind.DIGEST,

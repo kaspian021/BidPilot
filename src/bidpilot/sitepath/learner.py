@@ -13,7 +13,6 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin
 
 from ..jsonparse import parse_json_object
 from ..logging_utils import scrub_sensitive
@@ -25,7 +24,12 @@ log = logging.getLogger(__name__)
 
 MAX_ROUNDS = 5
 _SNAPSHOT_CHARS = 6000
-_SAMPLE = {"amount": "1000000", "days": "7", "valid_days": "3", "description": "این یک متن آزمایشی برای شناخت فرم است."}
+_SAMPLE = {
+    "amount": "1000000",
+    "days": "7",
+    "valid_days": "3",
+    "description": "این یک متن آزمایشی برای شناخت فرم است.",
+}
 
 _SNAPSHOT_JS = """
 () => {
@@ -175,7 +179,9 @@ async def learn_site_path(
                     if nav is not None and nav.status >= 400:
                         out.reason, out.transient = f"http_{nav.status}", True
                         return out
-                    return await _explore(page, out, site, base_url, llm_client, origin, max_rounds, hint, auth_cfg or {})
+                    return await _explore(
+                        page, out, site, base_url, llm_client, origin, max_rounds, hint, auth_cfg or {}
+                    )
                 finally:
                     await browser.close()
         except Exception as exc:  # noqa: BLE001
@@ -202,7 +208,9 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
             out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
             return out
         answer = parse_json_object(getattr(resp, "text", "") or "")
-        out.log.append(f"round {round_no}: {(answer or {}).get('action')} ({int((time.monotonic() - started) * 1000)}ms)")
+        out.log.append(
+            f"round {round_no}: {(answer or {}).get('action')} ({int((time.monotonic() - started) * 1000)}ms)"
+        )
         if not answer:
             feedback = "Previous answer was not valid JSON. Answer with one JSON object only."
             continue

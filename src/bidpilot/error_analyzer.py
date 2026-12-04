@@ -94,7 +94,9 @@ _KNOWN: list[tuple[re.Pattern[str], str, str, str]] = [
 ]
 
 
-def analyze_error(raw_message: str, *, html_snippet: str = "", status_code: int | None = None) -> dict[str, str]:
+def analyze_error(
+    raw_message: str, *, html_snippet: str = "", status_code: int | None = None
+) -> dict[str, str]:
     """Classify a raw error and return a user-friendly Persian explanation.
 
     Returns dict with keys: category, title, message, action, raw.

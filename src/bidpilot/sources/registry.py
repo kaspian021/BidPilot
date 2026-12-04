@@ -60,23 +60,34 @@ def _load_custom() -> None:
     _load_builtin()
     try:
         from ..site_registry import get_site_registry
-
         from .html_market import HtmlMarketSource
 
         for record in get_site_registry().approved():
             name = str(record.get("site_id") or "").strip().lower()
-            if not name or name in _REGISTRY:
+            if not name:
                 continue
             base_url = str(record.get("base_url") or "").rstrip("/")
             settings = record.get("config")
             if not isinstance(settings, dict) or not base_url:
                 continue
+
+            existing = _REGISTRY.get(name)
+            if existing is not None:
+                # Admin approval may change a custom site's live-bid gate while
+                # the process is running. Refresh its class defaults in-place;
+                # never overwrite a built-in adapter that happens to share a key.
+                if getattr(existing, "_bidpilot_custom_marketplace", False):
+                    existing.default_base_url = base_url
+                    existing.default_settings = settings
+                continue
+
             # Site profiles are data, not generated Python modules.
             cls = type(
                 f"CustomMarketplace_{name.replace('-', '_')}",
                 (HtmlMarketSource,),
                 {
                     "name": name,
+                    "_bidpilot_custom_marketplace": True,
                     "default_base_url": base_url,
                     "default_settings": settings,
                     "config_file": __import__("pathlib").Path("data/site_registry") / f"{name}.yaml",

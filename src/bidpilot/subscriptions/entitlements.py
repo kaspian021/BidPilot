@@ -91,7 +91,9 @@ class Entitlements:
         return unique[:cap], unique[cap:]
 
 
-def entitlements_for_plan(plan: Plan, *, expires_at: datetime | None = None, degraded: bool = False) -> Entitlements:
+def entitlements_for_plan(
+    plan: Plan, *, expires_at: datetime | None = None, degraded: bool = False
+) -> Entitlements:
     limits = plan.limits
     # priority 0 (best) for the most expensive plan, 3 for free
     priority = max(0, 3 - plan_rank(plan.id))

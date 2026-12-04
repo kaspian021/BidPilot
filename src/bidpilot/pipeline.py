@@ -43,7 +43,14 @@ from .text import parse_days
 log = logging.getLogger(__name__)
 
 _SYSTEMIC_STREAK = 3
-_SYSTEMIC_CATEGORIES = {"form_not_opened", "submit_button_missing", "form_rejected", "browser_closed", "timeout", "csrf_error"}
+_SYSTEMIC_CATEGORIES = {
+    "form_not_opened",
+    "submit_button_missing",
+    "form_rejected",
+    "browser_closed",
+    "timeout",
+    "csrf_error",
+}
 
 #: (user, source, project) -> (consecutive failed submissions, monotonic time until which we skip).
 #: Without this a project whose form is rejected every time is re-generated (LLM) and
@@ -100,9 +107,20 @@ class RunReport:
     def has_news(self) -> bool:
         # Auth / subscription / JS failures are surfaced by the runner as a
         # dedicated, actionable message rather than a duplicate generic digest.
-        if self.authentication_failed or self.javascript_required or self.subscription_required or self.systemic_failure:
+        if (
+            self.authentication_failed
+            or self.javascript_required
+            or self.subscription_required
+            or self.systemic_failure
+        ):
             return False
-        return bool(self.new or self.submitted or self.failed or self.errors or self.limit_code in ("hour", "day", "month"))
+        return bool(
+            self.new
+            or self.submitted
+            or self.failed
+            or self.errors
+            or self.limit_code in ("hour", "day", "month")
+        )
 
     def digest_lines(self, *, limit: int = 4) -> list[str]:
         """Compact, group-by-reason report — one message per cycle instead of 50."""
@@ -218,7 +236,12 @@ class BidPipeline:
             early = await self.rate_limiter.check(source.name)
             if early.hard:
                 self._note_limit(report, early)
-                log.info("[PIPELINE][LIMIT] source=%s code=%s retry_after=%ss (poll skipped)", source.name, early.code, early.retry_after)
+                log.info(
+                    "[PIPELINE][LIMIT] source=%s code=%s retry_after=%ss (poll skipped)",
+                    source.name,
+                    early.code,
+                    early.retry_after,
+                )
                 return report
 
             with obs.span("fetch_projects", slow=30) as fp:
@@ -238,7 +261,9 @@ class BidPipeline:
                     if streak >= _SYSTEMIC_STREAK and not report.subscription_required:
                         analysis = analyze_error(plan.result.message if plan and plan.result else "")
                         report.systemic_failure = streak_category
-                        report.systemic_detail = (plan.result.message or "")[:300] if plan and plan.result else ""
+                        report.systemic_detail = (
+                            (plan.result.message or "")[:300] if plan and plan.result else ""
+                        )
                         report.errors.append(
                             f"{streak} پیشنهاد پشت‌سرهم با یک علت شکست خورد ({analysis.get('title')}); "
                             "ادامهٔ این دور متوقف شد تا وقت و سهمیه هدر نرود."
@@ -258,7 +283,11 @@ class BidPipeline:
                 if report.limit_code in ("hour", "day", "month", "gap"):
                     # gap included: trying the rest of the list now would only
                     # skip every project against the same safety interval
-                    log.info("[PIPELINE][LIMIT] source=%s code=%s stopping the current project batch", source.name, report.limit_code)
+                    log.info(
+                        "[PIPELINE][LIMIT] source=%s code=%s stopping the current project batch",
+                        source.name,
+                        report.limit_code,
+                    )
                     break
                 if report.authentication_failed or report.javascript_required or report.subscription_required:
                     if report.subscription_required:
@@ -354,9 +383,10 @@ class BidPipeline:
 
     # -------------------------------------------------------------- one item
     async def process_project(self, project: Project, report: RunReport) -> BidPlan | None:
-        with obs.bind(project=project.external_id), obs.span(
-            "project", slow=120, title=str(project.title)[:60], url=project.url
-        ) as sp:
+        with (
+            obs.bind(project=project.external_id),
+            obs.span("project", slow=120, title=str(project.title)[:60], url=project.url) as sp,
+        ):
             plan = await self._process_project(project, report)
             sp["outcome"] = (
                 getattr(getattr(getattr(plan, "result", None), "status", None), "value", None) or "none"
@@ -509,7 +539,12 @@ class BidPipeline:
                 )
                 report.skipped += 1
                 await self._emit_skip(project, reason, report)
-                log.info("[PIPELINE][FAILURE-COOLDOWN] source=%s id=%s failures=%s", project.source, project.external_id, failures)
+                log.info(
+                    "[PIPELINE][FAILURE-COOLDOWN] source=%s id=%s failures=%s",
+                    project.source,
+                    project.external_id,
+                    failures,
+                )
                 return None
             _SUBMIT_FAILURES.pop(failure_key, None)
 
@@ -590,7 +625,9 @@ class BidPipeline:
             report.limit_reason = rate.reason
             report.limit_retry_after = int(rate.retry_after or 0)
 
-    async def _propose_and_submit(self, project: Project, report: RunReport, pricing, amount: int, delivery: int) -> BidPlan:
+    async def _propose_and_submit(
+        self, project: Project, report: RunReport, pricing, amount: int, delivery: int
+    ) -> BidPlan:
         """Steps 5-6: write the proposal, then send it (or dry-run). Runs inside a rate slot."""
         # 5) proposal — a text already paid for (user's LLM tokens) is reused when the *site* failed
         # transiently last time (page too slow, form did not open) instead of being regenerated.
@@ -766,11 +803,14 @@ class BidPipeline:
         repeated = (
             result.status == SubmissionStatus.FAILED
             and report.failure_streak >= 1
-            and analyze_error(result.message or "", status_code=result.http_status)["category"] in _SYSTEMIC_CATEGORIES
+            and analyze_error(result.message or "", status_code=result.http_status)["category"]
+            in _SYSTEMIC_CATEGORIES
         )
         if report.subscription_required or repeated:
             # one dedicated message per site problem (app._dispatch_digest) instead of one per project
-            obs.event("notice_suppressed", reason="subscription" if report.subscription_required else "repeat")
+            obs.event(
+                "notice_suppressed", reason="subscription" if report.subscription_required else "repeat"
+            )
             return plan
         await self.notifiers.dispatch(
             Event(
@@ -806,7 +846,9 @@ class BidPipeline:
             try:
                 clients = self.generator._clients_ready()
                 if clients:
-                    found = await asyncio.wait_for(analyze_with_llm(message, clients[0][1], context=context), timeout=20)
+                    found = await asyncio.wait_for(
+                        analyze_with_llm(message, clients[0][1], context=context), timeout=20
+                    )
                     analysis = found or {}
             except Exception as exc:  # noqa: BLE001 - analysis is a nicety, never a failure source
                 log.debug("AI failure analysis skipped: %s", type(exc).__name__)
@@ -815,7 +857,7 @@ class BidPipeline:
             result.payload_debug["analysis"] = analysis
 
     @staticmethod
-    def _systemic_streak(plan: "BidPlan | None", category: str, streak: int) -> tuple[str, int]:
+    def _systemic_streak(plan: BidPlan | None, category: str, streak: int) -> tuple[str, int]:
         """Count consecutive failures that are about the site/browser, not about one project."""
         result = getattr(plan, "result", None)
         if result is None or result.status == SubmissionStatus.SUBMITTED:

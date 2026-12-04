@@ -121,6 +121,24 @@ class HtmlMarketSource(Source):
         if not isinstance(defaults, dict):
             defaults = load_yaml_settings(self.config_file)
         merged = merge_settings(defaults, settings or {})
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            # User/source overrides must not be able to unlock or rewrite the
+            # administrator-controlled custom-marketplace submission path.
+            trusted_bid = dict(defaults.get("bid") or {})
+            effective_bid = dict(merged.get("bid") or {})
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    effective_bid[key] = trusted_bid[key]
+                else:
+                    effective_bid.pop(key, None)
+            merged["bid"] = effective_bid
         if not merged.get("base_url") and self.default_base_url:
             merged["base_url"] = self.default_base_url
         super().__init__(merged, config, secrets, client)
@@ -753,7 +771,9 @@ class HtmlMarketSource(Source):
         if state is True:
             log.info("[BID] %s:%s — قبلاً پیشنهاد داده‌ایم ✓", self.name, project.external_id)
         else:
-            log.debug("[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome)
+            log.debug(
+                "[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome
+            )
         return state
 
     # --------------------------------------------------------- detail pages
@@ -973,13 +993,47 @@ class HtmlMarketSource(Source):
         delivery_days: int | None,
     ) -> SubmissionResult:
         """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        bid_cfg = self.settings.get("bid") or {}
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
+            # Existing source objects may outlive an admin approval callback;
+            # refresh only server-owned critical fields from the class defaults.
+            bid_cfg = dict(bid_cfg)
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    bid_cfg[key] = trusted_bid[key]
+                else:
+                    bid_cfg.pop(key, None)
+            self.settings["bid"] = bid_cfg
+            if trusted_bid.get("enabled") is not True:
+                reason = str(trusted_bid.get("disabled_reason") or "").strip()
+                detail = f" جزئیات بررسی: {reason}" if reason else ""
+                return self.fail(
+                    "ارسال پیشنهاد برای این سایت با مجوز مدیر فعال نشده است؛ سایت فقط برای مشاهده فعال است."
+                    + detail
+                )
+        if bid_cfg.get("enabled") is False:
+            reason = str(bid_cfg.get("disabled_reason") or "").strip()
+            detail = f" جزئیات بررسی: {reason}" if reason else ""
+            return self.fail(
+                "ارسال پیشنهاد برای این سایت غیرفعال است؛ فرم و نتیجهٔ ارسال هنوز به‌صورت امن "
+                "اعتبارسنجی نشده‌اند. این سایت فعلاً فقط برای مشاهدهٔ پروژه‌ها فعال است." + detail
+            )
         if self._playbook_mode() == "off":
             return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
         from ..sitepath import get_manager
 
-        bid_cfg = self.settings.get("bid") or {}
         detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
-        page_url = urljoin(self.base_url, detail_path.format(external_id=project.external_id, url=project.url))
+        page_url = urljoin(
+            self.base_url, detail_path.format(external_id=project.external_id, url=project.url)
+        )
         try:
             if not self.credentials_present():
                 await self.login()
@@ -1170,7 +1224,10 @@ class HtmlMarketSource(Source):
                             proposal_text=proposal.text,
                             amount=amount,
                             delivery_days=delivery_days,
-                            bid_cfg={**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
+                            bid_cfg={
+                                **bid_cfg,
+                                "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on()),
+                            },
                             auth_cfg=self.settings.get("auth") or {},
                         )
                     message = (

@@ -113,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         HITS.append(self.path)
-        if self.path.startswith('/slow/'):
+        if self.path.startswith("/slow/"):
             time.sleep(4)  # a server that does not answer in time
         body = PAGE.encode()
         self.send_response(200)
@@ -274,7 +274,9 @@ async def test_images_and_trackers_are_not_downloaded(site, tmp_path):
 async def test_slow_page_names_the_stage_and_retries_once_before_any_click(site, tmp_path):
     _require_chromium()
     bid_cfg = {"valid_days": 7, "browser_debug_dir": str(tmp_path / "dbg"), "page_load_timeout_seconds": 1}
-    result = await submit_js_managed_form(**_args(site, tmp_path, page_url=f"{site}/slow/777", bid_cfg=bid_cfg))
+    result = await submit_js_managed_form(
+        **_args(site, tmp_path, page_url=f"{site}/slow/777", bid_cfg=bid_cfg)
+    )
     if "نصب نیست" in result.message:
         pytest.skip("playwright browser unavailable")
     assert result.status is SubmissionStatus.FAILED
@@ -304,7 +306,9 @@ async def test_daily_quota_notice_after_opening_is_reported_as_a_daily_limit(sit
 @pytest.mark.asyncio
 async def test_first_click_before_the_page_scripts_are_ready_is_retried(site, tmp_path):
     _require_chromium()
-    result = await submit_js_managed_form(**_args(site, tmp_path, page_url=f"{site}/project/777?mode=late-scripts"))
+    result = await submit_js_managed_form(
+        **_args(site, tmp_path, page_url=f"{site}/project/777?mode=late-scripts")
+    )
     if "نصب نیست" in result.message:
         pytest.skip("playwright browser unavailable")
     assert result.status is SubmissionStatus.SUBMITTED, result.message
@@ -314,7 +318,9 @@ async def test_first_click_before_the_page_scripts_are_ready_is_retried(site, tm
 @pytest.mark.asyncio
 async def test_a_form_that_never_opens_is_not_filled_while_hidden(site, tmp_path):
     _require_chromium()
-    result = await submit_js_managed_form(**_args(site, tmp_path, page_url=f"{site}/project/777?mode=never-opens"))
+    result = await submit_js_managed_form(
+        **_args(site, tmp_path, page_url=f"{site}/project/777?mode=never-opens")
+    )
     if "نصب نیست" in result.message:
         pytest.skip("playwright browser unavailable")
     assert result.status is SubmissionStatus.FAILED

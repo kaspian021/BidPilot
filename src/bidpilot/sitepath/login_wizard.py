@@ -8,9 +8,10 @@ whole conversation can be tested without Telegram or a browser. Secrets typed by
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from html import escape
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from .login_manager import LoginPathManager
 from .login_runner import LoginOutcome, LoginSession
@@ -56,7 +57,11 @@ class LoginWizard:
             f"<i>{'چند ثانیه' if known else 'برای اولین بار چند دقیقه طول می‌کشد؛ بعد از این برای همه سریع است'}.</i>"
         )
         self.session, self.version = self.manager.new_session(
-            site=self.site, base_url=self.base_url, login_url=self.login_url, llm=self.llm, user_agent=self.user_agent
+            site=self.site,
+            base_url=self.base_url,
+            login_url=self.login_url,
+            llm=self.llm,
+            user_agent=self.user_agent,
         )
         outcome = await self.session.open()
         return await self._handle(outcome)
@@ -125,7 +130,9 @@ class LoginWizard:
         if outcome.status == "bad_login":
             self.bad_attempts += 1
             if self.bad_attempts >= MAX_BAD_ATTEMPTS:
-                await self.send("❌ چند بار پشت‌سرهم ورود قبول نشد؛ مطمئن شو اطلاعات حساب درست است و بعداً دوباره امتحان کن.")
+                await self.send(
+                    "❌ چند بار پشت‌سرهم ورود قبول نشد؛ مطمئن شو اطلاعات حساب درست است و بعداً دوباره امتحان کن."
+                )
                 return await self._finish(WizardResult("fallback", reason="bad_login"))
             note = f"«{escape(outcome.message)}»" if outcome.message else ""
             await self.send(f"❌ سایت ورود را قبول نکرد {note}\nیک بار دیگر امتحان کنیم.")
@@ -138,7 +145,8 @@ class LoginWizard:
             "transient": f"الان به صفحهٔ ورود دسترسی نداشتم ({escape(outcome.message)}).",
         }
         await self.send(
-            "⚠️ " + reasons.get(outcome.status, f"ورود خودکار نشد: {escape(outcome.message)}")
+            "⚠️ "
+            + reasons.get(outcome.status, f"ورود خودکار نشد: {escape(outcome.message)}")
             + "\nبا روش «کوکی نشست» حسابت را وصل می‌کنیم؛ همان‌جا راهنما هست."
         )
         return await self._finish(WizardResult("fallback", reason=outcome.status))

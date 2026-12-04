@@ -50,8 +50,10 @@ def _bid_block(bid: BidPlan) -> str:
         lines.append(f"📝 نتیجه سایت: {_e(bid.result.message)}")
         if status == SubmissionStatus.FAILED.value:
             ai = (bid.result.payload_debug or {}).get("analysis")
-            analysis = ai if isinstance(ai, dict) and ai.get("title") else analyze_error(
-                bid.result.message, status_code=bid.result.http_status
+            analysis = (
+                ai
+                if isinstance(ai, dict) and ai.get("title")
+                else analyze_error(bid.result.message, status_code=bid.result.http_status)
             )
             if analysis.get("category") != "unknown":
                 lines.append(f"🔍 علت: {_e(analysis.get('title'))}")

@@ -161,7 +161,11 @@ class ZarinPalGateway(BaseGateway):
 
     @property
     def pay_prefix(self) -> str:
-        return "https://sandbox.zarinpal.com/pg/StartPay/" if self.sandbox else "https://www.zarinpal.com/pg/StartPay/"
+        return (
+            "https://sandbox.zarinpal.com/pg/StartPay/"
+            if self.sandbox
+            else "https://www.zarinpal.com/pg/StartPay/"
+        )
 
     async def create(self, req: PaymentRequest) -> PaymentCreateResult:
         if not self.is_configured():
@@ -181,35 +185,64 @@ class ZarinPalGateway(BaseGateway):
             payload["metadata"] = {"order_id": req.order_id}
         try:
             async with httpx.AsyncClient(timeout=20) as c:
-                r = await c.post(url, json=payload, headers={"Content-Type": "application/json", "Accept": "application/json"})
+                r = await c.post(
+                    url,
+                    json=payload,
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                )
                 data = r.json()
         except Exception as exc:
             return PaymentCreateResult(ok=False, message=f"اتصال زرین‌پال ناموفق: {exc}", gateway=self.id)
         d = data.get("data") or {}
         code = d.get("code")
         if code == 100 and d.get("authority"):
-            return PaymentCreateResult(ok=True, authority=str(d["authority"]), payment_url=f"{self.pay_prefix}{d['authority']}", code=code, message="OK", gateway=self.id)
+            return PaymentCreateResult(
+                ok=True,
+                authority=str(d["authority"]),
+                payment_url=f"{self.pay_prefix}{d['authority']}",
+                code=code,
+                message="OK",
+                gateway=self.id,
+            )
         err = data.get("errors") or d
-        return PaymentCreateResult(ok=False, code=code, message=str(err.get("message") or "خطای زرین‌پال"), gateway=self.id)
+        return PaymentCreateResult(
+            ok=False, code=code, message=str(err.get("message") or "خطای زرین‌پال"), gateway=self.id
+        )
 
     async def verify(self, authority: str, amount_toman: int) -> PaymentVerifyResult:
         if not self.is_configured():
             if authority.startswith("SIM-ZA"):
-                return PaymentVerifyResult(ok=True, ref_id=f"SIM-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی")
+                return PaymentVerifyResult(
+                    ok=True, ref_id=f"SIM-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی"
+                )
             return PaymentVerifyResult(ok=False, code=-1, message="Authority تستی نامعتبر")
         url = f"{self.base_url}/pg/v4/payment/verify.json"
         try:
             async with httpx.AsyncClient(timeout=20) as c:
-                r = await c.post(url, json={"merchant_id": self.merchant_id, "amount": int(amount_toman * 10), "authority": authority})
+                r = await c.post(
+                    url,
+                    json={
+                        "merchant_id": self.merchant_id,
+                        "amount": int(amount_toman * 10),
+                        "authority": authority,
+                    },
+                )
                 data = r.json()
         except Exception as exc:
             return PaymentVerifyResult(ok=False, message=f"خطا در تأیید: {exc}")
         d = data.get("data") or {}
         code = d.get("code")
         if code in (100, 101) and d.get("ref_id"):
-            return PaymentVerifyResult(ok=True, ref_id=str(d["ref_id"]), code=code, message="OK", card_pan=d.get("card_pan"))
+            return PaymentVerifyResult(
+                ok=True, ref_id=str(d["ref_id"]), code=code, message="OK", card_pan=d.get("card_pan")
+            )
         err = data.get("errors") or d
-        return PaymentVerifyResult(ok=False, code=code, message=str(err.get("message") or "تأیید ناموفق"), ref_id=str(d.get("ref_id") or "") if d.get("ref_id") else None)
+        return PaymentVerifyResult(
+            ok=False,
+            code=code,
+            message=str(err.get("message") or "تأیید ناموفق"),
+            ref_id=str(d.get("ref_id") or "") if d.get("ref_id") else None,
+        )
 
 
 # ── Zibal ───────────────────────────────────────────────────────
@@ -239,12 +272,30 @@ class ZibalGateway(BaseGateway):
             return PaymentCreateResult(ok=False, message=f"اتصال زیبال ناموفق: {exc}", gateway=self.id)
         if data.get("result") == 100 and data.get("trackId"):
             tid = str(data["trackId"])
-            return PaymentCreateResult(ok=True, authority=tid, payment_url=f"https://gateway.zibal.ir/start/{tid}", code=100, message="OK", gateway=self.id)
-        return PaymentCreateResult(ok=False, code=data.get("result"), message=str(data.get("message") or "خطای زیبال"), gateway=self.id)
+            return PaymentCreateResult(
+                ok=True,
+                authority=tid,
+                payment_url=f"https://gateway.zibal.ir/start/{tid}",
+                code=100,
+                message="OK",
+                gateway=self.id,
+            )
+        return PaymentCreateResult(
+            ok=False,
+            code=data.get("result"),
+            message=str(data.get("message") or "خطای زیبال"),
+            gateway=self.id,
+        )
 
     async def verify(self, authority: str, amount_toman: int) -> PaymentVerifyResult:
         if not self.is_configured():
-            return PaymentVerifyResult(ok=True, ref_id=f"SIM-ZB-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی") if authority.startswith("SIM-") else PaymentVerifyResult(ok=False, message="نامعتبر")
+            return (
+                PaymentVerifyResult(
+                    ok=True, ref_id=f"SIM-ZB-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی"
+                )
+                if authority.startswith("SIM-")
+                else PaymentVerifyResult(ok=False, message="نامعتبر")
+            )
         # Zibal verify: POST https://gateway.zibal.ir/v1/verify {merchant, trackId}
         url = "https://gateway.zibal.ir/v1/verify"
         try:
@@ -254,8 +305,15 @@ class ZibalGateway(BaseGateway):
         except Exception as exc:
             return PaymentVerifyResult(ok=False, message=f"خطا: {exc}")
         if data.get("result") in (100, 201):
-            return PaymentVerifyResult(ok=True, ref_id=str(data.get("refId") or data.get("trackId") or authority), code=data.get("result"), message="OK")
-        return PaymentVerifyResult(ok=False, code=data.get("result"), message=str(data.get("message") or "ناموفق"))
+            return PaymentVerifyResult(
+                ok=True,
+                ref_id=str(data.get("refId") or data.get("trackId") or authority),
+                code=data.get("result"),
+                message="OK",
+            )
+        return PaymentVerifyResult(
+            ok=False, code=data.get("result"), message=str(data.get("message") or "ناموفق")
+        )
 
 
 # ── IDPay ───────────────────────────────────────────────────────
@@ -266,7 +324,11 @@ class IDPayGateway(BaseGateway):
         if not self.is_configured():
             return _simulated_ok(req.amount_toman, req.order_id or "id", self.id)
         url = "https://api.idpay.ir/v1.1/payment"
-        headers = {"Content-Type": "application/json", "X-API-KEY": self.merchant_id, "X-SANDBOX": "1" if self.sandbox else "0"}
+        headers = {
+            "Content-Type": "application/json",
+            "X-API-KEY": self.merchant_id,
+            "X-SANDBOX": "1" if self.sandbox else "0",
+        }
         payload: dict[str, Any] = {
             "order_id": req.order_id or f"bid-{req.amount_toman}",
             "amount": int(req.amount_toman * 10),
@@ -285,16 +347,38 @@ class IDPayGateway(BaseGateway):
         except Exception as exc:
             return PaymentCreateResult(ok=False, message=f"اتصال آی‌دی‌پی ناموفق: {exc}", gateway=self.id)
         if data.get("id") and data.get("link"):
-            return PaymentCreateResult(ok=True, authority=str(data["id"]), payment_url=str(data["link"]), code=100, message="OK", gateway=self.id)
-        return PaymentCreateResult(ok=False, code=data.get("status"), message=str(data.get("error_message") or data.get("error") or "خطای آی‌دی‌پی"), gateway=self.id)
+            return PaymentCreateResult(
+                ok=True,
+                authority=str(data["id"]),
+                payment_url=str(data["link"]),
+                code=100,
+                message="OK",
+                gateway=self.id,
+            )
+        return PaymentCreateResult(
+            ok=False,
+            code=data.get("status"),
+            message=str(data.get("error_message") or data.get("error") or "خطای آی‌دی‌پی"),
+            gateway=self.id,
+        )
 
     async def verify(self, authority: str, amount_toman: int) -> PaymentVerifyResult:
         if not self.is_configured():
-            return PaymentVerifyResult(ok=True, ref_id=f"SIM-ID-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی") if authority.startswith("SIM-") else PaymentVerifyResult(ok=False, message="نامعتبر")
+            return (
+                PaymentVerifyResult(
+                    ok=True, ref_id=f"SIM-ID-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی"
+                )
+                if authority.startswith("SIM-")
+                else PaymentVerifyResult(ok=False, message="نامعتبر")
+            )
         # IDPay verify needs id + order_id; we store authority as id
         url = "https://api.idpay.ir/v1.1/payment/verify"
         payload = {"id": authority, "order_id": authority}
-        headers = {"Content-Type": "application/json", "X-API-KEY": self.merchant_id, "X-SANDBOX": "1" if self.sandbox else "0"}
+        headers = {
+            "Content-Type": "application/json",
+            "X-API-KEY": self.merchant_id,
+            "X-SANDBOX": "1" if self.sandbox else "0",
+        }
         try:
             async with httpx.AsyncClient(timeout=20) as c:
                 r = await c.post(url, json=payload, headers=headers)
@@ -302,8 +386,12 @@ class IDPayGateway(BaseGateway):
         except Exception as exc:
             return PaymentVerifyResult(ok=False, message=f"خطا: {exc}")
         if data.get("status") in (100, 101, 200):
-            return PaymentVerifyResult(ok=True, ref_id=str(data.get("track_id") or authority), code=data.get("status"), message="OK")
-        return PaymentVerifyResult(ok=False, code=data.get("status"), message=str(data.get("error_message") or "ناموفق"))
+            return PaymentVerifyResult(
+                ok=True, ref_id=str(data.get("track_id") or authority), code=data.get("status"), message="OK"
+            )
+        return PaymentVerifyResult(
+            ok=False, code=data.get("status"), message=str(data.get("error_message") or "ناموفق")
+        )
 
 
 # ── NextPay ─────────────────────────────────────────────────────
@@ -329,12 +417,30 @@ class NextPayGateway(BaseGateway):
             return PaymentCreateResult(ok=False, message=f"اتصال نکست‌پی ناموفق: {exc}", gateway=self.id)
         if str(data.get("code")) == "-1" and data.get("trans_id"):
             tid = str(data["trans_id"])
-            return PaymentCreateResult(ok=True, authority=tid, payment_url=f"https://nextpay.org/nx/gateway/payment/{tid}", code=100, message="OK", gateway=self.id)
-        return PaymentCreateResult(ok=False, code=data.get("code"), message=str(data.get("message") or "خطای نکست‌پی"), gateway=self.id)
+            return PaymentCreateResult(
+                ok=True,
+                authority=tid,
+                payment_url=f"https://nextpay.org/nx/gateway/payment/{tid}",
+                code=100,
+                message="OK",
+                gateway=self.id,
+            )
+        return PaymentCreateResult(
+            ok=False,
+            code=data.get("code"),
+            message=str(data.get("message") or "خطای نکست‌پی"),
+            gateway=self.id,
+        )
 
     async def verify(self, authority: str, amount_toman: int) -> PaymentVerifyResult:
         if not self.is_configured():
-            return PaymentVerifyResult(ok=True, ref_id=f"SIM-NP-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی") if authority.startswith("SIM-") else PaymentVerifyResult(ok=False, message="نامعتبر")
+            return (
+                PaymentVerifyResult(
+                    ok=True, ref_id=f"SIM-NP-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی"
+                )
+                if authority.startswith("SIM-")
+                else PaymentVerifyResult(ok=False, message="نامعتبر")
+            )
         url = "https://nextpay.org/nx/gateway/verify"
         payload = {"api_key": self.merchant_id, "amount": int(amount_toman * 10), "trans_id": authority}
         try:
@@ -344,8 +450,12 @@ class NextPayGateway(BaseGateway):
         except Exception as exc:
             return PaymentVerifyResult(ok=False, message=f"خطا: {exc}")
         if str(data.get("code")) == "0":
-            return PaymentVerifyResult(ok=True, ref_id=str(data.get("Shaparak_Ref_Id") or authority), code=0, message="OK")
-        return PaymentVerifyResult(ok=False, code=data.get("code"), message=str(data.get("message") or "ناموفق"))
+            return PaymentVerifyResult(
+                ok=True, ref_id=str(data.get("Shaparak_Ref_Id") or authority), code=0, message="OK"
+            )
+        return PaymentVerifyResult(
+            ok=False, code=data.get("code"), message=str(data.get("message") or "ناموفق")
+        )
 
 
 GATEWAY_CLASSES: dict[str, type[BaseGateway]] = {
@@ -356,7 +466,9 @@ GATEWAY_CLASSES: dict[str, type[BaseGateway]] = {
 }
 
 
-def get_gateway(gateway_id: str, merchant_id: str, sandbox: bool = False, callback_url: str = "") -> BaseGateway:
+def get_gateway(
+    gateway_id: str, merchant_id: str, sandbox: bool = False, callback_url: str = ""
+) -> BaseGateway:
     gid = (gateway_id or "zibal").strip().lower()
     cls = GATEWAY_CLASSES.get(gid) or ZibalGateway
     return cls(merchant_id=merchant_id, sandbox=sandbox, callback_url=callback_url)
@@ -366,9 +478,25 @@ def gateway_config_from_settings(settings: dict[str, str], gateway_id: str) -> t
     """Read merchant_id/sandbox/callback for a gateway from settings dict."""
     # settings may store as payments.<gateway>.merchant_id etc.
     prefix = f"payments.{gateway_id}"
-    mid = str(settings.get(f"{prefix}.merchant_id") or settings.get(f"{prefix}.api_key") or settings.get("payments.merchant_id") or settings.get("zarinpal.merchant_id") or "")
-    sandbox = str(settings.get(f"{prefix}.sandbox") or settings.get("zarinpal.sandbox") or "").lower() in {"1", "true", "yes", "on"}
-    cb = str(settings.get(f"{prefix}.callback_url") or settings.get("zarinpal.callback_url") or settings.get("payments.callback_url") or "")
+    mid = str(
+        settings.get(f"{prefix}.merchant_id")
+        or settings.get(f"{prefix}.api_key")
+        or settings.get("payments.merchant_id")
+        or settings.get("zarinpal.merchant_id")
+        or ""
+    )
+    sandbox = str(settings.get(f"{prefix}.sandbox") or settings.get("zarinpal.sandbox") or "").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    cb = str(
+        settings.get(f"{prefix}.callback_url")
+        or settings.get("zarinpal.callback_url")
+        or settings.get("payments.callback_url")
+        or ""
+    )
     return mid, sandbox, cb
 
 

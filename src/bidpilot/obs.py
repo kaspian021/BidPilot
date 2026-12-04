@@ -53,7 +53,7 @@ SLOW_SPAN_SECONDS = 20.0
 STALL_SECONDS = 2.0
 HEARTBEAT_SECONDS = 60.0
 
-_ctx: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("bidpilot_ctx", default={})
+_ctx: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("bidpilot_ctx", default=None)
 _events_log = logging.getLogger("bidpilot.event")
 _installed = False
 _state_lock = threading.Lock()
@@ -68,18 +68,18 @@ def new_id(prefix: str = "") -> str:
 
 
 def current_context() -> dict[str, Any]:
-    return dict(_ctx.get())
+    return dict(_ctx.get() or {})
 
 
 def context_text() -> str:
-    ctx = _ctx.get()
+    ctx = _ctx.get() or {}
     return " ".join(f"{k}={v}" for k, v in ctx.items() if v not in (None, "")) if ctx else ""
 
 
 @contextlib.contextmanager
 def bind(**fields: Any) -> Iterator[dict[str, Any]]:
     """Attach fields (cycle, source, project, stage, ...) to every log line inside."""
-    merged = {**_ctx.get(), **{k: v for k, v in fields.items() if v is not None}}
+    merged = {**(_ctx.get() or {}), **{k: v for k, v in fields.items() if v is not None}}
     token = _ctx.set(merged)
     try:
         yield merged
@@ -178,7 +178,9 @@ def event(name: str, level: int = logging.INFO, **fields: Any) -> None:
     try:
         COUNTERS[name] += 1
         if level >= logging.ERROR:
-            RECENT_ERRORS.append({"ts": time.time(), "event": name, **{k: str(v)[:200] for k, v in fields.items()}})
+            RECENT_ERRORS.append(
+                {"ts": time.time(), "event": name, **{k: str(v)[:200] for k, v in fields.items()}}
+            )
         text = " ".join(f"{k}={_short(v)}" for k, v in fields.items())
         _events_log.log(
             level,
@@ -208,7 +210,9 @@ def span(name: str, *, slow: float = SLOW_SPAN_SECONDS, **fields: Any) -> Iterat
         yield out
     except BaseException as exc:
         if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit)):
-            event("span", logging.WARNING, span=name, ms=_ms(started), ok=False, cancelled=True, **fields, **out)
+            event(
+                "span", logging.WARNING, span=name, ms=_ms(started), ok=False, cancelled=True, **fields, **out
+            )
         else:
             event(
                 "span",
@@ -398,7 +402,9 @@ def _install_excepthooks() -> None:
                 logging.ERROR,
                 thread=getattr(args.thread, "name", "?"),
                 error=f"{args.exc_type.__name__}: {args.exc_value}",
-                trace="".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))[-2000:],
+                trace="".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))[
+                    -2000:
+                ],
             )
         prev_thread(args)
 
@@ -480,7 +486,9 @@ def enable_events(enabled: bool, events_file: Path | None = None) -> None:
     path = events_file or EVENTS_FILE
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        jh = RotatingFileHandler(path, maxBytes=EVENTS_MAX_BYTES, backupCount=EVENTS_BACKUPS, encoding="utf-8")
+        jh = RotatingFileHandler(
+            path, maxBytes=EVENTS_MAX_BYTES, backupCount=EVENTS_BACKUPS, encoding="utf-8"
+        )
         jh._bidpilot_events = True  # type: ignore[attr-defined]
         jh.setLevel(logging.DEBUG)
         jh.setFormatter(JsonlFormatter())

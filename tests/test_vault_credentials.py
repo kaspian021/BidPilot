@@ -40,7 +40,15 @@ def test_password_is_encrypted_at_rest_but_plain_in_memory(tmp_path):
 def test_legacy_plaintext_store_is_migrated_on_first_read(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(
-        json.dumps({"values": {"credentials": {"ponisha": {"method": "credentials", "username": "sara", "password": "old-plain"}}}}),
+        json.dumps(
+            {
+                "values": {
+                    "credentials": {
+                        "ponisha": {"method": "credentials", "username": "sara", "password": "old-plain"}
+                    }
+                }
+            }
+        ),
         encoding="utf-8",
     )
     store = SettingsStore(path)
@@ -85,7 +93,9 @@ def test_failed_login_password_is_discarded_not_kept(tmp_path):
 
 def test_verified_password_survives_the_discard(tmp_path):
     store = make_store(tmp_path)
-    save_verified_site_credentials(store, "karlancer", method="credentials", username="ali", password="good-pw")
+    save_verified_site_credentials(
+        store, "karlancer", method="credentials", username="ali", password="good-pw"
+    )
     assert discard_unverified_password(store, "karlancer") is False
     assert site_credentials("karlancer", store).password == "good-pw"
 
@@ -113,7 +123,10 @@ def test_env_vault_key_wins_and_no_key_file_is_created(tmp_path, monkeypatch):
     save_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw-env")
 
     assert not (tmp_path / "data" / ".vault.key").exists()
-    assert site_credentials("parscoders", SettingsStore(tmp_path / "data" / "settings.json")).password == "pw-env"
+    assert (
+        site_credentials("parscoders", SettingsStore(tmp_path / "data" / "settings.json")).password
+        == "pw-env"
+    )
 
 
 def test_wrong_vault_key_fails_loudly_instead_of_using_ciphertext(tmp_path, monkeypatch):

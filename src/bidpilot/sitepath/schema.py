@@ -60,7 +60,7 @@ class Step(BaseModel):
     note: str = Field(default="", max_length=120)
 
     @model_validator(mode="after")
-    def _shape(self) -> "Step":
+    def _shape(self) -> Step:
         if self.op in ("click", "wait_visible", "scroll_into_view"):
             if not self.selector:
                 raise ValueError(f"{self.op} needs a selector")
@@ -116,7 +116,7 @@ class SuccessSpec(BaseModel):
         return check_selector(v) if v else None
 
     @model_validator(mode="after")
-    def _non_empty(self) -> "SuccessSpec":
+    def _non_empty(self) -> SuccessSpec:
         if not (self.url_contains or self.text_contains or self.form_hidden):
             raise ValueError("success needs at least one condition")
         return self
@@ -178,7 +178,7 @@ class Playbook(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _no_secrets(self) -> "Playbook":
+    def _no_secrets(self) -> Playbook:
         if _SECRET_LIKE.search(self.model_dump_json(exclude={"notes"})):
             raise ValueError("playbook contains secret-like text")
         return self

@@ -187,7 +187,13 @@ class Scheduler:
                 )
             elif getattr(report, "systemic_failure", ""):
                 self._paused_until[name] = time.monotonic() + _SYSTEMIC_PAUSE
-                obs.event("source_paused", logging.ERROR, source=name, reason=report.systemic_failure, pause_s=_SYSTEMIC_PAUSE)
+                obs.event(
+                    "source_paused",
+                    logging.ERROR,
+                    source=name,
+                    reason=report.systemic_failure,
+                    pause_s=_SYSTEMIC_PAUSE,
+                )
                 log.error(
                     "[SCHEDULER][PAUSE-SYSTEMIC] source=%s repeated failure category=%s; paused %ss",
                     name,
@@ -196,7 +202,10 @@ class Scheduler:
                 )
             elif getattr(report, "subscription_required", False):
                 self._blocked[name] = "subscription"
-                log.error("[SCHEDULER][PARK-SUBSCRIPTION] source=%s subscription expired / daily limit reached", name)
+                log.error(
+                    "[SCHEDULER][PARK-SUBSCRIPTION] source=%s subscription expired / daily limit reached",
+                    name,
+                )
             elif getattr(report, "authentication_failed", False):
                 self._blocked[name] = "auth"
                 log.error("[SCHEDULER][PARK-AUTH] source=%s login is not verified", name)
@@ -263,7 +272,11 @@ class Scheduler:
                     n=cycle_no,
                     mode="live" if self.app.config.runtime.live else "dry-run",
                     active=active,
-                    paused={k: round(v - time.monotonic()) for k, v in self._paused_until.items() if v > time.monotonic()},
+                    paused={
+                        k: round(v - time.monotonic())
+                        for k, v in self._paused_until.items()
+                        if v > time.monotonic()
+                    },
                     blocked=dict(self._blocked),
                 )
                 if active == []:
@@ -286,7 +299,15 @@ class Scheduler:
                         source=getattr(report, "source", ""),
                         **{
                             k: getattr(report, k, 0)
-                            for k in ("fetched", "new", "duplicates", "submitted", "dry_run", "skipped", "failed")
+                            for k in (
+                                "fetched",
+                                "new",
+                                "duplicates",
+                                "submitted",
+                                "dry_run",
+                                "skipped",
+                                "failed",
+                            )
                         },
                         skip_reasons=dict(getattr(report, "skip_reasons", {}) or {}),
                         errors=list(getattr(report, "errors", []) or [])[:5],
@@ -301,9 +322,19 @@ class Scheduler:
                 if self._blocked and not self._active_sources() and not self._paused_until:
                     # no marketplace left to work on: same outcome as the single-site days
                     reason = "STOP-SUBSCRIPTION" if "subscription" in self._blocked.values() else "STOP-AUTH"
-                    log.error("[SCHEDULER][%s] no usable marketplace left (%s); stopping polling", reason, self._blocked)
+                    log.error(
+                        "[SCHEDULER][%s] no usable marketplace left (%s); stopping polling",
+                        reason,
+                        self._blocked,
+                    )
                     self.request_stop()
-                    obs.event("cycle_end", n=cycle_no, ms=int((time.monotonic() - cycle_started) * 1000), ok=False, stopped=reason)
+                    obs.event(
+                        "cycle_end",
+                        n=cycle_no,
+                        ms=int((time.monotonic() - cycle_started) * 1000),
+                        ok=False,
+                        stopped=reason,
+                    )
                     cycle_ctx.__exit__(None, None, None)
                     break
                 # JavaScript interstitials pause the offending source only;
@@ -313,7 +344,12 @@ class Scheduler:
             except Exception as exc:  # keep the daemon alive no matter what
                 self.consecutive_errors += 1
                 log.exception("Cycle failed (%s in a row)", self.consecutive_errors)
-                obs.event("cycle_error", logging.ERROR, error=f"{type(exc).__name__}: {exc}", in_a_row=self.consecutive_errors)
+                obs.event(
+                    "cycle_error",
+                    logging.ERROR,
+                    error=f"{type(exc).__name__}: {exc}",
+                    in_a_row=self.consecutive_errors,
+                )
                 await self.app.notifiers.dispatch(  # type: ignore[union-attr]
                     Event(kind=EventKind.ERROR, title="خطا در چرخه‌ی اجرا", body=str(exc))
                 )

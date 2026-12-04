@@ -1,4 +1,3 @@
-import asyncio
 from datetime import datetime, timezone
 
 from bidpilot.error_analyzer import analyze_error, analyze_with_llm
@@ -65,7 +64,9 @@ def test_three_identical_site_failures_in_a_row_count_as_systemic():
 
     streak = ("", 0)
     for _ in range(3):
-        streak = BidPipeline._systemic_streak(plan("دکمهٔ «ارسال پیشنهاد» بعد از پر شدن فرم دیده نشد"), *streak)
+        streak = BidPipeline._systemic_streak(
+            plan("دکمهٔ «ارسال پیشنهاد» بعد از پر شدن فرم دیده نشد"), *streak
+        )
     assert streak == ("submit_button_missing", 3)
     assert BidPipeline._systemic_streak(plan("ok", SubmissionStatus.SUBMITTED), *streak) == ("", 0)
     assert BidPipeline._systemic_streak(plan("خطای عجیب"), *streak) == ("", 0)
@@ -77,12 +78,19 @@ async def test_ai_diagnosis_gets_the_page_snapshot_and_no_secrets():
     class FakeLLM:
         async def complete(self, system, prompt, max_tokens=0):
             seen["prompt"] = prompt
-            return type("R", (), {"text": '{"title": "سقف روزانه پر شده", "action": "فردا", "retry": "later"}'})()
+            return type(
+                "R", (), {"text": '{"title": "سقف روزانه پر شده", "action": "فردا", "retry": "later"}'}
+            )()
 
     out = await analyze_with_llm(
         "دکمه پیدا نشد",
         FakeLLM(),
-        context={"path": "/project/1", "title": "t", "notices": ["پیام سایت"], "text_head": "متن صفحه password=hunter2xx"},
+        context={
+            "path": "/project/1",
+            "title": "t",
+            "notices": ["پیام سایت"],
+            "text_head": "متن صفحه password=hunter2xx",
+        },
     )
     assert out["title"] == "سقف روزانه پر شده" and out["retry"] == "later"
     assert "پیام سایت" in seen["prompt"] and "hunter2xx" not in seen["prompt"]
@@ -123,7 +131,9 @@ async def test_a_paid_for_proposal_is_reused_after_a_transient_site_failure():
     pipe = BidPipeline.__new__(BidPipeline)
     pipe.generator, pipe.live, pipe.sources, pipe.notifiers = Gen(), True, {"s": Src()}, Notifiers()
     pipe.user_chat_id = ""
-    project = Project(source="s", external_id="1", title="t", description="d", url="http://x/1", budget=Budget(min=1, max=2))
+    project = Project(
+        source="s", external_id="1", title="t", description="d", url="http://x/1", budget=Budget(min=1, max=2)
+    )
     pricing = SimpleNamespace(rationale="r")
 
     first = await pipe._propose_and_submit(project, RunReport(source="s"), pricing, 100, 5)

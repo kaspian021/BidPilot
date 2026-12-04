@@ -7,7 +7,6 @@ directly to real bidding behaviour.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import timedelta
 
 
 @dataclass(frozen=True)
@@ -173,6 +172,7 @@ def _apply_overrides(plan: Plan) -> Plan:
     """If admin changed price/limits via /admin_set, reflect it instantly."""
     try:
         from ..settings_store import get_store
+
         store = get_store()
         # price override
         price = store.get(f"admin.plans.{plan.id}.price_toman")
@@ -180,7 +180,14 @@ def _apply_overrides(plan: Plan) -> Plan:
         rec = store.get(f"admin.plans.{plan.id}.recommended")
         # limits overrides
         limits_kwargs: dict = {}
-        for f in ["max_bids_per_hour","max_bids_per_day","max_bids_per_month","min_seconds_between_bids","max_active_sites","max_projects_per_poll"]:
+        for f in [
+            "max_bids_per_hour",
+            "max_bids_per_day",
+            "max_bids_per_month",
+            "min_seconds_between_bids",
+            "max_active_sites",
+            "max_projects_per_poll",
+        ]:
             v = store.get(f"admin.plans.{plan.id}.limits.{f}")
             if v is not None:
                 try:
@@ -196,26 +203,43 @@ def _apply_overrides(plan: Plan) -> Plan:
                 max_bids_per_hour=limits_kwargs.get("max_bids_per_hour", plan.limits.max_bids_per_hour),
                 max_bids_per_day=limits_kwargs.get("max_bids_per_day", plan.limits.max_bids_per_day),
                 max_bids_per_month=limits_kwargs.get("max_bids_per_month", plan.limits.max_bids_per_month),
-                min_seconds_between_bids=limits_kwargs.get("min_seconds_between_bids", plan.limits.min_seconds_between_bids),
-                max_projects_per_poll=limits_kwargs.get("max_projects_per_poll", plan.limits.max_projects_per_poll),
+                min_seconds_between_bids=limits_kwargs.get(
+                    "min_seconds_between_bids", plan.limits.min_seconds_between_bids
+                ),
+                max_projects_per_poll=limits_kwargs.get(
+                    "max_projects_per_poll", plan.limits.max_projects_per_poll
+                ),
                 max_active_sites=limits_kwargs.get("max_active_sites", plan.limits.max_active_sites),
                 priority_queue=plan.limits.priority_queue,
             )
         return Plan(
-            id=plan.id, title=plan.title, title_en=plan.title_en, tagline=plan.tagline,
+            id=plan.id,
+            title=plan.title,
+            title_en=plan.title_en,
+            tagline=plan.tagline,
             price_toman=int(price) if price is not None else plan.price_toman,
             period_days=int(period) if period is not None else plan.period_days,
-            limits=new_limits, features=plan.features, badge=plan.badge, color=plan.color,
+            limits=new_limits,
+            features=plan.features,
+            badge=plan.badge,
+            color=plan.color,
             recommended=bool(rec) if rec is not None else plan.recommended,
             zarinpal_plan_id=plan.zarinpal_plan_id,
         )
     except Exception:
         return plan
 
+
 def get_plan(plan_id: str) -> Plan:
     key = (plan_id or "free").strip().lower()
     if key not in PLANS:
-        aliases = {"basic": "starter", "standard": "starter", "premium": "pro", "gold": "elite", "enterprise": "elite"}
+        aliases = {
+            "basic": "starter",
+            "standard": "starter",
+            "premium": "pro",
+            "gold": "elite",
+            "enterprise": "elite",
+        }
         key = aliases.get(key, "free")
     base = PLANS[key]
     return _apply_overrides(base)
@@ -236,7 +260,13 @@ def compare_features() -> list[dict]:
     rows = [
         ("پیشنهاد در ساعت", {p.id: p.limits.max_bids_per_hour for p in plans}),
         ("پیشنهاد در روز", {p.id: p.limits.max_bids_per_day for p in plans}),
-        ("پیشنهاد در ماه", {p.id: ("نامحدود" if p.limits.max_bids_per_month >= 999_999 else p.limits.max_bids_per_month) for p in plans}),
+        (
+            "پیشنهاد در ماه",
+            {
+                p.id: ("نامحدود" if p.limits.max_bids_per_month >= 999_999 else p.limits.max_bids_per_month)
+                for p in plans
+            },
+        ),
         ("سایت همزمان", {p.id: p.limits.max_active_sites for p in plans}),
         ("پروژه در هر دور", {p.id: p.limits.max_projects_per_poll for p in plans}),
         ("فاصلهٔ بین پیشنهادها", {p.id: f"{p.limits.min_seconds_between_bids} ثانیه" for p in plans}),

@@ -49,7 +49,9 @@ class UserAccountRow(Base):
     plan_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), server_default=func.now(), onupdate=func.now()
+    )
     # JSON blob for per-user settings mirroring settings_store (profile, filters, etc.)
     settings_json: Mapped[str] = mapped_column(Text, default="{}")
     # stats cache
@@ -83,7 +85,9 @@ class PaymentRow(Base):
     amount_toman: Mapped[int] = mapped_column(Integer)
     authority: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
     ref_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    status: Mapped[str] = mapped_column(String(32), default="created")  # created, sent, verified, failed, cancelled
+    status: Mapped[str] = mapped_column(
+        String(32), default="created"
+    )  # created, sent, verified, failed, cancelled
     gateway: Mapped[str] = mapped_column(String(32), default="zarinpal")
     zarinpal_response: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now())

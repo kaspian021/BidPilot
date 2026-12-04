@@ -23,7 +23,22 @@ from .login_schema import LoginInput, LoginPath
 log = logging.getLogger(__name__)
 
 _SETTLE_S = 12.0
-_ERROR_WORDS = ("اشتباه", "نادرست", "نامعتبر", "صحیح نیست", "یافت نشد", "نشد", "خطا", "منقضی", "invalid", "incorrect", "wrong", "error")
+_ERROR_WORDS = (
+    "اشتباه",
+    "نادرست",
+    "نامعتبر",
+    "صحیح نیست",
+    "یافت نشد",
+    "نشد",
+    "خطا",
+    "منقضی",
+    "invalid",
+    "incorrect",
+    "wrong",
+    "error",
+)
+
+
 def _bare(host: str) -> str:
     host = (host or "").casefold()
     return host[4:] if host.startswith("www.") else host
@@ -97,7 +112,9 @@ class LoginSession:
         try:
             from playwright.async_api import async_playwright
         except ImportError:
-            return LoginOutcome("transient", "افزونهٔ مرورگر نصب نیست (python -m playwright install chromium).")
+            return LoginOutcome(
+                "transient", "افزونهٔ مرورگر نصب نیست (python -m playwright install chromium)."
+            )
         try:
             self._pw = await async_playwright().start()
             self._browser = await bs.launch_browser(self._pw)
@@ -134,7 +151,9 @@ class LoginSession:
     def _need_input(self) -> LoginOutcome:
         assert self.path is not None
         phase = self.path.phases[self.phase]
-        return LoginOutcome("need_input", inputs=list(phase.inputs), path=self.path, user_note=self.path.user_note)
+        return LoginOutcome(
+            "need_input", inputs=list(phase.inputs), path=self.path, user_note=self.path.user_note
+        )
 
     # ---------------------------------------------------------------- submit
     async def submit(self, values: list[str]) -> LoginOutcome:
@@ -149,7 +168,7 @@ class LoginSession:
             for selector in phase.pre_clicks:
                 await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
                 await asyncio.sleep(0.3)
-            for item, value in zip(phase.inputs, values):
+            for item, value in zip(phase.inputs, values, strict=True):
                 control = page.locator(item.selector).first
                 await control.wait_for(state="visible", timeout=6_000)
                 kind = "amount" if _DIGITS.match(value) else "text"
@@ -221,10 +240,18 @@ class LoginSession:
         if self.path.expects_more and self.llm is not None and elapsed > 1.5 and len(self.path.phases) < 3:
             phase, more, reason = await ll.describe_next_phase(page, self.llm)
             if phase is None:
-                return None if reason.startswith("not_understood") else LoginOutcome(
-                    "bad_login", "سایت مرحلهٔ بعدی را نشان نداد؛ شاید مقدار واردشده درست نبود.", path=self.path
+                return (
+                    None
+                    if reason.startswith("not_understood")
+                    else LoginOutcome(
+                        "bad_login",
+                        "سایت مرحلهٔ بعدی را نشان نداد؛ شاید مقدار واردشده درست نبود.",
+                        path=self.path,
+                    )
                 )
-            self.path = self.path.model_copy(update={"phases": [*self.path.phases, phase], "expects_more": more})
+            self.path = self.path.model_copy(
+                update={"phases": [*self.path.phases, phase], "expects_more": more}
+            )
             self.phase += 1
             self.learned_live = True
             return self._need_input()

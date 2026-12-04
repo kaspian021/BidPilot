@@ -17,7 +17,8 @@ import asyncio
 import logging
 import re
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from .. import obs
 from ..models import SubmissionResult, SubmissionStatus
@@ -58,7 +59,13 @@ def legacy_failure_is_structural(result: SubmissionResult) -> bool:
 
 
 class SitePathManager:
-    def __init__(self, store: PlaybookStore | None = None, *, runner: Runner | None = None, learner: Learner | None = None):
+    def __init__(
+        self,
+        store: PlaybookStore | None = None,
+        *,
+        runner: Runner | None = None,
+        learner: Learner | None = None,
+    ):
         self.store = store or PlaybookStore()
         self._runner = runner
         self._learner = learner
@@ -105,7 +112,9 @@ class SitePathManager:
         version, playbook = active
         return await self._play(site, (version, playbook), run_kwargs, llm_factory, learn_kwargs)
 
-    async def _play(self, site, active, run_kwargs, llm_factory, learn_kwargs, *, healed: bool = False) -> SubmissionResult:
+    async def _play(
+        self, site, active, run_kwargs, llm_factory, learn_kwargs, *, healed: bool = False
+    ) -> SubmissionResult:
         version, playbook = active
         result = await self._run()(playbook, version=version, **run_kwargs)
         debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
@@ -128,7 +137,9 @@ class SitePathManager:
         threshold = RELEARN_AFTER if ok_before else RELEARN_AFTER_UNVERIFIED
         if streak >= threshold and self.store.can_relearn(site, DAILY_RELEARN_CAP):
             hint = f"The stored path (version {version}) stopped working: {result.message[:160]}"
-            fresh = await self._learn_and_store(site, llm_factory, learn_kwargs, origin="relearned", hint=hint)
+            fresh = await self._learn_and_store(
+                site, llm_factory, learn_kwargs, origin="relearned", hint=hint
+            )
             if fresh is not None:
                 result = await self._play(site, fresh, run_kwargs, llm_factory, learn_kwargs, healed=True)
                 result.payload_debug = {**(result.payload_debug or {}), "playbook_relearned": True}
@@ -149,7 +160,9 @@ class SitePathManager:
                 self.store.mark_relearn(site)
             started = time.monotonic()
             try:
-                outcome = await self._learn()(site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs)
+                outcome = await self._learn()(
+                    site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs
+                )
             except Exception as exc:  # noqa: BLE001 - learning must never break a bid
                 log.warning("[PLAYBOOK] learn crashed site=%s error_type=%s", site, type(exc).__name__)
                 self._cooldown[site] = time.monotonic() + _LEARN_COOLDOWN_TRANSIENT

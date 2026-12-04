@@ -78,8 +78,12 @@ async def test_gap_is_per_user_across_all_sites():
 async def test_simultaneous_sites_share_the_gap_and_the_caps():
     gate = UsageGate()
     repo = _Repo()
-    first = RateLimiter(RuntimeConfig(), repo, user_chat_id="7", subscription_manager=_Manager("pro"), gate=gate)  # type: ignore[arg-type]
-    second = RateLimiter(RuntimeConfig(), repo, user_chat_id="7", subscription_manager=_Manager("pro"), gate=gate)  # type: ignore[arg-type]
+    first = RateLimiter(
+        RuntimeConfig(), repo, user_chat_id="7", subscription_manager=_Manager("pro"), gate=gate
+    )  # type: ignore[arg-type]
+    second = RateLimiter(
+        RuntimeConfig(), repo, user_chat_id="7", subscription_manager=_Manager("pro"), gate=gate
+    )  # type: ignore[arg-type]
 
     async with first.slot("parscoders") as decision:
         assert decision.allowed

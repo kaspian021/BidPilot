@@ -130,8 +130,22 @@ class LoginSession:
                 )
             except Exception:  # noqa: BLE001 - detached frames are non-main-frame requests
                 pass
+            parsed = urlsplit(request_url)
+            auth_target = bool(
+                re.search(
+                    r"(?:^|[.-])(?:accounts?|identity|auth|sso|login)(?:[.-]|$)",
+                    parsed.hostname or "",
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"/(?:auth|oauth2?|sso|login|log-in|signin|sign-in|token|session|identity|verify|verification|otp)(?:/|$)",
+                    parsed.path,
+                    re.IGNORECASE,
+                )
+            )
             if main_frame_navigation or (
                 self._monitor_external_auth
+                and auth_target
                 and resource_type in {"document", "xhr", "fetch", "script", "websocket"}
             ):
                 self._external_request_blocked = True

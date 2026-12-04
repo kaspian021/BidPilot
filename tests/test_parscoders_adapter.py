@@ -13,8 +13,8 @@ import respx
 from bidpilot.config import AppConfig, Profile, RuntimeConfig, Secrets
 from bidpilot.credentials import SiteCredentials
 from bidpilot.models import Budget, Project, Proposal, SubmissionResult, SubmissionStatus
-from bidpilot.sources.parscoders.adapter import ParscodersSource
 from bidpilot.sources.base import SourceError
+from bidpilot.sources.parscoders.adapter import ParscodersSource
 
 @pytest.fixture(autouse=True)
 def _allow_adapter_contract_tests_to_reach_the_http_form(monkeypatch):

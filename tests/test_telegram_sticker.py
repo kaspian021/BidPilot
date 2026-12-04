@@ -39,7 +39,9 @@ def test_telegram_api_uploads_hourglass_as_multipart_webp():
 
 def test_telegram_api_rejects_non_webp_sticker_bytes():
     async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": True})))
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": True}))
+        )
         api = TelegramAPI("TEST_TOKEN", client=client)
         try:
             with pytest.raises(BotAPIError):

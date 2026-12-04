@@ -267,6 +267,18 @@ class LoginWizard:
             for index, option in enumerate(self.method_options, 1):
                 description = f" — {escape(option.description)}" if option.description else ""
                 lines.append(f"{index}) <b>{escape(option.label)}</b>{description}")
+                kinds = {
+                    item.kind for phase in option.phases for item in phase.inputs
+                }
+                if "password" in kinds and "otp" in kinds:
+                    security = "نیازمند گذرواژه و کد یک‌بارمصرف؛ هر دو فقط برای همین ورود مصرف می‌شوند."
+                elif "password" in kinds:
+                    security = "گذرواژه فقط در مرورگر ایزوله برای همین ورود مصرف می‌شود."
+                elif "otp" in kinds:
+                    security = "این روش به کد یک‌بارمصرف وابسته است؛ کد فقط برای همین نشست مصرف می‌شود."
+                else:
+                    security = "این روش فقط شناسه یا اطلاعات غیررمزیِ نمایش‌داده‌شده را می‌خواهد."
+                lines.append(f"   🔒 {security}")
             lines.append("شمارهٔ روش را بفرست؛ برای لغو /cancel.")
             lines.append(
                 "🔒 امنیت: رمز و کد یک‌بارمصرف فقط در مرورگر ایزوله وارد می‌شوند و در مسیر مشترک ذخیره نمی‌شوند؛ "

@@ -131,8 +131,20 @@ class LoginSession:
             nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
             await bs._settle_page(self._page)
             if nav is not None and nav.status >= 400:
+                if self.path is not None and nav.status in (404, 410):
+                    return LoginOutcome(
+                        "structural",
+                        f"مسیر ورود ذخیره‌شده دیگر وجود ندارد (HTTP {nav.status}).",
+                        path=self.path,
+                    )
                 return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
             if not same_site(str(self._page.url), self.base_url):
+                if self.path is not None:
+                    return LoginOutcome(
+                        "structural",
+                        "مسیر ورود اکنون به دامنهٔ دیگری هدایت می‌شود؛ مسیر قبلی معتبر نیست.",
+                        path=self.path,
+                    )
                 return LoginOutcome("failed", "صفحهٔ ورود به دامنهٔ دیگری هدایت شد؛ متوقف شد.")
             if await ll.has_captcha(self._page):
                 return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")

@@ -994,6 +994,22 @@ class HtmlMarketSource(Source):
         bid_cfg = self.settings.get("bid") or {}
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
+            # Existing source objects may outlive an admin approval callback;
+            # refresh only server-owned critical fields from the class defaults.
+            bid_cfg = dict(bid_cfg)
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    bid_cfg[key] = trusted_bid[key]
+                else:
+                    bid_cfg.pop(key, None)
+            self.settings["bid"] = bid_cfg
             if trusted_bid.get("enabled") is not True:
                 reason = str(trusted_bid.get("disabled_reason") or "").strip()
                 detail = f" جزئیات بررسی: {reason}" if reason else ""

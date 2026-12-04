@@ -77,7 +77,8 @@ def site_login_path_ready(site: str) -> bool:
 def site_ready(store: SettingsStore, chat_id: str | int, site: str) -> bool:
     if site == "mock":
         return True
-    return site_credentials(site, store, chat_id=chat_id).ready and site_login_path_ready(site)
+    credentials = site_credentials(site, store, chat_id=chat_id)
+    return credentials.verified_ready and site_login_path_ready(site)
 
 
 @dataclass

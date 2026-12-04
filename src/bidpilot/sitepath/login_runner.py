@@ -140,13 +140,11 @@ class LoginSession:
                     )
                 return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
             if not same_site(str(self._page.url), self.base_url):
-                if self.path is not None:
-                    return LoginOutcome(
-                        "structural",
-                        "مسیر ورود اکنون به دامنهٔ دیگری هدایت می‌شود؛ مسیر قبلی معتبر نیست.",
-                        path=self.path,
-                    )
-                return LoginOutcome("failed", "صفحهٔ ورود به دامنهٔ دیگری هدایت شد؛ متوقف شد.")
+                return LoginOutcome(
+                    "external_auth",
+                    "صفحهٔ ورود به دامنهٔ دیگری هدایت می‌شود؛ ورود خودکار به ارائه‌دهندهٔ بیرونی مجاز نیست.",
+                    path=self.path,
+                )
             if await ll.has_captcha(self._page):
                 return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
             if self.path is not None:
@@ -303,13 +301,11 @@ class LoginSession:
         page, start = self._page, time.monotonic()
         while (elapsed := time.monotonic() - start) < _SETTLE_S:
             await asyncio.sleep(0.5)
-            # Never let a form submission silently hand the authenticated browser to another host.
-            # OAuth flows that leave the marketplace are stopped and can use the explicit fallback.
+            # Never submit or continue credentials on an external identity provider.
             if not same_site(str(page.url), self.base_url):
                 return LoginOutcome(
-                    "failed",
-                    "سایت ورود را به دامنهٔ دیگری هدایت کرد؛ برای امنیت نشست متوقف شد. "
-                    "در صورت نیاز از روش اتصال دستی نشست استفاده کن.",
+                    "external_auth",
+                    "سایت به ارائه‌دهندهٔ ورود بیرونی هدایت شد؛ ادامهٔ ورود خودکار متوقف شد.",
                     path=self.path,
                 )
             if await ll.has_captcha(page):

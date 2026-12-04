@@ -216,8 +216,9 @@ class SiteAnalysis(BaseModel):
             raise ValueError("at least one concrete evidence item is required")
         return self
 
-    def market_config(self, base_url: str) -> dict[str, Any]:
-        """Build the existing HtmlMarketSource YAML-compatible configuration."""
+    def market_config(self, base_url: str, *, bid_enabled: bool = False) -> dict[str, Any]:
+        """Build the existing HtmlMarketSource configuration with a separate live-bid switch."""
+        bid_enabled = bool(bid_enabled and self.bid_ready)
         card_selectors = [self.card_selector, "article.project-card", ".project-card", "article", ".job-card"]
         title_selectors = [self.title_selector, "h2 a", "h3 a", ".project-title a"]
         link_selectors = [self.project_link_selector, "h2 a", "h3 a", "a[href*='/project']"]
@@ -265,17 +266,19 @@ class SiteAnalysis(BaseModel):
                 "mode": "form",
                 # Custom-site bidding stays disabled until the real detail-page
                 # form and its required controls have been validated.
-                "enabled": self.bid_ready,
-                "disabled_reason": "" if self.bid_ready else self.bid_validation_note,
-                "browser_submit": self.bid_ready,
-                "form_selectors": [self.bid_form_selector] if self.bid_ready else [],
+                "enabled": bid_enabled,
+                "disabled_reason": "" if bid_enabled else (
+                    self.bid_validation_note if not self.bid_ready else "فعال‌سازی ارسال زنده هنوز توسط مدیر انجام نشده است."
+                ),
+                "browser_submit": bid_enabled,
+                "form_selectors": [self.bid_form_selector] if bid_enabled else [],
                 "fields": {
-                    "amount": [self.amount_selector] if self.bid_ready else [],
-                    "description": [self.proposal_selector] if self.bid_ready else [],
-                    "days": [self.days_selector] if self.bid_ready and self.days_selector else [],
+                    "amount": [self.amount_selector] if bid_enabled else [],
+                    "description": [self.proposal_selector] if bid_enabled else [],
+                    "days": [self.days_selector] if bid_enabled and self.days_selector else [],
                 },
                 "include_hidden": True,
-                "success_text_contains": self.success_markers if self.bid_ready else [],
+                "success_text_contains": self.success_markers if bid_enabled else [],
                 "failure_text_contains": ["قبلاً پیشنهاد", "قبلا پیشنهاد", "وارد شوید", "اعتبار کافی", "خطا"],
             },
             "auth": {
@@ -299,6 +302,9 @@ def _site_key(host: str, records: list[dict[str, Any]]) -> str:
     return candidate[:40]
 
 
+_SITE_REGISTRY_LOCK = threading.RLock()
+
+
 class SiteRegistryStore:
     """Atomic, shared-on-this-install store for pending and approved site metadata."""
 
@@ -306,7 +312,8 @@ class SiteRegistryStore:
         default = os.environ.get("BIDPILOT_SITE_REGISTRY_DIR", "data/site_registry")
         self.root = Path(root or default)
         self.path = self.root / "sites.json"
-        self._lock = threading.RLock()
+        # All store instances in this process share one lock around read-modify-write.
+        self._lock = _SITE_REGISTRY_LOCK
 
     def _load(self) -> list[dict[str, Any]]:
         try:
@@ -352,8 +359,14 @@ class SiteRegistryStore:
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "approved_by": None,
                 "approved_at": None,
+                "bid_ready": analysis.bid_ready,
+                "bid_enabled": False,
+                "bid_validation_note": analysis.bid_validation_note,
+                "bid_enabled_by": None,
+                "bid_enabled_at": None,
                 "analysis": analysis.model_dump(mode="json"),
-                "config": analysis.market_config(base_url),
+                # Publishing a site never implicitly authorizes live proposal submission.
+                "config": analysis.market_config(base_url, bid_enabled=False),
             }
             records.append(record)
             self._save(records)
@@ -378,12 +391,50 @@ class SiteRegistryStore:
                     if record.get("status") != "pending_review":
                         raise ValueError("این درخواست دیگر در انتظار تأیید نیست.")
                     SiteAnalysis.model_validate(record.get("analysis") or {})
+                    analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
                     record["status"] = "approved"
                     record["approved_by"] = str(admin_id)
                     record["approved_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    record["bid_ready"] = analysis.bid_ready
+                    record["bid_enabled"] = False
+                    record["bid_validation_note"] = analysis.bid_validation_note
+                    record["bid_enabled_by"] = None
+                    record["bid_enabled_at"] = None
+                    record["config"] = analysis.market_config(
+                        str(record.get("base_url") or ""), bid_enabled=False
+                    )
                     self._save(records)
                     return dict(record)
             raise KeyError("درخواست سایت پیدا نشد.")
+
+    def enable_bidding(self, site_id: str, *, admin_id: str) -> dict[str, Any]:
+        """Enable live bids only after publication and a server-verified form inspection."""
+        with self._lock:
+            records = self._load()
+            for record in records:
+                if record.get("site_id") != site_id:
+                    continue
+                if record.get("status") != "approved":
+                    raise ValueError("ابتدا باید انتشار سایت توسط مدیر تأیید شود.")
+                analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
+                if not analysis.bid_ready:
+                    raise ValueError(
+                        "فرم ارسال پیشنهاد از نظر فنی آماده نیست؛ سایت فقط برای مشاهده قابل انتشار است. "
+                        + analysis.bid_validation_note
+                    )
+                if record.get("bid_enabled"):
+                    raise ValueError("ارسال پیشنهاد برای این سایت قبلاً فعال شده است.")
+                record["bid_ready"] = True
+                record["bid_enabled"] = True
+                record["bid_validation_note"] = analysis.bid_validation_note
+                record["bid_enabled_by"] = str(admin_id)
+                record["bid_enabled_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                record["config"] = analysis.market_config(
+                    str(record.get("base_url") or ""), bid_enabled=True
+                )
+                self._save(records)
+                return dict(record)
+            raise KeyError("سایت تأییدشده پیدا نشد.")
 
     def reject(self, site_id: str, *, admin_id: str, reason: str = "") -> dict[str, Any]:
         with self._lock:
@@ -401,7 +452,36 @@ class SiteRegistryStore:
             raise KeyError("درخواست سایت پیدا نشد.")
 
     def approved(self) -> list[dict[str, Any]]:
-        return self.list(status="approved")
+        """Return approved sites, migrating legacy records to the read-only default."""
+        with self._lock:
+            records = self._load()
+            changed = False
+            approved: list[dict[str, Any]] = []
+            for record in records:
+                if record.get("status") != "approved":
+                    continue
+                try:
+                    analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
+                    bid_enabled = bool(record.get("bid_enabled") and analysis.bid_ready)
+                    config = analysis.market_config(
+                        str(record.get("base_url") or ""), bid_enabled=bid_enabled
+                    )
+                except (TypeError, ValueError, ValidationError):
+                    log.warning(
+                        "[SITE_REGISTRY] skipping invalid approved record site_id=%s",
+                        record.get("site_id"),
+                    )
+                    continue
+                if record.get("config") != config or record.get("bid_enabled") is not bid_enabled:
+                    record["config"] = config
+                    record["bid_enabled"] = bid_enabled
+                    record["bid_ready"] = analysis.bid_ready
+                    record["bid_validation_note"] = analysis.bid_validation_note
+                    changed = True
+                approved.append(dict(record))
+            if changed:
+                self._save(records)
+            return approved
 
 
 _registry: SiteRegistryStore | None = None

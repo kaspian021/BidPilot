@@ -35,7 +35,6 @@ def make_service(tmp_path, monkeypatch):
     return BotService(store, api, config_path=str(ROOT / "config" / "config.yaml")), api, store
 
 
-
 async def test_owner_global_auto_method_starts_the_selected_sites_ai_login(tmp_path, monkeypatch):
     service, _api, store = make_service(tmp_path, monkeypatch)
     store.set("marketplace.name", "ponisha")

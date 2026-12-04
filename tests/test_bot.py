@@ -654,3 +654,24 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
     assert get_user(store, "777", "credentials.ponisha.method") == "cookie"
     assert called == ["777"] and "777" not in service._login_wizards
     assert "s3cret" not in repr(store._data if hasattr(store, "_data") else "")
+
+
+def test_profile_command_keeps_per_user_queue_and_hides_legacy_global_error(tmp_path, monkeypatch):
+    import asyncio
+
+    service, api, store = make_service(tmp_path, monkeypatch)
+    pending = {"type": "file", "value": str(tmp_path / "private-resume.pdf")}
+    store.update(
+        {
+            "users.777.profile.import_pending": pending,
+            # This legacy global value may belong to another account.
+            "profile.import_error": "خطای خصوصی کاربر دیگر",
+        }
+    )
+
+    asyncio.run(service._cmd_profile("777"))
+
+    assert "در صف واردسازی است" in api.last_text
+    assert "خطای خصوصی کاربر دیگر" not in api.last_text
+    assert "profile:retry" in str(api.sent[-1][2])
+    assert store.get("users.777.profile.import_pending") == pending

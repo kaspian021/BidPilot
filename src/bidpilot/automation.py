@@ -137,6 +137,17 @@ class Automation:
         # sources read the account of the *ambient* user while they are constructed
         with user_scope(chat_id):
             app = build_application(cfg, secrets) if secrets is not None else build_application(cfg)
+            # A user-selected, administrator-approved custom site may not be listed in
+            # the static YAML config.sources collection. Instantiate it from the
+            # declarative Site Registry while the user's credential scope is active.
+            if sites:
+                from .config import get_secrets
+                from .sources import create_source
+
+                runtime_secrets = secrets if secrets is not None else get_secrets()
+                for site in sites:
+                    if site not in app.sources:
+                        app.sources[site] = create_source(site, {}, cfg, runtime_secrets)
         try:
             app.user_chat_id = str(chat_id) if chat_id is not None else None
         except Exception:  # pragma: no cover - exotic fakes

@@ -12,7 +12,7 @@ import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .schema import Playbook, PlaybookError, parse_playbook
 
@@ -26,13 +26,22 @@ def _today() -> str:
 
 
 class PlaybookStore:
-    def __init__(self, root: str | Path = "data/sitepaths") -> None:
+    def __init__(
+        self,
+        root: str | Path = "data/sitepaths",
+        *,
+        suffix: str = "",
+        parser: Callable[..., Any] = parse_playbook,
+    ) -> None:
+        """``suffix``/``parser`` let the same store keep another kind of path (e.g. login)."""
         self.root = Path(root)
+        self.suffix = suffix
+        self._parse = parser
 
     # ------------------------------------------------------------- file i/o
     def _file(self, site: str) -> Path:
         safe = "".join(c for c in site.lower() if c.isalnum() or c in "-_")[:40] or "site"
-        return self.root / f"{safe}.json"
+        return self.root / f"{safe}{self.suffix}.json"
 
     def _load(self, site: str) -> dict[str, Any]:
         path = self._file(site)
@@ -70,7 +79,7 @@ class PlaybookStore:
             if not entry:
                 return None
             try:
-                return int(entry["version"]), parse_playbook(entry["playbook"], site=site)
+                return int(entry["version"]), self._parse(entry["playbook"], site=site)
             except (PlaybookError, KeyError, TypeError, ValueError):
                 return None
 
@@ -83,10 +92,16 @@ class PlaybookStore:
     def sites(self) -> list[str]:
         if not self.root.exists():
             return []
-        return sorted(p.stem for p in self.root.glob("*.json"))
+        names = []
+        for p in self.root.glob(f"*{self.suffix}.json"):
+            stem = p.stem[: -len(self.suffix)] if self.suffix else p.stem
+            if not self.suffix and "." in p.stem:
+                continue  # another kind's file (e.g. ponisha.login.json)
+            names.append(stem)
+        return sorted(names)
 
     # --------------------------------------------------------------- writing
-    def save_new(self, site: str, playbook: Playbook, *, activate: bool = True) -> int:
+    def save_new(self, site: str, playbook: Any, *, activate: bool = True) -> int:
         """Store a validated playbook as a new version and (by default) make it active."""
         with _lock:
             data = self._load(site)

@@ -1,0 +1,95 @@
+"""Shared login paths: reuse what a previous user proved, learn only when nothing is stored."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin
+
+from .. import obs
+from .login_runner import LoginOutcome, LoginSession
+from .login_schema import LoginPath, parse_login_path
+from .store import PlaybookStore
+
+log = logging.getLogger(__name__)
+
+RELEARN_AFTER = 2
+DAILY_RELEARN_CAP = 2
+
+
+class LoginPathManager:
+    def __init__(self, store: PlaybookStore | None = None) -> None:
+        self.store = store or PlaybookStore(Path("data/sitepaths"), suffix=".login", parser=parse_login_path)
+
+    def stored(self, site: str) -> tuple[int, LoginPath] | None:
+        """The shared path, unless it keeps failing and a re-learn is allowed."""
+        active = self.store.active(site)
+        if active is None:
+            return None
+        version, path = active
+        stats = self.store.stats(site, version)
+        if int(stats.get("streak", 0)) >= RELEARN_AFTER and self.store.can_relearn(site, DAILY_RELEARN_CAP):
+            return None
+        return active
+
+    def new_session(
+        self,
+        *,
+        site: str,
+        base_url: str,
+        login_url: str,
+        llm: Any | None,
+        user_agent: str = "",
+        hint: str = "",
+    ) -> tuple[LoginSession, int | None]:
+        """(session, stored_version). With a stored path the LLM is not needed at all."""
+        active = self.stored(site)
+        path = active[1] if active else None
+        if path is not None:
+            login_url = urljoin(base_url, path.login_path)
+        return (
+            LoginSession(site=site, base_url=base_url, login_url=login_url, path=path, llm=llm, user_agent=user_agent, hint=hint),
+            active[0] if active else None,
+        )
+
+    def record(self, site: str, version: int | None, session: LoginSession, outcome: LoginOutcome) -> None:
+        """Remember what happened: save proven paths, count structural breakage of stored ones."""
+        if outcome.status == "ok" and outcome.path is not None:
+            if version is None or session.learned_live:
+                relearn = self.store.active(site) is not None  # a stored path that kept failing
+                if relearn:
+                    self.store.mark_relearn(site)
+                new = self.store.save_new(site, outcome.path.model_copy(update={"origin": "relearned" if relearn else "learned"}))
+                self.store.record(site, new, True)
+                obs.event("login_path_saved", site=site, version=new, method=outcome.path.method)
+            else:
+                self.store.record(site, version, True)
+        elif outcome.status == "structural" and version is not None:
+            streak = self.store.record(site, version, False)
+            obs.event("login_path_broken", site=site, version=version, streak=streak)
+        # bad_login / captcha / transient are about the user or the site, never about the path
+
+
+_manager: dict[str, LoginPathManager] = {}
+
+
+def get_login_manager(data_dir: str = "data") -> LoginPathManager:
+    if data_dir not in _manager:
+        _manager[data_dir] = LoginPathManager(
+            PlaybookStore(Path(data_dir) / "sitepaths", suffix=".login", parser=parse_login_path)
+        )
+    return _manager[data_dir]
+
+
+def site_login_target(site: str) -> tuple[str, str]:
+    """(base_url, absolute login url) for a registered site, from its config.yaml."""
+    from ..sources import get_source_class
+    from ..sources.html_market import load_yaml_settings
+
+    cls = get_source_class(site)
+    settings = load_yaml_settings(getattr(cls, "config_file", Path("config.yaml")))
+    base_url = str(settings.get("base_url") or getattr(cls, "default_base_url", "") or "").rstrip("/")
+    auth = settings.get("auth") or {}
+    path = str(auth.get("login_url") or auth.get("login_path") or "/login")
+    return base_url, urljoin(base_url + "/", path.lstrip("/")) if not path.startswith("http") else path

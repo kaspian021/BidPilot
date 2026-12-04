@@ -1,0 +1,188 @@
+"""AI analysis of a login page: which values must the user provide, and what to click.
+
+Runs on the *user's* machine with the user's own LLM key. The page is opened without any
+credentials, so nothing secret can reach the model; the snapshot has no hidden inputs and
+no field values.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
+
+from ..jsonparse import parse_json_object
+from ..logging_utils import scrub_sensitive
+from ..sources import browser_submit as bs
+from .login_schema import LoginPath, LoginPhase, parse_login_path
+from .schema import PlaybookError
+
+log = logging.getLogger(__name__)
+
+_SNAPSHOT_CHARS = 5500
+_CAPTCHA_JS = """
+() => {
+  const sel = 'iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],iframe[src*="captcha"],'
+    + '.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey],img[src*="captcha" i],input[name*="captcha" i]';
+  for (const el of document.querySelectorAll(sel)) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return true;
+  }
+  return false;
+}
+"""
+_SNAPSHOT_JS = """
+() => {
+  const vis = (el) => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const out = [];
+  for (const el of document.querySelectorAll('input,textarea,select,button,a,[role=tab],[role=button],label,form')) {
+    const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && type === 'hidden') continue;
+    if (tag !== 'form' && !vis(el)) continue;
+    const item = {t: tag};
+    for (const a of ['id', 'name', 'type', 'placeholder', 'autocomplete', 'inputmode', 'for', 'role', 'aria-label', 'href', 'action']) {
+      const v = el.getAttribute(a); if (v) item[a] = v.slice(0, 70);
+    }
+    const cls = (el.getAttribute('class') || '').split(/\\s+/).filter(Boolean).slice(0, 3).join('.');
+    if (cls) item.c = cls.slice(0, 50);
+    if (tag === 'label' || tag === 'button' || tag === 'a' || el.getAttribute('role')) {
+      const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim(); if (txt) item.x = txt.slice(0, 50);
+    }
+    out.push(item);
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+"""
+
+_SYSTEM = (
+    "You analyse a website's LOGIN page and tell a robot which values a person must type and which "
+    "elements to use. Answer with ONE JSON object only. Use only elements present in the snapshot."
+)
+
+_FIELDS_DOC = """Each input: {"kind":"identifier|password|otp|extra","label":"<Persian label for the user>",
+"selector":"<css>","hint":"<short Persian example, optional>"}.
+- identifier = username / email / phone number; password = the password; otp = a one-time code (SMS/email);
+  extra = anything else the user must type.
+- label must be natural Persian shown to the user (e.g. «شماره موبایل», «نام کاربری یا ایمیل», «رمز عبور», «کد پیامکی»).
+- Selectors: plain CSS (#id, [name=..], .class, tag), prefer ids/name attributes. Never invent selectors."""
+
+_PAGE_PROMPT = f"""Analyse this login page and describe how to log in.
+{_FIELDS_DOC}
+If the page offers both a password login and an SMS/email-code login, choose the PASSWORD method (fewer steps);
+use pre_clicks (selectors of tabs/buttons to click first) when the password form is hidden behind a tab.
+Answer:
+{{"login_path":"<same-host path of this page, e.g. /login>",
+  "phases":[{{"pre_clicks":[],"inputs":[...],"submit_selector":"<css of the button that sends the form>"}}],
+  "expects_more": <true if after this submit the site will ask for something else, e.g. an SMS code>,
+  "logged_in_markers":["<Persian text visible only when logged in, optional>"],
+  "user_note":"<one friendly Persian sentence telling the user what will happen, e.g. that a code is sent by SMS>"}}
+If this is not a login page or login is impossible, answer {{"blocked":"<short reason>"}}."""
+
+_NEXT_PHASE_PROMPT = f"""The robot just submitted the previous login screen and the site now shows the next screen.
+Describe ONLY this next screen (usually: a verification code the user receives).
+{_FIELDS_DOC}
+Answer: {{"phase":{{"pre_clicks":[],"inputs":[...],"submit_selector":"<css>"}},"expects_more":false}}
+If the page now shows an error (wrong number/password) or no further input, answer {{"blocked":"<short reason>"}}."""
+
+
+@dataclass
+class LoginLearnOutcome:
+    path: LoginPath | None = None
+    reason: str = ""
+    captcha: bool = False
+    transient: bool = False
+    log: list[str] = field(default_factory=list)
+
+
+async def has_captcha(page: Any) -> bool:
+    try:
+        return bool(await page.evaluate(_CAPTCHA_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def snapshot(page: Any) -> str:
+    try:
+        items = await page.evaluate(_SNAPSHOT_JS)
+    except Exception:  # noqa: BLE001
+        items = []
+    ctx = await bs._page_context(page)
+    head = f"path={ctx.get('path', '')} title={ctx.get('title', '')} notices={ctx.get('notices', [])}\n"
+    body = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    return scrub_sensitive(head + body)[:_SNAPSHOT_CHARS]
+
+
+async def _ask(llm: Any, prompt: str, page: Any) -> dict[str, Any] | None:
+    resp = await llm.complete(_SYSTEM, f"{prompt}\n\nPage snapshot:\n{await snapshot(page)}", max_tokens=900)
+    return parse_json_object(getattr(resp, "text", "") or "")
+
+
+async def _selectors_exist(page: Any, selectors: list[str]) -> str:
+    for selector in selectors:
+        try:
+            if not await page.locator(selector).count():
+                return selector
+        except Exception:  # noqa: BLE001
+            return selector
+    return ""
+
+
+async def describe_login_page(page: Any, llm: Any, site: str, *, origin: str = "learned", hint: str = "") -> LoginLearnOutcome:
+    """Turn the *currently open* login page into a validated LoginPath (2 attempts)."""
+    out = LoginLearnOutcome()
+    if await has_captcha(page):
+        out.captcha, out.reason = True, "captcha"
+        return out
+    feedback = ""
+    for attempt in (1, 2):
+        try:
+            answer = await _ask(llm, f"{_PAGE_PROMPT}\n{('Site note: ' + hint) if hint else ''}\n{feedback}", page)
+        except Exception as exc:  # noqa: BLE001
+            out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
+            return out
+        out.log.append(f"attempt {attempt}: {sorted((answer or {}).keys())}")
+        if not answer:
+            feedback = "Previous answer was not valid JSON. Answer with one JSON object only."
+            continue
+        if answer.get("blocked"):
+            out.reason = f"blocked:{str(answer['blocked'])[:120]}"
+            return out
+        try:
+            answer.setdefault("login_path", urlsplit(str(page.url)).path or "/login")
+            path = parse_login_path({**answer, "origin": origin}, site=site)
+            pre = [c for ph in path.phases[:1] for c in ph.pre_clicks]
+            missing = await _selectors_exist(page, [i.selector for i in path.phases[0].inputs] + [path.phases[0].submit_selector] + pre)
+            if missing:
+                raise ValueError(f"selector {missing!r} matches nothing on the page")
+            out.path = path
+            out.reason = "learned"
+            return out
+        except (PlaybookError, ValueError) as exc:
+            feedback = f"Your previous answer was rejected: {str(exc)[:200]}. Fix it using only the snapshot."
+    out.reason = "not_understood"
+    return out
+
+
+async def describe_next_phase(page: Any, llm: Any) -> tuple[LoginPhase | None, bool, str]:
+    """(phase, expects_more, reason) for the screen the site shows after the previous submit."""
+    for _ in (1, 2):
+        try:
+            answer = await _ask(llm, _NEXT_PHASE_PROMPT, page)
+        except Exception as exc:  # noqa: BLE001
+            return None, False, f"llm_error:{type(exc).__name__}"
+        if not answer:
+            continue
+        if answer.get("blocked") or not isinstance(answer.get("phase"), dict):
+            return None, False, f"blocked:{str(answer.get('blocked', 'no phase'))[:120]}"
+        try:
+            phase = LoginPhase.model_validate(answer["phase"])
+        except Exception:  # noqa: BLE001
+            continue
+        if await _selectors_exist(page, [i.selector for i in phase.inputs] + [phase.submit_selector]):
+            continue
+        return phase, bool(answer.get("expects_more")), "ok"
+    return None, False, "not_understood"

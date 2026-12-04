@@ -202,6 +202,8 @@ bid:
 
 # --- auth -------------------------------------------------------------------
 auth:
+  # where the AI-guided login (ورود هوشمند) starts; the shape of the form is learned, not configured
+  login_url: "/login"
   mode: "cookie"           # "cookie" (PARSOCODERS_COOKIE / settings store) or "credentials"
   login_path: "/login"
   username_field: "username"

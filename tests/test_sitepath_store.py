@@ -64,3 +64,38 @@ def test_store_versions_stats_rollback_and_cap(tmp_path):
 def test_corrupt_file_is_treated_as_empty(tmp_path):
     (tmp_path / "ponisha.json").write_text("{broken", encoding="utf-8")
     assert PlaybookStore(tmp_path).active("ponisha") is None
+
+
+def test_login_manager_saves_only_proven_paths_and_relearns_broken_ones(tmp_path):
+    from bidpilot.sitepath.login_manager import LoginPathManager
+    from bidpilot.sitepath.login_runner import LoginOutcome
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    def path(sel):
+        return parse_login_path({"login_path": "/login", "phases": [{"inputs": [
+            {"kind": "identifier", "label": "نام کاربری", "selector": sel}], "submit_selector": "#go"}]}, site="s")
+
+    mgr = LoginPathManager(PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path))
+
+    class S:
+        learned_live = True
+
+    # a path nobody proved is never stored
+    mgr.record("s", None, S(), LoginOutcome("bad_login", path=path("#a")))
+    assert mgr.stored("s") is None
+    mgr.record("s", None, S(), LoginOutcome("ok", path=path("#a")))
+    v, _ = mgr.stored("s")
+    # wrong passwords and captchas never count against the stored path
+    for status in ("bad_login", "captcha", "transient"):
+        mgr.record("s", v, S(), LoginOutcome(status))
+    assert mgr.stored("s") is not None
+    # the form changed: two structural failures -> ignore the stored path so it is learned again
+    S.learned_live = False
+    mgr.record("s", v, S(), LoginOutcome("structural", path=path("#a")))
+    mgr.record("s", v, S(), LoginOutcome("structural", path=path("#a")))
+    assert mgr.stored("s") is None
+    S.learned_live = True
+    mgr.record("s", None, S(), LoginOutcome("ok", path=path("#new")))
+    assert mgr.stored("s")[0] == v + 1
+    # the playbook store and the login store never mix their files
+    assert PlaybookStore(tmp_path).sites() == []

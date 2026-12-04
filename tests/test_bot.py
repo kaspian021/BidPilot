@@ -583,3 +583,52 @@ def test_a_telegram_outage_does_not_kill_the_command(tmp_path, monkeypatch):
 
     asyncio.run(service.handle_command("777", "/status", ""))  # must not raise
     assert "All connection attempts failed" in service._last_send_error
+
+
+async def test_smart_login_collects_values_saves_only_the_session_and_continues(tmp_path, monkeypatch):
+    from bidpilot.per_user import get_user
+    from bidpilot.sitepath.login_manager import LoginPathManager
+    from bidpilot.sitepath.login_runner import LoginOutcome
+    from bidpilot.sitepath.login_schema import LoginInput
+
+    service, api, store = make_service(tmp_path, monkeypatch)
+    _seed_per_user_llm(store)
+    store.update({"telegram.chat_ids": ["777"], "users.777.marketplace.name": "ponisha",
+                  "users.777.credentials.ponisha.method": "auto"})
+
+    class Sess:
+        submitted = []
+        async def open(self):
+            return LoginOutcome("need_input", inputs=[LoginInput(kind="identifier", label="شماره موبایل", selector="#a"),
+                                                       LoginInput(kind="password", label="رمز عبور", selector="#b")])
+        async def submit(self, values):
+            Sess.submitted.append(values)
+            return LoginOutcome("ok", cookie_header="sess=abc; csrf=1")
+        async def close(self):
+            pass
+
+    async def no_provider(*a, **k):
+        return None, None
+
+    called = []
+
+    async def fake_post_setup(chat_id):
+        called.append(chat_id)
+        return True
+
+    monkeypatch.setattr("bidpilot.profile_import._provider_for_user", no_provider)
+    monkeypatch.setattr(LoginPathManager, "new_session", lambda self, **kw: (Sess(), None))
+    monkeypatch.setattr(LoginPathManager, "record", lambda *a, **k: None)
+    monkeypatch.setattr(service, "_post_setup", fake_post_setup)
+
+    assert await service._maybe_smart_login("777") is True
+    assert "شماره موبایل" in api.last_text
+    await service.handle_update(message(777, "09121234567"))
+    assert "رمز عبور" in api.last_text
+    await service.handle_update(message(777, "s3cret"))
+
+    assert Sess.submitted == [["09121234567", "s3cret"]]
+    assert get_user(store, "777", "credentials.ponisha.cookie") == "sess=abc; csrf=1"
+    assert get_user(store, "777", "credentials.ponisha.method") == "cookie"
+    assert called == ["777"] and "777" not in service._login_wizards
+    assert "s3cret" not in repr(store._data if hasattr(store, "_data") else "")

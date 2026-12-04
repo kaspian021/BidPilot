@@ -493,6 +493,7 @@ def site_method(store: SettingsStore, site: str | None = None) -> str:
 
 
 def marketplace_questions(store: SettingsStore) -> list[Question]:
+    """The general setup wizard chooses a marketplace only; login is site-specific."""
     return [
         Question(
             key="marketplace.name",
@@ -501,64 +502,12 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             stage="market",
             choices=_marketplace_choices(),
             dynamic_default=_market_default,
-        ),
-        Question(
-            key="credentials.method",
-            prompt="ورود به سایت چطور انجام شود؟",
-            kind="choice",
-            stage="market",
-            key_fn=_cred_key("method"),
-            choices=[
-                Choice(
-                    "auto",
-                    "ورود هوشمند در مرورگر ایزوله (پیشنهادی)",
-                    "BidPilot فرم را در مرورگر جداگانه تحلیل می‌کند؛ رمز و کد فقط برای همان نشست استفاده می‌شوند. اگر سایت کپچا یا ورود خارجی داشت، اتصال دستی نشست در دسترس است.",
-                ),
-                Choice(
-                    "credentials",
-                    "نام کاربری و رمز عبور (روش قدیمی)",
-                    "فقط برای سایت‌های سازگار؛ رمز پس از ورود موفق و تأییدشده رمزنگاری می‌شود.",
-                ),
-                Choice(
-                    "cookie",
-                    "اتصال دستی نشست",
-                    "در مرورگر خودت وارد شو و کوکی نشست را در صورت نیاز وارد کن.",
-                ),
-            ],
-            default="auto",
-            when=_needs_account,
-        ),
-        Question(
-            key="credentials",
-            prompt="نام کاربری حساب",
-            stage="market",
-            key_fn=_cred_key("username"),
-            help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="رمز عبور حساب",
-            kind="secret",
-            stage="market",
-            key_fn=_cred_key("password"),
-            when=lambda s: _needs_account(s) and site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="کوکی نشست سایت (PHPSESSID=…)",
-            kind="secret",
-            stage="market",
-            key_fn=_cred_key("cookie"),
             help=(
-                "در مرورگر لاگین کن → DevTools → Application → Cookies → کوکی نشست "
-                "(معمولاً PHPSESSID) را کپی و همین‌جا بفرست. "
-                "اگر منقضی شد، دوباره /market را بزن — برای هر سایت، حساب جداست."
+                "بعد از انتخاب، صفحهٔ ورود همین سایت به‌صورت اختصاصی تحلیل می‌شود؛ "
+                "روش ورود و فیلدهای لازم برای سایت‌های مختلف یکسان فرض نمی‌شوند."
             ),
-            when=lambda s: _needs_account(s) and site_method(s) == "cookie",
-        ),
+        )
     ]
-
 
 def _profile_field(name: str) -> Any:
     defaults = {
@@ -947,101 +896,8 @@ def site_cookie_questions(
 
 
 def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
-    """Per-user marketplace — each user picks their own site + credentials."""
-    from .per_user import get_user, user_key
-
-    def _ukey(dotted: str):
-        return lambda s: user_key(chat_id, dotted)
-
-    def _user_market_default(s: SettingsStore) -> str:
-        v = get_user(s, chat_id, "marketplace.name")
-        return str(v) if v else _current_marketplace(s)
-
-    def _user_needs_account(s: SettingsStore) -> bool:
-        v = get_user(s, chat_id, "marketplace.name")
-        cur = str(v) if v else _current_marketplace(s)
-        return cur != "mock"
-
-    def _user_cred_key(field_name: str):
-        def _fn(s: SettingsStore) -> str:
-            v = get_user(s, chat_id, "marketplace.name")
-            site = str(v) if v else _current_marketplace(s)
-            return user_key(chat_id, f"credentials.{site}.{field_name}")
-
-        return _fn
-
-    def _user_site_method(s: SettingsStore) -> str:
-        v = get_user(s, chat_id, "marketplace.name")
-        site = str(v) if v else _current_marketplace(s)
-        return str(
-            get_user(s, chat_id, f"credentials.{site}.method")
-            or store.get(f"credentials.{site}.method")
-            or "cookie"
-        )
-
-    return [
-        Question(
-            key="marketplace.name",
-            prompt="روی کدام سایت فریلنسری پیشنهاد بدهیم؟",
-            kind="choice",
-            stage="market",
-            key_fn=_ukey("marketplace.name"),
-            choices=_marketplace_choices(),
-            dynamic_default=_user_market_default,
-        ),
-        Question(
-            key="credentials.method",
-            prompt="ورود به سایت چطور انجام شود؟",
-            kind="choice",
-            stage="market",
-            key_fn=_user_cred_key("method"),
-            choices=[
-                Choice(
-                    "auto",
-                    "ورود هوشمند (پیشنهادی)",
-                    "ربات صفحهٔ ورود سایت را می‌خواند، دقیقاً می‌پرسد چه مقادیری لازم است (شماره/رمز/کد پیامکی) و وارد می‌شود؛ رمز ذخیره نمی‌شود.",
-                ),
-                Choice(
-                    "cookie",
-                    "کوکی نشست (اگر سایت کپچا دارد)",
-                    "از مرورگر، بعد از لاگین، کوکی نشست را کپی کن.",
-                ),
-                Choice(
-                    "credentials",
-                    "نام کاربری و رمز عبور (قدیمی)",
-                    "فقط برای سایت‌هایی که فرم ساده دارند؛ رمز رمزنگاری‌شده ذخیره می‌شود.",
-                ),
-            ],
-            default="auto",
-            when=_user_needs_account,
-        ),
-        Question(
-            key="credentials",
-            prompt="نام کاربری حساب",
-            stage="market",
-            key_fn=_user_cred_key("username"),
-            help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="رمز عبور حساب",
-            kind="secret",
-            stage="market",
-            key_fn=_user_cred_key("password"),
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "credentials",
-        ),
-        Question(
-            key="credentials",
-            prompt="کوکی نشست سایت (PHPSESSID=…)",
-            kind="secret",
-            stage="market",
-            key_fn=_user_cred_key("cookie"),
-            help="در مرورگر لاگین کن → DevTools → Application → Cookies → کوکی نشست (معمولاً PHPSESSID) را کپی و همین‌جا بفرست. اگر منقضی شد، دوباره /market را بزن — برای هر سایت، حساب جداست.",
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "cookie",
-        ),
-    ]
-
+    """Per-user site selection only; credentials are collected by that site's login wizard."""
+    return marketplace_login_site_questions(store, chat_id)
 
 def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user tone/style — each user's proposals sound different."""

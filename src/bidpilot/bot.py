@@ -1707,6 +1707,13 @@ class BotService:
                         note = "\n     <i>مسیر ورود هنوز با موفقیت تأیید نشده — /market</i>"
                 else:
                     note = "\n     <i>حساب این سایت وصل نیست — /market</i>"
+            elif row["active"] and not row["ready"]:
+                if row.get("login_state") == "manual_only":
+                    note = "\n     <i>ورود این سایت دستی است؛ نشست همین سایت را با /market وصل کن</i>"
+                elif not row.get("login_path_ready", True):
+                    note = "\n     <i>مسیر ورود هنوز تأیید نشده؛ /market</i>"
+                else:
+                    note = "\n     <i>حساب همین سایت وصل یا تأیید نشده؛ /market</i>"
             elif row["active"]:
                 note = "\n     <i>منتظر ظرفیت پلن — /plans</i>"
             lines.append(f"{mark} <b>{escape(row['label'])}</b>\n     {escape(row['summary'])}{note}")

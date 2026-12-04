@@ -144,9 +144,7 @@ async def test_step3_onboarding_finish_starts_selected_site_login_wizard(tmp_pat
     assert started == [("777", "ponisha")]
 
 
-async def test_saved_cookie_is_not_preflighted_before_the_shared_login_route_is_ready(
-    tmp_path, monkeypatch
-):
+async def test_saved_cookie_is_not_preflighted_before_the_shared_login_route_is_ready(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from bidpilot import credentials as credentials_module

@@ -8,6 +8,7 @@ from bidpilot.config import reset_secret_cache
 from bidpilot.credentials import save_site_credentials, site_credentials
 from bidpilot.settings_store import get_store, reset_store_cache
 from bidpilot.sitecheck import SiteCheck
+from bidpilot.per_user import set_user
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +33,64 @@ def make_service(tmp_path, monkeypatch):
     store.set("telegram.chat_ids", ["777"])
     api = FakeAPI()
     return BotService(store, api, config_path=str(ROOT / "config" / "config.yaml")), api, store
+
+
+
+async def test_owner_global_auto_method_starts_the_selected_sites_ai_login(tmp_path, monkeypatch):
+    service, _api, store = make_service(tmp_path, monkeypatch)
+    store.set("marketplace.name", "ponisha")
+    store.set("credentials.ponisha.method", "auto")
+    started = []
+
+    async def fake_start(chat_id, site):
+        started.append((chat_id, site))
+
+    monkeypatch.setattr(service, "_start_smart_login", fake_start)
+    assert await service._maybe_smart_login("777")
+    assert started == [("777", "ponisha")]
+
+
+async def test_post_setup_never_uses_another_sites_global_credentials(tmp_path, monkeypatch):
+    service, _api, store = make_service(tmp_path, monkeypatch)
+    store.set("marketplace.name", "parscoders")
+    save_site_credentials(
+        store, "parscoders", method="cookie", cookie="PHPSESSID=unrelated-site-session"
+    )
+    calls = []
+
+    async def fake_check(*args, **kwargs):
+        calls.append(kwargs)
+        return SiteCheck("ponisha", "پونیشا", True, "ok", method="cookie")
+
+    monkeypatch.setattr(bot_module, "check_site", fake_check)
+    assert not await service._post_setup("777", site="ponisha")
+    assert not calls
+
+
+async def test_post_setup_passes_the_exact_site_selected_for_login(tmp_path, monkeypatch):
+    service, _api, store = make_service(tmp_path, monkeypatch)
+    set_user(store, "777", "credentials.ponisha.cookie", "sid=ponisha-session")
+    set_user(store, "777", "credentials.ponisha.method", "cookie")
+    calls = []
+
+    async def fake_check(*args, **kwargs):
+        calls.append(kwargs)
+        return SiteCheck("ponisha", "پونیشا", True, "ورود تأیید شد", method="cookie")
+
+    monkeypatch.setattr(bot_module, "check_site", fake_check)
+    assert await service._post_setup("777", site="ponisha")
+    assert calls and calls[0]["site"] == "ponisha"
+
+
+def test_market_login_selector_does_not_ask_for_a_universal_login_method(tmp_path, monkeypatch):
+    from bidpilot.onboarding import marketplace_login_site_questions
+
+    _service, _api, store = make_service(tmp_path, monkeypatch)
+    questions = marketplace_login_site_questions(store, "777")
+    assert len(questions) == 1
+    assert questions[0].key == "marketplace.login_site"
+    assert "کدام سایت" in questions[0].prompt
+    assert "روش ورود به سایت چطور" not in questions[0].prompt
 
 
 async def test_successful_password_login_is_verified_and_kept_encrypted(tmp_path, monkeypatch):

@@ -4375,13 +4375,18 @@ class BotService:
         selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
         set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
         existing = site_credentials(site, self.store, chat_id=chat_id)
-        if existing.verified_ready and await self._post_setup(chat_id, site=site):
-            return True
         from .onboarding import site_cookie_questions
         from .per_user import set_user
         from .sitepath.login_manager import get_login_manager
 
-        login_state = get_login_manager().state(site).get("login_state")
+        login_manager = get_login_manager()
+        # Do not run the adapter/session preflight until the shared login route is
+        # ready. Otherwise a perfectly valid saved cookie produces a misleading
+        # "login failed" message before the bot even starts learning the route.
+        if existing.verified_ready and login_manager.is_available(site):
+            if await self._post_setup(chat_id, site=site):
+                return True
+        login_state = login_manager.state(site).get("login_state")
         if login_state == "manual_only":
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self.send(

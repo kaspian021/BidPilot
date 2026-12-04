@@ -112,18 +112,42 @@ class LoginSession:
         self._browser: Any = None
         self._page: Any = None
         self._external_request_blocked = False
+        # During initial page load, third-party analytics/iframes are blocked but
+        # must not be mistaken for an external identity provider. We only watch
+        # for external auth traffic while the user is actually submitting a form.
+        self._monitor_external_auth = False
 
     async def _guard_external_request(self, route: Any) -> None:
-        """Never let the login browser send secrets or auth requests to another origin."""
-        request_url = str(getattr(route.request, "url", "") or "")
+        """Block third-party requests; only classify actual navigation/auth traffic."""
+        request = route.request
+        request_url = str(getattr(request, "url", "") or "")
         if not same_site(request_url, self.base_url):
-            if str(getattr(route.request, "resource_type", "")) in {
-                "document",
-                "xhr",
-                "fetch",
-                "script",
-                "websocket",
-            }:
+            resource_type = str(getattr(request, "resource_type", ""))
+            main_frame_navigation = False
+            try:
+                main_frame_navigation = bool(request.is_navigation_request()) and (
+                    self._page is not None and request.frame == self._page.main_frame
+                )
+            except Exception:  # noqa: BLE001 - detached frames are non-main-frame requests
+                pass
+            parsed = urlsplit(request_url)
+            auth_target = bool(
+                re.search(
+                    r"(?:^|[.-])(?:accounts?|identity|auth|sso|login)(?:[.-]|$)",
+                    parsed.hostname or "",
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"/(?:auth|oauth2?|sso|login|log-in|signin|sign-in|token|session|identity|verify|verification|otp)(?:/|$)",
+                    parsed.path,
+                    re.IGNORECASE,
+                )
+            )
+            if main_frame_navigation or (
+                self._monitor_external_auth
+                and auth_target
+                and resource_type in {"document", "xhr", "fetch", "script", "websocket"}
+            ):
                 self._external_request_blocked = True
             await route.abort()
             return
@@ -354,12 +378,20 @@ class LoginSession:
                     "مقصد ورود پس از تکمیل فرم تغییر کرد؛ اطلاعات حساب ارسال نمی‌شود.",
                     path=self.path,
                 )
+            # Only traffic triggered by the actual form submission is considered an
+            # external-auth dependency. Page-load trackers were already blocked above.
+            self._external_request_blocked = False
+            self._monitor_external_auth = True
             await page.locator(phase.submit_selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
         except Exception as exc:  # noqa: BLE001 - an element of the stored path is gone
+            self._monitor_external_auth = False
             return LoginOutcome(
                 "structural", f"فرم ورود مطابق مسیر ذخیره‌شده پیدا نشد ({type(exc).__name__}).", path=self.path
             )
-        return await self._after_submit()
+        try:
+            return await self._after_submit()
+        finally:
+            self._monitor_external_auth = False
 
     async def _logged_in(self, elapsed: float) -> bool:
         """Require positive evidence from the actual post-submit page, not just a redirect."""

@@ -758,9 +758,10 @@ class BotService:
             await self._retry_profile_import(chat)
             return
         if data == "profile:restart":
-            from .profile_import import clear_pending_import
+            from .profile_import import clear_pending_import, pending_import
 
-            clear_pending_import(self.store, chat_id=chat)
+            scoped_pending = pending_import(self.store, chat_id=chat, include_global=False)
+            clear_pending_import(self.store, chat_id=chat, include_global=scoped_pending is None)
             await self._start_profile_onboarding(chat)
             return
         if data == "cmd:check":

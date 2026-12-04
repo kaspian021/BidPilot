@@ -4530,23 +4530,18 @@ class BotService:
                 manager = get_login_manager()
                 state = manager.state(site)
                 if result.reason in {"captcha", "external_auth", "unsafe_form"}:
-                    manager.mark_manual_only(
-                        site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
-                    )
-                elif (
-                    state.get("login_state") == "relearning"
-                    and str(state.get("relogin_owner") or "") == str(chat_id)
-                ):
-                    manager.mark_paused(
-                        site, reason=f"login_not_proven:{result.status}", owner_id=chat_id
-                    )
+                    manager.mark_manual_only(site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id)
+                elif state.get("login_state") == "relearning" and str(
+                    state.get("relogin_owner") or ""
+                ) == str(chat_id):
+                    manager.mark_paused(site, reason=f"login_not_proven:{result.status}", owner_id=chat_id)
                 state = manager.state(site)
                 if state.get("login_state") not in {"ready", "manual_only"}:
                     await self.send(
                         chat_id,
                         f"⏸ مسیر ورود «{escape(site_label(site))}» هنوز با ورود موفق تأیید نشده است؛ "
                         "سایت برای همه غیرفعال می‌ماند. اطلاعات ورود یا کوکی دستی، جایگزین تأیید مسیر نیست. "
-                        "برای ادامه بعداً /market را بزن."
+                        "برای ادامه بعداً /market را بزن.",
                     )
                     return
             except Exception:  # noqa: BLE001
@@ -4586,13 +4581,17 @@ class BotService:
         from .credentials import site_credentials as _site_credentials
         from .per_user import get_user as _get_user
 
-        site_name = str(
-            site
-            or _get_user(self.store, chat_id, "marketplace.login_site")
-            or _get_user(self.store, chat_id, "marketplace.name")
-            or self.store.get("marketplace.name")
-            or "parscoders"
-        ).strip().lower()
+        site_name = (
+            str(
+                site
+                or _get_user(self.store, chat_id, "marketplace.login_site")
+                or _get_user(self.store, chat_id, "marketplace.name")
+                or self.store.get("marketplace.name")
+                or "parscoders"
+            )
+            .strip()
+            .lower()
+        )
         if site_name == "mock":
             return False
         # Never let a global credential for another marketplace make this site look ready.

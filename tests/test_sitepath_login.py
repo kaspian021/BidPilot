@@ -126,6 +126,59 @@ OTP_NEXT = json.dumps(
 )
 
 
+
+MULTI_METHOD_ANSWER = json.dumps(
+    {
+        "login_path": "/login",
+        "methods": [
+            {
+                "id": "password",
+                "label": "ورود با رمز عبور",
+                "description": "نام کاربری و رمز عبور",
+                "phases": [
+                    {
+                        "inputs": [
+                            {"kind": "identifier", "label": "نام کاربری", "selector": "#u"},
+                            {"kind": "password", "label": "رمز عبور", "selector": "#p"},
+                        ],
+                        "submit_selector": "#go",
+                    }
+                ],
+                "logged_in_markers": ["خروج از حساب"],
+                "user_note": "نام کاربری و رمز عبور را وارد کن.",
+            },
+            {
+                "id": "sms",
+                "label": "ورود با کد پیامکی",
+                "description": "شماره موبایل و کد یک‌بارمصرف",
+                "phases": [
+                    {
+                        "inputs": [
+                            {"kind": "identifier", "label": "شماره موبایل", "selector": "#u"},
+                            {"kind": "otp", "label": "کد پیامکی", "selector": "#p"},
+                        ],
+                        "submit_selector": "#go",
+                    }
+                ],
+                "expects_more": False,
+                "logged_in_markers": ["خروج از حساب"],
+                "user_note": "کد یک‌بارمصرف را وارد کن.",
+            },
+        ],
+        "phases": [
+            {
+                "inputs": [
+                    {"kind": "identifier", "label": "نام کاربری", "selector": "#u"},
+                    {"kind": "password", "label": "رمز عبور", "selector": "#p"},
+                ],
+                "submit_selector": "#go",
+            }
+        ],
+        "logged_in_markers": ["خروج از حساب"],
+    }
+)
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -207,6 +260,39 @@ def test_two_step_sms_login_is_completed_live():
         await s.close()
         assert ok.status == "ok" and len(ok.path.phases) == 2 and not ok.path.expects_more
         assert parse_login_path(ok.path.model_dump(), site="fake").method == "otp"
+
+    try:
+        run(go())
+    finally:
+        srv.shutdown()
+
+
+
+def test_ai_discovery_offers_multiple_login_methods_and_saves_the_used_one():
+    srv, base = serve("password")
+
+    async def go():
+        s = LoginSession(
+            site="fake",
+            base_url=base,
+            login_url=base + "/login",
+            llm=LLM(MULTI_METHOD_ANSWER),
+        )
+        choice = await s.open()
+        assert choice.status == "choose_method"
+        assert [item.id for item in choice.options] == ["password", "sms"]
+
+        password = s.select_method("password")
+        assert password.status == "need_input"
+        assert [item.kind for item in password.inputs] == ["identifier", "password"]
+        ok = await s.submit(["09121234567", "secret"])
+        await s.close()
+        assert ok.status == "ok"
+        assert ok.path.active_method_id == "password"
+        assert len(ok.path.methods) == 2
+        # The selected method includes its validated route; alternatives remain available.
+        saved = next(item for item in ok.path.methods if item.id == "password")
+        assert len(saved.phases) == 1 and saved.phases[0].inputs[1].kind == "password"
 
     try:
         run(go())

@@ -27,11 +27,21 @@ class LoginPathManager:
         metadata = self.store.metadata(site)
         active = self.store.active(site)
         status = str(metadata.get("login_state") or ("ready" if active else "unlearned"))
+        if active is not None and status == "ready":
+            stats = self.store.stats(site, active[0])
+            if int(stats.get("streak", 0)) >= RELEARN_AFTER:
+                # Repeated structural mismatches pause the shared route even when
+                # the daily re-analysis quota has been reached.
+                status = "paused"
         return {**metadata, "login_state": status, "has_path": active is not None}
 
     def is_available(self, site: str) -> bool:
         state = self.state(site)
-        return bool(state["has_path"] and state["login_state"] == "ready")
+        return bool(
+            state["has_path"]
+            and state["login_state"] == "ready"
+            and self.stored(site) is not None
+        )
 
     def mark_relearning(self, site: str, *, owner_id: str, reason: str = "path_mismatch") -> None:
         self.store.update_metadata(
@@ -68,7 +78,7 @@ class LoginPathManager:
             return None
         version, path = active
         stats = self.store.stats(site, version)
-        if int(stats.get("streak", 0)) >= RELEARN_AFTER and self.store.can_relearn(site, DAILY_RELEARN_CAP):
+        if int(stats.get("streak", 0)) >= RELEARN_AFTER:
             return None
         return active
 

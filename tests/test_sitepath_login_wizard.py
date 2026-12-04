@@ -37,7 +37,7 @@ class FakeManager:
     def new_session(self, **kw):
         return self.session, None
 
-    def record(self, site, version, session, outcome):
+    def record(self, site, version, session, outcome, **kwargs):
         self.recorded.append(outcome.status)
 
 

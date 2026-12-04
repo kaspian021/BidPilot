@@ -893,6 +893,35 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
     ]
 
 
+def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
+    """Choose one site to connect; the login method and fields are learned per site."""
+    from .per_user import get_user, user_key
+
+    def _default(s: SettingsStore) -> str:
+        return str(
+            get_user(s, chat_id, "marketplace.login_site")
+            or get_user(s, chat_id, "marketplace.name")
+            or s.get("marketplace.name")
+            or DEFAULT_SITE
+        )
+
+    return [
+        Question(
+            key="marketplace.login_site",
+            prompt="برای اتصال یا به‌روزرسانی ورود، کدام سایت را انتخاب می‌کنی؟",
+            kind="choice",
+            stage="market",
+            key_fn=lambda s: user_key(chat_id, "marketplace.login_site"),
+            choices=_marketplace_choices(),
+            dynamic_default=_default,
+            help=(
+                "روش ورود برای هر سایت جداگانه تحلیل و ذخیره می‌شود. "
+                "بعد از انتخاب، فقط فیلدهایی را می‌پرسم که همان سایت لازم دارد."
+            ),
+        )
+    ]
+
+
 def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user marketplace — each user picks their own site + credentials."""
     from .per_user import get_user, user_key

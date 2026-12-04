@@ -291,6 +291,10 @@ def test_live_bidding_requires_publication_and_a_second_admin_approval(tmp_path)
     assert approved["config"]["bid"]["enabled"] is False
     assert approved["bid_enabled"] is False
 
+    # The person who published a site cannot also grant its live-bid permission.
+    with pytest.raises(ValueError, match="مدیر دوم"):
+        registry.enable_bidding(pending["site_id"], admin_id="admin-1")
+
     enabled = registry.enable_bidding(pending["site_id"], admin_id="admin-2")
     assert enabled["bid_enabled"] is True
     assert enabled["bid_enabled_by"] == "admin-2"
@@ -384,3 +388,36 @@ async def test_custom_marketplace_user_override_cannot_unlock_live_bidding():
 
     result = await HtmlMarketSource.submit_bid(source, None, None, 100, 3)
     assert result is sentinel
+
+
+def test_registry_corruption_fails_closed_without_overwriting_existing_file(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    path = tmp_path / "sites.json"
+    path.write_text("{corrupt", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="رجیستری"):
+        registry.create_pending(
+            "https://safe-market.example.org",
+            good_analysis(),
+            requested_by="123",
+        )
+
+    assert path.read_text(encoding="utf-8") == "{corrupt"
+
+
+def test_bid_form_validation_rejects_contenteditable_as_native_form_field():
+    analysis = good_analysis()
+    html = """
+    <form id="bid" action="/projects/123/propose" method="post">
+      <input name="amount" type="number">
+      <div id="proposal" contenteditable="true"></div>
+      <button type="submit">ارسال پیشنهاد</button>
+    </form>
+    """
+    ready, _ = _validate_bid_form(
+        html,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False

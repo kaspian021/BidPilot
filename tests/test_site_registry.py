@@ -9,6 +9,7 @@ from bidpilot.config import AppConfig, get_secrets
 from bidpilot.site_registry import (
     SiteAnalysis,
     SiteRegistryStore,
+    _analyze_login_profile,
     _fetch_public_html,
     _validate_bid_form,
     derive_public_trust_report,
@@ -76,6 +77,120 @@ def test_public_trust_screening_reports_only_fetched_transparency_pages():
     empty_signals, empty_risks = derive_public_trust_report([])
     assert empty_signals == []
     assert len(empty_risks) == 6
+
+
+@pytest.mark.asyncio
+async def test_custom_site_registration_discovers_distinct_safe_login_methods_without_values():
+    html = """
+    <html><body><h1>ورود به حساب</h1>
+      <form id="password-form" method="post" action="/login">
+        <label for="email">ایمیل</label><input id="email" name="email" value="private@example.test">
+        <input id="password" name="password" type="password" value="do-not-leak">
+        <button id="password-submit" type="submit">ورود با رمز</button>
+      </form>
+      <form id="phone-form" method="post" action="/sms">
+        <label for="phone">شماره موبایل</label><input id="phone" name="phone">
+        <button id="sms-submit" type="submit">دریافت کد پیامکی</button>
+      </form>
+    </body></html>
+    """
+    profile_json = {
+        "login_path": "/login",
+        "methods": [
+            {
+                "id": "email_password",
+                "label": "ورود با ایمیل و رمز",
+                "description": "ایمیل و رمز عبور حساب",
+                "phases": [{
+                    "inputs": [
+                        {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
+                        {"kind": "password", "label": "رمز عبور", "selector": "#password"},
+                    ],
+                    "submit_selector": "#password-submit",
+                }],
+                "logged_in_markers": ["خروج از حساب"],
+                "user_note": "ایمیل و رمز عبور را وارد کن.",
+            },
+            {
+                "id": "sms",
+                "label": "ورود با کد پیامکی",
+                "description": "شماره موبایل و دریافت کد",
+                "phases": [{
+                    "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                    "submit_selector": "#sms-submit",
+                }],
+                "expects_more": True,
+                "logged_in_markers": ["خروج از حساب"],
+                "user_note": "شماره موبایل را وارد کن.",
+            },
+        ],
+        "phases": [{
+            "inputs": [
+                {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
+                {"kind": "password", "label": "رمز عبور", "selector": "#password"},
+            ],
+            "submit_selector": "#password-submit",
+        }],
+        "logged_in_markers": ["خروج از حساب"],
+    }
+
+    class LLM:
+        def __init__(self):
+            self.user_prompt = ""
+
+        async def complete(self, system, user, **kwargs):
+            self.user_prompt = user
+
+            class Response:
+                text = json.dumps(profile_json, ensure_ascii=False)
+
+            return Response()
+
+    llm = LLM()
+    profile = await _analyze_login_profile(
+        html, "https://freelance.example/login", llm, site="pending"
+    )
+    assert profile is not None
+    assert [item.id for item in profile.methods] == ["email_password", "sms"]
+    assert "do-not-leak" not in llm.user_prompt
+    assert "private@example.test" not in llm.user_prompt
+    assert profile.methods[0].phases[0].inputs[1].kind == "password"
+
+
+@pytest.mark.asyncio
+async def test_custom_site_registration_rejects_external_or_get_login_forms():
+    external_html = """
+    <form id="login" method="post" action="https://identity.example/collect">
+      <input id="email" name="email"><button id="submit" type="submit">ورود</button>
+    </form>
+    """
+    get_html = """
+    <form id="login" method="get" action="/login">
+      <input id="email" name="email"><button id="submit" type="submit">ورود</button>
+    </form>
+    """
+    answer = {
+        "login_path": "/login",
+        "phases": [{
+            "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+            "submit_selector": "#submit",
+        }],
+    }
+
+    class LLM:
+        async def complete(self, system, user, **kwargs):
+            class Response:
+                text = json.dumps(answer, ensure_ascii=False)
+
+            return Response()
+
+    llm = LLM()
+    assert await _analyze_login_profile(
+        external_html, "https://freelance.example/login", llm, site="pending"
+    ) is None
+    assert await _analyze_login_profile(
+        get_html, "https://freelance.example/login", llm, site="pending"
+    ) is None
 
 
 def test_site_url_rejects_non_public_or_non_origin_urls(url):

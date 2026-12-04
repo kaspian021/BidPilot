@@ -52,10 +52,16 @@ def same_site(url_a: str, url_b: str) -> bool:
             return False
         a_port = a.port or (443 if a.scheme == "https" else 80 if a.scheme == "http" else None)
         b_port = b.port or (443 if b.scheme == "https" else 80 if b.scheme == "http" else None)
+        same_host = _bare(a.hostname or "") == _bare(b.hostname or "")
+        if a.scheme == b.scheme == "https":
+            return same_host and a_port == b_port == 443
+        # Plain HTTP is permitted only for an explicit loopback test server.
+        loopback = {"localhost", "127.0.0.1", "::1"}
         return (
-            a.scheme == b.scheme == "https"
-            and _bare(a.hostname or "") == _bare(b.hostname or "")
-            and a_port == b_port == 443
+            a.scheme == b.scheme == "http"
+            and same_host
+            and _bare(a.hostname or "") in loopback
+            and a_port == b_port
         )
     except ValueError:
         return False
@@ -445,6 +451,9 @@ class LoginSession:
                         path=self.path,
                     )
                 )
+            safety_error = await self._phase_safety_error(phase)
+            if safety_error:
+                return LoginOutcome("unsafe_form", safety_error, path=self.path)
             self.path = self.path.model_copy(
                 update={"phases": [*self.path.phases, phase], "expects_more": more}
             )

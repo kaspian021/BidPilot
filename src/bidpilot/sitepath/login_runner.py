@@ -363,7 +363,12 @@ class LoginSession:
         jar = [
             f"{c['name']}={c['value']}"
             for c in cookies
-            if c.get("name") and _cookie_matches(str(c.get("domain", "")), host)
+            if (
+                c.get("name")
+                and _cookie_matches(str(c.get("domain", "")), host)
+                and str(c.get("path") or "/") == "/"
+                and (not c.get("secure") or urlsplit(self.base_url).scheme == "https")
+            )
         ]
         if not jar:
             return LoginOutcome("failed", "ورود انجام شد ولی سایت کوکی نشست نداد.", path=self.path)

@@ -738,9 +738,9 @@ async def _analyze_login_profile(
         response = await llm.complete(
             _LOGIN_DISCOVERY_SYSTEM,
             _LOGIN_DISCOVERY_PROMPT
-            + "\\n\\n<UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>\\n"
+            + "\n\n<UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>\n"
             + evidence
-            + "\\n</UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>",
+            + "\n</UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>",
             max_tokens=1100,
         )
     except Exception as exc:  # noqa: BLE001 - retain read-only site record if discovery unavailable

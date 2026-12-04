@@ -1,7 +1,7 @@
 import asyncio
 
 from bidpilot.sitepath.login_runner import LoginOutcome
-from bidpilot.sitepath.login_schema import LoginInput
+from bidpilot.sitepath.login_schema import LoginInput, LoginMethodOption
 from bidpilot.sitepath.login_wizard import LoginWizard
 
 ID = LoginInput(kind="identifier", label="شماره موبایل", selector="#a", hint="09123456789")
@@ -18,6 +18,9 @@ class FakeSession:
 
     async def submit(self, values):
         self.submitted.append(values)
+        return self.script.pop(0)
+
+    def select_method(self, method_id):
         return self.script.pop(0)
 
     async def close(self):
@@ -106,6 +109,43 @@ def test_sms_two_step_flow_asks_for_the_code_second():
 
     assert run(go()).status == "ok" and deleted == [2]
 
+
+
+def test_user_can_choose_between_ai_detected_site_login_methods():
+    password_method = LoginMethodOption(
+        id="password",
+        label="ورود با رمز عبور",
+        description="نام کاربری و رمز عبور",
+        phases=[{"inputs": [ID, PW], "submit_selector": "#go"}],
+        logged_in_markers=["خروج از حساب"],
+    )
+    sms_method = LoginMethodOption(
+        id="sms",
+        label="ورود با کد پیامکی",
+        description="شماره موبایل و سپس کد یک‌بارمصرف",
+        phases=[{"inputs": [ID], "submit_selector": "#send"}],
+        expects_more=True,
+    )
+    wiz, session, sent, _ = make(
+        [
+            LoginOutcome("choose_method", options=[password_method, sms_method]),
+            LoginOutcome("need_input", inputs=[ID, PW], user_note="روش رمز عبور انتخاب شد"),
+            LoginOutcome("ok", cookie_header="sess=chosen"),
+        ]
+    )
+
+    async def go():
+        assert await wiz.start() is None
+        assert "ورود با رمز عبور" in sent[-1] and "ورود با کد پیامکی" in sent[-1]
+        assert await wiz.on_text("2") is None
+        assert "روش" in sent[-1]
+        # The selected method determines the next site-specific fields.
+        assert "شماره موبایل" in sent[-1]
+        return await wiz.on_text("0912", 21)
+
+    result = run(go())
+    assert result.status == "ok"
+    assert session.closed
 
 def test_three_failures_and_captcha_fall_back_to_cookie():
     wiz, *_ = make([LoginOutcome("need_input", inputs=[PW])] + [LoginOutcome("bad_login", message="x")] * 3)

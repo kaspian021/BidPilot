@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock
 
 import httpx
@@ -300,3 +301,29 @@ async def test_html_market_source_never_submits_when_bidding_is_disabled():
 
     result = await HtmlMarketSource.submit_bid(source, None, None, 100, 3)
     assert result is sentinel
+
+
+def test_legacy_approved_site_is_migrated_to_read_only(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    pending = registry.create_pending(
+        "https://legacy-market.example.org",
+        good_analysis(),
+        requested_by="123",
+    )
+    registry.approve(pending["site_id"], admin_id="admin-1")
+
+    path = tmp_path / "sites.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    legacy = records[0]
+    legacy["analysis"].pop("bid_ready", None)
+    legacy["analysis"].pop("bid_validation_note", None)
+    legacy.pop("bid_ready", None)
+    legacy.pop("bid_enabled", None)
+    legacy["config"]["bid"]["browser_submit"] = True
+    legacy["config"]["bid"].pop("enabled", None)
+    path.write_text(json.dumps(records), encoding="utf-8")
+
+    migrated = registry.approved()[0]
+    assert migrated["bid_enabled"] is False
+    assert migrated["config"]["bid"]["enabled"] is False
+    assert migrated["config"]["bid"]["browser_submit"] is False

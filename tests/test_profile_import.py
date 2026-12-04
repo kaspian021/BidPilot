@@ -330,3 +330,42 @@ async def test_a_successful_import_clears_an_old_error(store, monkeypatch):
 
     assert store.get("profile.import_error") is None
     assert store.get("profile.imported_at")
+
+
+async def test_per_user_import_cleanup_preserves_legacy_global_queue_and_error(store):
+    from bidpilot.per_user import set_user
+
+    user_file = store.path.parent / "user-resume.pdf"
+    user_file.parent.mkdir(parents=True, exist_ok=True)
+    user_file.write_bytes(make_pdf(["Ali Eghbali", "Flutter Developer", "5 years"]))
+    global_pending = {"type": "url", "value": "https://github.com/legacy"}
+    store.set("profile.import_pending", global_pending)
+    store.set("profile.import_error", "legacy user's import failed")
+    set_user(store, "777", "profile.import_pending", {"type": "file", "value": str(user_file)})
+    set_user(store, "777", "profile.import_error", "this user's prior failure")
+
+    result = await pi.run_pending_import(store, chat_id="777", save_dir=store.path.parent / "uploads")
+
+    assert result is not None
+    assert pi.pending_import(store) == global_pending
+    assert store.get("profile.import_error") == "legacy user's import failed"
+    assert pi.pending_import(store, chat_id="777", include_global=False) is None
+    assert store.get("users.777.profile.import_error") is None
+
+
+def test_chat_scoped_clear_does_not_delete_legacy_global_queue_or_error(store):
+    from bidpilot.per_user import set_user
+
+    global_pending = {"type": "url", "value": "https://github.com/legacy"}
+    store.set("profile.import_pending", global_pending)
+    store.set("profile.import_error", "legacy error")
+    set_user(store, "777", "profile.import_pending", {"type": "file", "value": "/tmp/user.pdf"})
+    set_user(store, "777", "profile.import_error", "user error")
+
+    pi.clear_pending_import(store, chat_id="777")
+    pi.clear_import_error(store, chat_id="777")
+
+    assert pi.pending_import(store) == global_pending
+    assert store.get("profile.import_error") == "legacy error"
+    assert pi.pending_import(store, chat_id="777", include_global=False) is None
+    assert store.get("users.777.profile.import_error") is None

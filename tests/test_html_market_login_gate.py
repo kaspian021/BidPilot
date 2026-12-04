@@ -11,7 +11,7 @@ def bare_source(*, verified: bool):
     source = object.__new__(html_market.HtmlMarketSource)
     source.name = "ponisha"
     source.settings = {"auth": {"mode": "cookie"}}
-    source.credentials = SimpleNamespace(verified_ready=verified)
+    source.credentials = SimpleNamespace(ready=True, verified_ready=verified)
     source._submit_called = False
     source.fail = lambda message: ("blocked", message)
 
@@ -82,14 +82,45 @@ async def test_live_fetch_projects_does_not_poll_a_site_while_login_route_is_pau
 
 
 @pytest.mark.asyncio
-async def test_verify_session_fails_closed_when_user_session_has_not_been_proven(monkeypatch):
+async def test_verify_session_can_prove_a_new_cookie_before_verified_flag_is_set(monkeypatch):
     from bidpilot import user_sites
 
     monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: True)
     source = bare_source(verified=False)
+    source.settings["auth"].update(
+        {"check_path": "/", "logged_in_markers": ["خروج از حساب"], "login_markers": ["ورود"]}
+    )
+
+    class Response:
+        status_code = 200
+        text = "<html><body>خروج از حساب</body></html>"
+        url = "https://ponisha.ir/"
+
+    class Client:
+        async def get(self, path):
+            return Response()
+
+    async def fake_client():
+        return Client()
+
+    source.client = fake_client
+    ok, message = await source.verify_session()
+
+    assert ok
+    assert "وارد حساب" in message
+    # The adapter reports success; BotService persists verified=True only afterwards.
+    assert source.credentials.verified_ready is False
+
+
+@pytest.mark.asyncio
+async def test_verify_session_still_requires_a_ready_shared_login_route(monkeypatch):
+    from bidpilot import user_sites
+
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: False)
+    source = bare_source(verified=False)
     ok, message = await source.verify_session()
     assert not ok
-    assert "نشست شخصی" in message
+    assert "مسیر ورود" in message
 
 
 def test_no_login_required_sites_do_not_need_a_shared_login_path(monkeypatch):

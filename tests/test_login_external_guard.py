@@ -77,3 +77,38 @@ async def test_external_auth_api_call_during_form_submission_is_blocked_and_dete
 
     assert route.aborted
     assert session._external_request_blocked
+
+
+async def test_external_analytics_during_submission_is_not_mistaken_for_sso():
+    session = LoginSession(site="fake", base_url="https://fake.test")
+    main_frame = object()
+    session._page = SimpleNamespace(main_frame=main_frame)
+    session._monitor_external_auth = True
+    route = FakeRoute(
+        FakeRequest("https://www.google-analytics.com/g/collect", "fetch", frame=main_frame)
+    )
+
+    await session._guard_external_request(route)
+
+    assert route.aborted
+    assert not session._external_request_blocked
+
+
+async def test_external_oauth_iframe_during_submission_is_still_detected():
+    session = LoginSession(site="fake", base_url="https://fake.test")
+    main_frame = object()
+    session._page = SimpleNamespace(main_frame=main_frame)
+    session._monitor_external_auth = True
+    route = FakeRoute(
+        FakeRequest(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "document",
+            frame=object(),
+        )
+    )
+
+    await session._guard_external_request(route)
+
+    assert route.aborted
+    assert session._external_request_blocked
+

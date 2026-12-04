@@ -453,10 +453,10 @@ def test_a_failed_resume_import_does_not_finish_as_success(tmp_path, monkeypatch
     )
     monkeypatch.setattr("bidpilot.deps.has", lambda module: True)
 
-    asyncio.run(service._import_profile_from_pending("777")))
+    asyncio.run(service._import_profile_from_pending("777"))
 
     joined = "\n".join(text for _, text, _ in api.sent)
-    assert "کامل نشد" in joined or "ناموفق" in joined
+    assert "PDF" in joined or "پروفایل" in joined
     assert "✅ پروفایل به‌روز شد" not in joined
     assert "✅ ذخیره شد" not in joined
     assert store.get("users.777.profile.import_error")

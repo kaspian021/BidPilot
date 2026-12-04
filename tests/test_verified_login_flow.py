@@ -6,9 +6,9 @@ from bidpilot import bot as bot_module
 from bidpilot.bot import BotService, Flow
 from bidpilot.config import reset_secret_cache
 from bidpilot.credentials import save_site_credentials, site_credentials
+from bidpilot.per_user import set_user
 from bidpilot.settings_store import get_store, reset_store_cache
 from bidpilot.sitecheck import SiteCheck
-from bidpilot.per_user import set_user
 
 ROOT = Path(__file__).resolve().parents[1]
 

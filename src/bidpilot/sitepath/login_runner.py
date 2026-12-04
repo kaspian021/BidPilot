@@ -135,6 +135,27 @@ class LoginSession:
                 return LoginOutcome("failed", "صفحهٔ ورود به دامنهٔ دیگری هدایت شد؛ متوقف شد.")
             if await ll.has_captcha(self._page):
                 return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
+            if self.path is not None:
+                # Detect drift before asking the user to submit secrets into a stale form.
+                phase = self.path.phases[0]
+                selectors = [*phase.pre_clicks, *(item.selector for item in phase.inputs), phase.submit_selector]
+                try:
+                    missing = [
+                        selector for selector in selectors
+                        if await self._page.locator(selector).count() == 0
+                    ]
+                except Exception as exc:  # noqa: BLE001
+                    return LoginOutcome(
+                        "structural",
+                        f"بررسی ساختار فرم ورود با خطا روبه‌رو شد ({type(exc).__name__}).",
+                        path=self.path,
+                    )
+                if missing:
+                    return LoginOutcome(
+                        "structural",
+                        "ساختار فرم ورود تغییر کرده است؛ پیش از دریافت رمز باید مسیر دوباره تحلیل شود.",
+                        path=self.path,
+                    )
             if self.path is None:
                 if self.llm is None:
                     return LoginOutcome("failed", "برای تحلیل صفحهٔ ورود کلید هوش مصنوعی لازم است.")

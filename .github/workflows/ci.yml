@@ -26,13 +26,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Lint & format
-        run: |
-          ruff check src tests
-          ruff format --check src tests
-
       - name: Tests
         run: python -m pytest -q
 
       - name: Smoke test (offline demo)
         run: bidpilot demo
+
+      - name: Lint & format
+        run: |
+          ruff check src tests
+          ruff format --check src tests

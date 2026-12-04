@@ -84,9 +84,7 @@ class PlaybookStore:
             self._save(site, data)
             return dict(metadata)
 
-    def claim_metadata(
-        self, site: str, *, owner_id: str, lease_minutes: int = 10, **values: Any
-    ) -> bool:
+    def claim_metadata(self, site: str, *, owner_id: str, lease_minutes: int = 10, **values: Any) -> bool:
         """Claim a shared site operation without stealing another live user's lease."""
         with _lock:
             data = self._load(site)

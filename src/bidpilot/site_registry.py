@@ -26,7 +26,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .jsonparse import parse_json_object
-from .sitepath.schema import PlaybookError, check_selector
+from .sitepath.schema import check_selector
 
 log = logging.getLogger(__name__)
 
@@ -69,8 +69,10 @@ def validate_site_url(value: str) -> str:
         ip = ipaddress.ip_address(host.strip("[]"))
     except ValueError:
         ip = None
-    if ip is not None and not ip.is_global:
-        raise ValueError("آدرس‌های IP خصوصی یا رزروشده قابل ثبت نیستند.")
+    if ip is not None:
+        if not ip.is_global:
+            raise ValueError("آدرس‌های IP خصوصی یا رزروشده قابل ثبت نیستند.")
+        raise ValueError("برای ثبت سایت، نام دامنه لازم است؛ IP مستقیم پذیرفته نمی‌شود.")
     return f"https://{host}"
 
 
@@ -567,19 +569,36 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         cards = soup.select(analysis.card_selector)
         if not cards:
             raise ValueError("سلکتور کارت پروژه در صفحهٔ فهرست هیچ نتیجه‌ای نداد.")
-        found = False
+        project_url = ""
         for card in cards[:15]:
             title_node = card.select_one(analysis.title_selector)
             link_node = card.select_one(analysis.project_link_selector)
             if title_node and link_node and link_node.get("href"):
                 linked = urljoin(listing_url, str(link_node.get("href")))
                 if _same_origin(linked, base_url):
-                    found = True
+                    project_url = linked
                     break
-        if not found:
+        if not project_url:
             raise ValueError("عنوان و لینک پروژه با سلکتورهای پیشنهادی AI تأیید نشدند.")
+        template_pattern = re.escape(analysis.detail_path_template).replace(
+            re.escape("{external_id}"), r"[^/?#]+"
+        )
+        if not re.fullmatch(template_pattern, urlsplit(project_url).path):
+            raise ValueError("الگوی صفحه جزئیات با لینک واقعی یک پروژه مطابقت ندارد.")
+        detail_html = await _fetch_public_html(client, project_url, base_url)
+        detail_soup = BeautifulSoup(detail_html, "lxml")
+        detail_text = re.sub(r"\\s+", " ", detail_soup.get_text(" ", strip=True))
+        if len(detail_text) < 100:
+            raise ValueError("صفحه جزئیات پروژه محتوای قابل‌استفاده‌ای ندارد.")
+        login_url = urljoin(base_url + "/", analysis.login_path.lstrip("/"))
+        login_html = await _fetch_public_html(client, login_url, base_url)
+        _login_title, login_snapshot, login_links = _page_snapshot(login_url, login_html)
+        login_text = str(login_snapshot.get("text") or "")
+        login_evidence = login_snapshot.get("controls") or login_links
+        if not login_evidence and not _LOGIN_WORDS.search(login_text):
+            raise ValueError("صفحه ورود تشخیص‌داده‌شده نشانه قابل مشاهده‌ای از فرآیند ورود ندارد.")
     except Exception as exc:
         if isinstance(exc, ValueError):
             raise
-        raise ValueError("سلکتورهای فهرست پروژه معتبر نیستند.") from exc
+        raise ValueError("ساختار صفحه‌های فهرست، جزئیات یا ورود قابل اعتبارسنجی نیست.") from exc
     return analysis

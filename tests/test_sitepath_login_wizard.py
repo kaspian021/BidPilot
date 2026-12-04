@@ -129,7 +129,8 @@ def test_user_can_choose_between_ai_detected_site_login_methods():
     wiz, session, sent, _ = make(
         [
             LoginOutcome("choose_method", options=[password_method, sms_method]),
-            LoginOutcome("need_input", inputs=[ID, PW], user_note="روش رمز عبور انتخاب شد"),
+            LoginOutcome("need_input", inputs=[ID], user_note="شماره موبایل را وارد کن"),
+            LoginOutcome("need_input", inputs=[OTP]),
             LoginOutcome("ok", cookie_header="sess=chosen"),
         ]
     )
@@ -141,7 +142,9 @@ def test_user_can_choose_between_ai_detected_site_login_methods():
         assert "روش" in sent[-1]
         # The selected method determines the next site-specific fields.
         assert "شماره موبایل" in sent[-1]
-        return await wiz.on_text("0912", 21)
+        await wiz.on_text("0912", 21)
+        assert "کد پیامکی" in sent[-1]
+        return await wiz.on_text("1234", 22)
 
     result = run(go())
     assert result.status == "ok"

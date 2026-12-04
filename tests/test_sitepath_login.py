@@ -300,6 +300,62 @@ def test_ai_discovery_offers_multiple_login_methods_and_saves_the_used_one():
         srv.shutdown()
 
 
+
+def test_login_success_requires_real_authenticated_page_evidence():
+    from bidpilot.sitepath.login_runner import _cookie_matches
+
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+                    "submit_selector": "#submit",
+                }
+            ],
+            "logged_in_markers": ["متن ساختگی که در صفحه نیست"],
+        },
+        site="fake",
+    )
+
+    class Locator:
+        first = None
+
+        async def is_visible(self):
+            return False
+
+    class Page:
+        url = "https://fake.test/dashboard"
+
+        def locator(self, selector):
+            return Locator()
+
+        async def evaluate(self, *_args):
+            return "به صفحه اصلی خوش آمدید"
+
+    async def go():
+        session = LoginSession(site="fake", base_url="https://fake.test", path=path)
+        session._page = Page()
+        assert not await session._logged_in(5.0)
+        session._page = type(
+            "AuthenticatedPage",
+            (),
+            {
+                "url": "https://fake.test/dashboard",
+                "evaluate": lambda self, *_: _async_text("از حساب کاربری خارج شوید"),
+                "locator": lambda self, selector: Locator(),
+            },
+        )()
+        assert await session._logged_in(5.0)
+
+    async def _async_text(value):
+        return value
+
+    run(go())
+    assert _cookie_matches(".fake.test", "www.fake.test")
+    assert not _cookie_matches("sub.fake.test", "fake.test")
+
+
 def test_captcha_page_is_reported_not_attempted():
     srv, base = serve("captcha")
 

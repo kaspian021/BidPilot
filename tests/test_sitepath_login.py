@@ -344,7 +344,7 @@ def test_login_success_requires_real_authenticated_page_evidence():
             (),
             {
                 "url": "https://fake.test/dashboard",
-                "evaluate": lambda self, *_: _async_text("از حساب کاربری خارج شوید"),
+                "evaluate": lambda self, *_: _async_text("خروج از حساب"),
                 "locator": lambda self, selector: Locator(),
             },
         )()

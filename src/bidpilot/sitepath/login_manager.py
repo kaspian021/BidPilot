@@ -122,7 +122,6 @@ class LoginPathManager:
                     site, outcome.path.model_copy(update={"origin": "relearned" if relearn else "learned"})
                 )
                 self.store.record(site, new, True)
-                self.store.record(site, new, True)
                 self.mark_ready(site, version=new)
                 obs.event("login_path_saved", site=site, version=new, method=outcome.path.method)
             else:

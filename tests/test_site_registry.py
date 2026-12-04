@@ -460,3 +460,39 @@ def test_bid_form_validation_rejects_cross_origin_submitter_formaction():
     )
     assert ready is False
     assert "دامنه‌ای خارج" in note
+
+
+def test_bid_form_validation_rejects_non_post_submitter_override():
+    analysis = good_analysis()
+    html = """
+    <form id="bid" action="/projects/123/propose" method="post">
+      <input name="amount" type="number">
+      <textarea name="proposal"></textarea>
+      <button type="submit" formmethod="get">ارسال پیشنهاد</button>
+    </form>
+    """
+    ready, _ = _validate_bid_form(
+        html,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False
+
+
+def test_bid_form_validation_rejects_submitter_attached_to_different_form():
+    analysis = good_analysis()
+    html = """
+    <form id="bid" action="/projects/123/propose" method="post">
+      <input name="amount" type="number">
+      <textarea name="proposal"></textarea>
+      <button type="submit" form="other-form">ارسال پیشنهاد</button>
+    </form>
+    """
+    ready, _ = _validate_bid_form(
+        html,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False

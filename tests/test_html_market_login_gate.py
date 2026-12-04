@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from bidpilot.sources import html_market
+
+
+def bare_source(*, verified: bool):
+    source = object.__new__(html_market.HtmlMarketSource)
+    source.name = "ponisha"
+    source.settings = {"auth": {"mode": "cookie"}}
+    source.credentials = SimpleNamespace(verified_ready=verified)
+    source._submit_called = False
+    source.fail = lambda message: ("blocked", message)
+
+    async def legacy(*_args, **_kwargs):
+        source._submit_called = True
+        return "submitted"
+
+    source._submit_bid_builtin = legacy
+    source._playbook_mode = lambda: "off"
+    return source
+
+
+def test_login_gate_requires_both_user_verified_session_and_shared_site_route(monkeypatch):
+    monkeypatch.setattr(html_market, "site_credentials", lambda *a, **k: None, raising=False)
+    from bidpilot import user_sites
+
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: True)
+    source = bare_source(verified=False)
+    ok, reason = source._verified_login_gate()
+    assert not ok and "نشست شخصی" in reason
+
+    source = bare_source(verified=True)
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: False)
+    ok, reason = source._verified_login_gate()
+    assert not ok and "مسیر ورود" in reason
+
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: True)
+    ok, reason = source._verified_login_gate()
+    assert ok and not reason
+
+
+@pytest.mark.asyncio
+async def test_submit_bid_stops_before_any_builtin_or_browser_fallback_when_route_is_paused(monkeypatch):
+    from bidpilot import user_sites
+
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: False)
+    source = bare_source(verified=True)
+
+    result = await source.submit_bid(
+        project=SimpleNamespace(),
+        proposal=SimpleNamespace(text="test"),
+        amount=100,
+        delivery_days=3,
+    )
+
+    assert isinstance(result, tuple)
+    assert result[0] == "blocked"
+    assert "مسیر ورود" in result[1]
+    assert source._submit_called is False
+
+
+@pytest.mark.asyncio
+async def test_verify_session_fails_closed_when_user_session_has_not_been_proven(monkeypatch):
+    from bidpilot import user_sites
+
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: True)
+    source = bare_source(verified=False)
+    ok, message = await source.verify_session()
+    assert not ok
+    assert "نشست شخصی" in message
+
+
+def test_no_login_required_sites_do_not_need_a_shared_login_path(monkeypatch):
+    from bidpilot import user_sites
+
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: False)
+    source = bare_source(verified=False)
+    source.settings = {"auth": {"mode": "none"}}
+    ok, reason = source._verified_login_gate()
+    assert ok and not reason

@@ -136,8 +136,8 @@ def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
             "987654",  # chat id
             "2",  # provider -> gemini
             "key-123",  # api key
-            "2",  # marketplace -> parscoders (sorted choices: mock, parscoders)
-            "1",  # credentials method
+            "parscoders",  # explicit marketplace id; dynamic registry order is not stable
+            "credentials",  # username/password method
             "ali",  # username
             "secret",  # password
             "manual",  # profile source -> the manual questions
@@ -298,7 +298,9 @@ def test_terminal_wizard_imports_a_resume_pdf(tmp_path, monkeypatch):
     assert store.get("profile.full_name") == "Sara Ahmadi"
     assert store.get("profile.years_experience") == 7
     assert store.get("profile.source") == "resume"
-    assert Path(store.get("profile.resume_path")).exists()
+    assert store.get("profile.resume_path") is None  # PDF is parsed in memory, not retained
+    assert store.get("profile.resume_filename") == resume.name
+    assert resume.exists()
 
 
 def test_preview_proof_is_site_scoped(tmp_path):

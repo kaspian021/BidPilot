@@ -280,6 +280,28 @@ class HtmlMarketSource(Source):
             raise SourceError(f"GET {safe_requested} -> HTTP {response.status_code}")
         return response.text
 
+    def _verified_login_gate(self) -> tuple[bool, str]:
+        """Fail closed unless this user's session and this site's shared route are proven."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        if not self.credentials.verified_ready:
+            return False, (
+                f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
+                "از /market همین سایت را متصل و آزمایش کن."
+            )
+        try:
+            from ..user_sites import site_login_path_ready
+
+            if not site_login_path_ready(self.name):
+                return False, (
+                    f"مسیر ورود «{self.name}» فعلاً تأییدشده یا فعال نیست؛ "
+                    "این سایت تا پایان تحلیل و آزمون مجدد از ارسال پیشنهاد کنار گذاشته شده است."
+                )
+        except Exception:  # noqa: BLE001 - inability to verify the route must fail closed
+            return False, f"وضعیت مسیر ورود «{self.name}» قابل تأیید نیست؛ ارسال پیشنهاد متوقف شد."
+        return True, ""
+
     def credentials_present(self) -> bool:
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
@@ -343,8 +365,11 @@ class HtmlMarketSource(Source):
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
             return True, "این سایت ورود لازم ندارد."
+        gate_ok, gate_message = self._verified_login_gate()
+        if not gate_ok:
+            return False, gate_message
         if not self.credentials.ready:
-            return False, "کوکی/نام کاربری ثبت نشده است — «/market» را بزن."
+            return False, f"نشست «{self.name}» ثبت نشده است — /market را برای همین سایت بزن."
 
         if auth.get("mode") == "credentials":
             ok, detail = await self.login()
@@ -994,6 +1019,9 @@ class HtmlMarketSource(Source):
         delivery_days: int | None,
     ) -> SubmissionResult:
         """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        gate_ok, gate_message = self._verified_login_gate()
+        if not gate_ok:
+            return self.fail(gate_message)
         bid_cfg = self.settings.get("bid") or {}
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}

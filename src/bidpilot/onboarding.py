@@ -895,10 +895,15 @@ def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list
             stage="market",
             key_fn=_user_cred_key("method"),
             choices=[
-                Choice("credentials", "نام کاربری و رمز عبور", "ربات خودش لاگین می‌کند؛ اگر سایت کپچا داشت، از روش کوکی استفاده کن."),
-                Choice("cookie", "کوکی نشست (ساده‌تر و مطمئن‌تر)", "از مرورگر، بعد از لاگین، مقدار PHPSESSID را کپی کن."),
+                Choice(
+                    "auto",
+                    "ورود هوشمند (پیشنهادی)",
+                    "ربات صفحهٔ ورود سایت را می‌خواند، دقیقاً می‌پرسد چه مقادیری لازم است (شماره/رمز/کد پیامکی) و وارد می‌شود؛ رمز ذخیره نمی‌شود.",
+                ),
+                Choice("cookie", "کوکی نشست (اگر سایت کپچا دارد)", "از مرورگر، بعد از لاگین، کوکی نشست را کپی کن."),
+                Choice("credentials", "نام کاربری و رمز عبور (قدیمی)", "فقط برای سایت‌هایی که فرم ساده دارند؛ رمز رمزنگاری‌شده ذخیره می‌شود."),
             ],
-            default="cookie",
+            default="auto",
             when=_user_needs_account,
         ),
         Question(
@@ -907,7 +912,7 @@ def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list
             stage="market",
             key_fn=_user_cred_key("username"),
             help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) != "cookie",
+            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "credentials",
         ),
         Question(
             key="credentials",
@@ -915,7 +920,7 @@ def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list
             kind="secret",
             stage="market",
             key_fn=_user_cred_key("password"),
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) != "cookie",
+            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "credentials",
         ),
         Question(
             key="credentials",

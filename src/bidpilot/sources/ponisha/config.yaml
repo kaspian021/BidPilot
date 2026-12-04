@@ -199,6 +199,8 @@ bid:
 
 # --- auth -------------------------------------------------------------------
 auth:
+  # where the AI-guided login (ورود هوشمند) starts; the shape of the form is learned, not configured
+  login_url: "/users/login"
   # "cookie" = کوکی مرورگر (پیشنهادی) | "credentials" = نام کاربری و رمز
   # دستگاه‌ها را در تلگرام با /market وارد کن؛ نیازی به ویرایش این فایل نیست.
   mode: "cookie"

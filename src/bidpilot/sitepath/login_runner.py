@@ -1,0 +1,235 @@
+"""Perform a login in a real browser, one screen at a time, with values the user typed.
+
+The session keeps one Chromium open between screens (e.g. phone number -> SMS code) for at
+most ``timeout_s`` seconds. Passwords/codes are used only to fill the form: never logged,
+never stored. The result is the site's session cookie header, which the bot saves through
+its normal (encrypted, verified) credential path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from ..sources import browser_submit as bs
+from . import login_learner as ll
+from .login_schema import LoginInput, LoginPath
+
+log = logging.getLogger(__name__)
+
+_SETTLE_S = 12.0
+_ERROR_WORDS = ("اشتباه", "نادرست", "نامعتبر", "صحیح نیست", "یافت نشد", "نشد", "خطا", "منقضی", "invalid", "incorrect", "wrong", "error")
+def _bare(host: str) -> str:
+    host = (host or "").casefold()
+    return host[4:] if host.startswith("www.") else host
+
+
+def same_site(url_a: str, url_b: str) -> bool:
+    """Same site ignoring a leading ``www.`` (karlancer.com <-> www.karlancer.com)."""
+    a, b = urlsplit(url_a), urlsplit(url_b)
+    return a.scheme == b.scheme and _bare(a.hostname or "") == _bare(b.hostname or "")
+
+
+def _cookie_matches(domain: str, host: str) -> bool:
+    d, h = _bare(domain.lstrip(".")), _bare(host)
+    return bool(d) and (d == h or h.endswith("." + d) or d.endswith("." + h))
+
+
+_DIGITS = re.compile(r"^[\d۰-۹٠-٩+\s\-]+$")
+
+
+@dataclass
+class LoginOutcome:
+    #: need_input | ok | bad_login | captcha | structural | transient | failed
+    status: str
+    message: str = ""
+    inputs: list[LoginInput] = field(default_factory=list)
+    cookie_header: str = ""
+    #: The (possibly completed) path — save it only after status == "ok".
+    path: LoginPath | None = None
+    user_note: str = ""
+
+
+class LoginSession:
+    def __init__(
+        self,
+        *,
+        site: str,
+        base_url: str,
+        login_url: str | None = None,
+        path: LoginPath | None = None,
+        llm: Any | None = None,
+        user_agent: str = "",
+        timeout_s: float = 240.0,
+        hint: str = "",
+    ) -> None:
+        self.site, self.base_url, self.path, self.llm = site, base_url, path, llm
+        self.login_url = login_url or (urljoin(base_url, path.login_path) if path else base_url)
+        self.user_agent, self.hint = user_agent, hint
+        self.deadline = time.monotonic() + timeout_s
+        self.phase = 0
+        self.learned_live = False
+        self._pw: Any = None
+        self._browser: Any = None
+        self._page: Any = None
+
+    # ------------------------------------------------------------------ life
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() > self.deadline
+
+    async def close(self) -> None:
+        for closer in (getattr(self._browser, "close", None), getattr(self._pw, "stop", None)):
+            if closer is not None:
+                try:
+                    await closer()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._browser = self._pw = self._page = None
+
+    async def open(self) -> LoginOutcome:
+        """Open the login page; learn the path when none is known. Returns need_input or a failure."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            return LoginOutcome("transient", "افزونهٔ مرورگر نصب نیست (python -m playwright install chromium).")
+        try:
+            self._pw = await async_playwright().start()
+            self._browser = await bs.launch_browser(self._pw)
+            if self._browser is None:
+                return LoginOutcome("transient", "مرورگر در دسترس نیست (Chromium/Edge/Chrome).")
+            options: dict[str, Any] = {"locale": "fa-IR"}
+            if self.user_agent.strip():
+                options["user_agent"] = self.user_agent.strip()
+            context = await self._browser.new_context(**options)
+            await bs._block_page_noise(context)
+            self._page = await context.new_page()
+            self._page.set_default_timeout(12_000)
+            nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
+            await bs._settle_page(self._page)
+            if nav is not None and nav.status >= 400:
+                return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
+            if not same_site(str(self._page.url), self.base_url):
+                return LoginOutcome("failed", "صفحهٔ ورود به دامنهٔ دیگری هدایت شد؛ متوقف شد.")
+            if await ll.has_captcha(self._page):
+                return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
+            if self.path is None:
+                if self.llm is None:
+                    return LoginOutcome("failed", "برای تحلیل صفحهٔ ورود کلید هوش مصنوعی لازم است.")
+                learned = await ll.describe_login_page(self._page, self.llm, self.site, hint=self.hint)
+                if learned.path is None:
+                    status = "captcha" if learned.captcha else "transient" if learned.transient else "failed"
+                    return LoginOutcome(status, f"صفحهٔ ورود تحلیل نشد ({learned.reason}).")
+                self.path, self.learned_live = learned.path, True
+            return self._need_input()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[LOGIN] open failed site=%s error_type=%s", self.site, type(exc).__name__)
+            return LoginOutcome("transient", f"باز کردن صفحهٔ ورود با خطا متوقف شد ({type(exc).__name__}).")
+
+    def _need_input(self) -> LoginOutcome:
+        assert self.path is not None
+        phase = self.path.phases[self.phase]
+        return LoginOutcome("need_input", inputs=list(phase.inputs), path=self.path, user_note=self.path.user_note)
+
+    # ---------------------------------------------------------------- submit
+    async def submit(self, values: list[str]) -> LoginOutcome:
+        if self._page is None or self.path is None:
+            return LoginOutcome("failed", "نشست ورود بسته شده است؛ دوباره شروع کن.")
+        if self.expired:
+            return LoginOutcome("failed", "زمان این ورود تمام شد؛ دوباره شروع کن.")
+        page, phase = self._page, self.path.phases[self.phase]
+        if len(values) != len(phase.inputs):
+            return LoginOutcome("failed", "تعداد مقدارها با فرم ورود نمی‌خواند.")
+        try:
+            for selector in phase.pre_clicks:
+                await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
+                await asyncio.sleep(0.3)
+            for item, value in zip(phase.inputs, values):
+                control = page.locator(item.selector).first
+                await control.wait_for(state="visible", timeout=6_000)
+                kind = "amount" if _DIGITS.match(value) else "text"
+                await bs._human_fill_input(page, control, kind, value)
+            await page.locator(phase.submit_selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001 - an element of the stored path is gone
+            return LoginOutcome(
+                "structural", f"فرم ورود مطابق مسیر ذخیره‌شده پیدا نشد ({type(exc).__name__}).", path=self.path
+            )
+        return await self._after_submit()
+
+    async def _logged_in(self, elapsed: float) -> bool:
+        assert self.path is not None and self._page is not None
+        page = self._page
+        try:
+            body = str(await page.evaluate("() => (document.body ? document.body.innerText : '')"))
+            if any(m in body for m in self.path.logged_in_markers):
+                return True
+            last = self.phase >= len(self.path.phases) - 1
+            if not last or self.path.expects_more:
+                return False
+            still = False
+            for item in self.path.phases[self.phase].inputs:
+                if await page.locator(item.selector).first.is_visible():
+                    still = True
+            on_login = urlsplit(str(page.url)).path.rstrip("/").startswith(self.path.login_path.rstrip("/"))
+            return not still and (not on_login or elapsed > 2.0)
+        except Exception:  # noqa: BLE001 - navigating
+            return False
+
+    async def _after_submit(self) -> LoginOutcome:
+        assert self.path is not None and self._page is not None
+        page, start = self._page, time.monotonic()
+        while (elapsed := time.monotonic() - start) < _SETTLE_S:
+            await asyncio.sleep(0.5)
+            if await ll.has_captcha(page):
+                return LoginOutcome("captcha", "سایت بعد از ارسال کپچا نشان داد.", path=self.path)
+            if await self._logged_in(elapsed):
+                return await self._success()
+            nxt = await self._next_screen(elapsed)
+            if nxt is not None:
+                return nxt
+            notices = [n for n in await bs._visible_notices(page) if any(w in n for w in _ERROR_WORDS)]
+            if notices and elapsed > 2.0:
+                return LoginOutcome("bad_login", notices[0][:200], path=self.path)
+        return LoginOutcome("bad_login", "سایت بعد از ارسال، وارد‌شدن را تأیید نکرد.", path=self.path)
+
+    async def _next_screen(self, elapsed: float) -> LoginOutcome | None:
+        assert self.path is not None and self._page is not None
+        page = self._page
+        if self.phase + 1 < len(self.path.phases):
+            nxt = self.path.phases[self.phase + 1]
+            try:
+                if await page.locator(nxt.inputs[0].selector).first.is_visible():
+                    self.phase += 1
+                    return self._need_input()
+            except Exception:  # noqa: BLE001
+                return None
+            return None
+        if self.path.expects_more and self.llm is not None and elapsed > 1.5 and len(self.path.phases) < 3:
+            phase, more, reason = await ll.describe_next_phase(page, self.llm)
+            if phase is None:
+                return None if reason.startswith("not_understood") else LoginOutcome(
+                    "bad_login", "سایت مرحلهٔ بعدی را نشان نداد؛ شاید مقدار واردشده درست نبود.", path=self.path
+                )
+            self.path = self.path.model_copy(update={"phases": [*self.path.phases, phase], "expects_more": more})
+            self.phase += 1
+            self.learned_live = True
+            return self._need_input()
+        return None
+
+    async def _success(self) -> LoginOutcome:
+        assert self._page is not None
+        host = urlsplit(self.base_url).hostname or ""
+        cookies = await self._page.context.cookies()
+        jar = [
+            f"{c['name']}={c['value']}"
+            for c in cookies
+            if c.get("name") and _cookie_matches(str(c.get("domain", "")), host)
+        ]
+        if not jar:
+            return LoginOutcome("failed", "ورود انجام شد ولی سایت کوکی نشست نداد.", path=self.path)
+        return LoginOutcome("ok", "ورود انجام شد.", cookie_header="; ".join(jar), path=self.path)

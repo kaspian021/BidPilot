@@ -195,6 +195,13 @@ class TelegramAPI:
                 else:
                     raise
 
+    async def delete_message(self, chat_id: str | int, message_id: int | str) -> None:
+        """Best effort: remove a message (used to wipe passwords/codes the user typed)."""
+        try:
+            await self.call("deleteMessage", chat_id=str(chat_id), message_id=message_id)
+        except BotAPIError as exc:  # pragma: no cover - already deleted / too old
+            log.debug("deleteMessage failed: %s", exc)
+
     async def get_file(self, file_id: str) -> dict[str, Any]:
         return await self.call("getFile", file_id=file_id) or {}
 
@@ -338,6 +345,8 @@ class BotService:
         self.api = api
         self.config_path = config_path
         self._flows: dict[str, Flow] = {}
+        #: chats in the middle of an AI-guided site login (see sitepath.login_wizard)
+        self._login_wizards: dict[str, Any] = {}
         #: the last transport error, surfaced by /status so a silent outage is visible
         self._last_send_error: str = ""
         self._log = log_fn or (lambda message: log.info("%s", message))
@@ -586,6 +595,9 @@ class BotService:
 
         except Exception:
             pass
+        if str(chat_id) in self._login_wizards:
+            if await self._login_wizard_message(str(chat_id), text, message.get("message_id")):
+                return
         if text.startswith("/"):
             command, _, rest = text.partition(" ")
             await self.handle_command(str(chat_id), command.lower(), rest.strip())
@@ -872,7 +884,9 @@ class BotService:
                 return
             await self._handle_broadcast(chat_id, rest)
         elif command == "/cancel":
-            if self._flows.pop(chat_id, None):
+            if await self._cancel_login_wizard(chat_id):
+                await self.send(chat_id, "ورود لغو شد. هر وقت خواستی دوباره /market.")
+            elif self._flows.pop(chat_id, None):
                 await self.send(chat_id, "لغو شد. هر وقت خواستی /setup یا /help.")
             else:
                 await self.send(chat_id, "چیزی در جریان نیست. /help")
@@ -3237,6 +3251,8 @@ class BotService:
             return
         if flow.name == "user_market_style_pricing":
             await self.send(chat_id, "✅ تنظیمات تکمیلی ذخیره شد.")
+            if await self._maybe_smart_login(chat_id):
+                return
             # this flow also collected the marketplace account, so it owes the
             # same proof as /market: test the login, keep the password only
             # when the test passes (verified + encrypted), discard it otherwise
@@ -3297,12 +3313,121 @@ class BotService:
             await self.send(chat_id, "✅ حالت ذخیره شد.")
             return
         if flow.name == "market":
+            if await self._maybe_smart_login(chat_id):
+                return
             # right after the account is entered: prove the login and offer «شروع فعالیت»
             await self.send(chat_id, "✅ حساب ذخیره شد.")
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id)
             return
         await self.send(chat_id, "✅ ذخیره شد.\n\n" + status_text(self.store))
+
+    # ---------------------------------------------------- AI-guided site login
+    async def _maybe_smart_login(self, chat_id: str) -> bool:
+        """True when this chat chose «ورود هوشمند» and the guided login took over."""
+        from .per_user import get_user
+        from .user_sites import user_sites
+
+        site = user_sites(self.store, chat_id)[0]
+        if str(get_user(self.store, chat_id, f"credentials.{site}.method") or "") != "auto":
+            return False
+        await self._start_smart_login(chat_id, site)
+        return True
+
+    async def _start_smart_login(self, chat_id: str, site: str) -> None:
+        from .llm_providers import build_client
+        from .profile_import import _provider_for_user
+        from .sitepath.login_manager import get_login_manager, site_login_target
+        from .sitepath.login_wizard import LoginWizard
+
+        await self._cancel_login_wizard(chat_id)
+        base_url, login_url = site_login_target(site)
+        client = None
+        try:
+            provider, llm_cfg = await _provider_for_user(self.store, chat_id)
+            if provider is not None:
+                client = build_client(provider, llm_cfg)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("login wizard: no LLM client (%s)", type(exc).__name__)
+
+        async def send(text: str) -> None:
+            await self.send(chat_id, text)
+
+        async def delete(message_id: Any) -> None:
+            await self.api.delete_message(chat_id, message_id)
+
+        wizard = LoginWizard(
+            site=site,
+            label=site_label(site),
+            base_url=base_url,
+            login_url=login_url,
+            manager=get_login_manager(),
+            send=send,
+            delete_message=delete,
+            llm=client,
+        )
+        wizard._llm_client = client  # type: ignore[attr-defined]  # closed when the wizard ends
+        self._login_wizards[chat_id] = wizard
+        try:
+            result = await wizard.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("login wizard start failed: %s", type(exc).__name__)
+            await self.send(chat_id, "⚠️ ورود هوشمند شروع نشد؛ با روش کوکی ادامه می‌دهیم.")
+            result = None
+            await wizard.cancel()
+            from .sitepath.login_wizard import WizardResult
+
+            result = WizardResult("fallback", reason="error")
+        if result is not None:
+            await self._login_wizard_done(chat_id, wizard, result)
+
+    async def _login_wizard_message(self, chat_id: str, text: str, message_id: Any) -> bool:
+        wizard = self._login_wizards.get(chat_id)
+        if wizard is None:
+            return False
+        if text.startswith("/"):
+            if text.split()[0].lower() != "/cancel":
+                await self._cancel_login_wizard(chat_id)  # any other command abandons the login
+            return False
+        result = await wizard.on_text(text, message_id)
+        if result is not None:
+            await self._login_wizard_done(chat_id, wizard, result)
+        return True
+
+    async def _cancel_login_wizard(self, chat_id: str) -> bool:
+        wizard = self._login_wizards.pop(chat_id, None)
+        if wizard is None:
+            return False
+        await wizard.cancel()
+        client = getattr(wizard, "_llm_client", None)
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    async def _login_wizard_done(self, chat_id: str, wizard: Any, result: Any) -> None:
+        from .onboarding import user_marketplace_questions
+        from .per_user import set_user
+
+        self._login_wizards.pop(chat_id, None)
+        client = getattr(wizard, "_llm_client", None)
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        site = wizard.site
+        if result.status == "ok" and result.cookie_header:
+            set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
+            set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+            await self._maybe_qualify_referral(chat_id)
+            await self._post_setup(chat_id)
+            return
+        # could not log in automatically: hand over to the always-available cookie method
+        set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+        await self._start_flow(chat_id, "market", user_marketplace_questions(self.store, chat_id)[-1:])
 
     async def _post_setup(self, chat_id: str) -> bool:
         """Right after setup: prove the login works, then offer «شروع فعالیت».

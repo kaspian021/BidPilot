@@ -1463,14 +1463,19 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
     }
 
 
-def missing_steps(store: SettingsStore, *, include_recommended: bool = True) -> list[str]:
-    """What is still missing. LLM is recommended, not required (there is a template)."""
+def missing_steps(
+    store: SettingsStore,
+    *,
+    include_recommended: bool = True,
+    include_credentials: bool = True,
+) -> list[str]:
+    """What is still missing. LLM and account connection can be separate setup stages."""
     state = readiness(store)
     missing: list[str] = []
     if not state["telegram"]:
         missing.append("اتصال تلگرام (توکن ربات + chat_id)")
-    if not state["credentials"]:
-        missing.append("حساب سایت فریلنسری (نام کاربری/رمز یا کوکی)")
+    if include_credentials and not state["credentials"]:
+        missing.append("حساب سایت فریلنسری (اتصال نشست و تأیید مسیر ورود)")
     if not store.get("profile.full_name"):
         missing.append("نام و پروفایل")
     if include_recommended and not state["llm"]:
@@ -1749,7 +1754,12 @@ def run_terminal_wizard(
     console.print(table)
 
     if complete_marker and stages is None:
-        mark_setup_complete(store, complete=not missing_steps(store, include_recommended=False))
+        mark_setup_complete(
+            store,
+            complete=not missing_steps(
+                store, include_recommended=False, include_credentials=False
+            ),
+        )
     console.print(
         "\n[bold green]آماده است.[/bold green]\n"
         "  bidpilot bot        → مدیریت کامل از داخل تلگرام (شامل تغییر لحن)\n"

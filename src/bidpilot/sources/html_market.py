@@ -378,7 +378,8 @@ class HtmlMarketSource(Source):
             ):
                 return (
                     False,
-                    "سایت به صفحه‌ی ورود هدایت کرد یا دسترسی را رد کرد؛ کوکی پارس‌کدرز را در «/market» به‌روز کن.",
+                    f"سایت «{self.name}» به صفحهٔ ورود هدایت کرد یا دسترسی را رد کرد؛ "
+                    "نشست همین سایت را از /market دوباره متصل کن.",
                 )
             if response.status_code >= 400:
                 errors.append(f"{path}: HTTP {response.status_code}")
@@ -1141,8 +1142,8 @@ class HtmlMarketSource(Source):
                 )
                 return self.fail(
                     "لینک «ارسال پیشنهاد» در صفحه به مسیر ورود هدایت می‌شود؛ "
-                    "نشست فعلی به‌عنوان واردشده تأیید نشد. کوکی پارس‌کدرز را در «/market» "
-                    "دوباره ثبت کن و با «/test» بررسی کن."
+                    f"نشست فعلی «{self.name}» به‌عنوان واردشده تأیید نشد. "
+                    "فقط نشست همین سایت را از /market دوباره متصل کن و با /test بررسی کن."
                 )
             snippet = parser.javascript_requirement_snippet(page.text)
             if snippet:

@@ -173,6 +173,15 @@ async def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, mon
     result = await source.submit_bid(None, None, 100, 3)
     assert result == "submitted"
     source._submit_bid_builtin.assert_awaited_once()
+
+    # The emergency stop also reaches already-created source instances.
+    registry.disable_bidding(record["site_id"], admin_id="owner")
+    available_sources()
+    sentinel = object()
+    source.fail = lambda _message: sentinel
+    stopped = await source.submit_bid(None, None, 100, 3)
+    assert stopped is sentinel
+    assert source._submit_bid_builtin.await_count == 1
     reset_site_registry_cache()
 
 

@@ -46,9 +46,7 @@ def good_analysis(**overrides):
 
 
 def test_custom_site_evidence_budget_reserves_space_for_trust_and_login_pages():
-    links = [
-        (f"/projects/{i}", f"Project {i}") for i in range(10)
-    ] + [
+    links = [(f"/projects/{i}", f"Project {i}") for i in range(10)] + [
         ("/login", "ورود"),
         ("/about-us", "About us"),
         ("/contact", "تماس با ما"),
@@ -62,10 +60,13 @@ def test_custom_site_evidence_budget_reserves_space_for_trust_and_login_pages():
     assert len(selected) == 8
     assert len([path for path in selected if path.startswith("/projects/")]) == 2
     assert "/login" in selected
-    assert sum(
-        path in selected
-        for path in ("/about-us", "/contact", "/terms", "/privacy", "/payments", "/complaints")
-    ) == 5
+    assert (
+        sum(
+            path in selected
+            for path in ("/about-us", "/contact", "/terms", "/privacy", "/payments", "/complaints")
+        )
+        == 5
+    )
 
 
 def test_public_trust_screening_reports_only_fetched_transparency_pages():
@@ -112,13 +113,15 @@ async def test_custom_site_registration_discovers_distinct_safe_login_methods_wi
                 "id": "email_password",
                 "label": "ورود با ایمیل و رمز",
                 "description": "ایمیل و رمز عبور حساب",
-                "phases": [{
-                    "inputs": [
-                        {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
-                        {"kind": "password", "label": "رمز عبور", "selector": "#password"},
-                    ],
-                    "submit_selector": "#password-submit",
-                }],
+                "phases": [
+                    {
+                        "inputs": [
+                            {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
+                            {"kind": "password", "label": "رمز عبور", "selector": "#password"},
+                        ],
+                        "submit_selector": "#password-submit",
+                    }
+                ],
                 "logged_in_markers": ["خروج از حساب"],
                 "user_note": "ایمیل و رمز عبور را وارد کن.",
             },
@@ -126,22 +129,26 @@ async def test_custom_site_registration_discovers_distinct_safe_login_methods_wi
                 "id": "sms",
                 "label": "ورود با کد پیامکی",
                 "description": "شماره موبایل و دریافت کد",
-                "phases": [{
-                    "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
-                    "submit_selector": "#sms-submit",
-                }],
+                "phases": [
+                    {
+                        "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
+                        "submit_selector": "#sms-submit",
+                    }
+                ],
                 "expects_more": True,
                 "logged_in_markers": ["خروج از حساب"],
                 "user_note": "شماره موبایل را وارد کن.",
             },
         ],
-        "phases": [{
-            "inputs": [
-                {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
-                {"kind": "password", "label": "رمز عبور", "selector": "#password"},
-            ],
-            "submit_selector": "#password-submit",
-        }],
+        "phases": [
+            {
+                "inputs": [
+                    {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
+                    {"kind": "password", "label": "رمز عبور", "selector": "#password"},
+                ],
+                "submit_selector": "#password-submit",
+            }
+        ],
         "logged_in_markers": ["خروج از حساب"],
     }
 
@@ -158,9 +165,7 @@ async def test_custom_site_registration_discovers_distinct_safe_login_methods_wi
             return Response()
 
     llm = LLM()
-    profile = await _analyze_login_profile(
-        html, "https://freelance.example/login", llm, site="pending"
-    )
+    profile = await _analyze_login_profile(html, "https://freelance.example/login", llm, site="pending")
     assert profile is not None
     assert [item.id for item in profile.methods] == ["email_password", "sms"]
     assert "do-not-leak" not in llm.user_prompt
@@ -182,10 +187,12 @@ async def test_custom_site_registration_rejects_external_or_get_login_forms():
     """
     answer = {
         "login_path": "/login",
-        "phases": [{
-            "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
-            "submit_selector": "#submit",
-        }],
+        "phases": [
+            {
+                "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+                "submit_selector": "#submit",
+            }
+        ],
     }
 
     class LLM:
@@ -196,12 +203,13 @@ async def test_custom_site_registration_rejects_external_or_get_login_forms():
             return Response()
 
     llm = LLM()
-    assert await _analyze_login_profile(
-        external_html, "https://freelance.example/login", llm, site="pending"
-    ) is None
-    assert await _analyze_login_profile(
-        get_html, "https://freelance.example/login", llm, site="pending"
-    ) is None
+    assert (
+        await _analyze_login_profile(external_html, "https://freelance.example/login", llm, site="pending")
+        is None
+    )
+    assert (
+        await _analyze_login_profile(get_html, "https://freelance.example/login", llm, site="pending") is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -295,10 +303,12 @@ def test_pending_custom_site_binds_login_profile_to_stable_site_id(tmp_path):
     profile = parse_login_path(
         {
             "login_path": "/login",
-            "phases": [{
-                "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
-                "submit_selector": "#submit",
-            }],
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+                    "submit_selector": "#submit",
+                }
+            ],
             "logged_in_markers": ["خروج از حساب"],
         },
         site="pending",

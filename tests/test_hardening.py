@@ -18,8 +18,8 @@ import respx
 from bidpilot.config import AppConfig, FiltersConfig, Profile, RuntimeConfig, Secrets
 from bidpilot.filters import ProjectFilter
 from bidpilot.models import Budget, Project
-from bidpilot.sources.base import JavaScriptRequiredError
 from bidpilot.sources import html_parser as parser
+from bidpilot.sources.base import JavaScriptRequiredError
 from bidpilot.sources.parscoders.adapter import ParscodersSource
 
 @pytest.fixture(autouse=True)

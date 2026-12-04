@@ -677,7 +677,7 @@ def _validate_bid_form(
                 continue
             if submit.name == "button" and str(submit.get("type") or "submit").lower() not in {
                 "submit", "button"
-            } and not any(submit.get(key) for key in ("data-href", "data-url", "data-action")):
+            }:
                 continue
             if any(
                 node.has_attr("disabled") or node.has_attr("readonly")

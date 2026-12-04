@@ -126,7 +126,6 @@ OTP_NEXT = json.dumps(
 )
 
 
-
 MULTI_METHOD_ANSWER = json.dumps(
     {
         "login_path": "/login",

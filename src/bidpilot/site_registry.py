@@ -425,11 +425,7 @@ class SiteRegistryStore:
             site_id = _site_key(host, records)
             if analysis.login_profile is not None:
                 analysis = analysis.model_copy(
-                    update={
-                        "login_profile": analysis.login_profile.model_copy(
-                            update={"site": site_id}
-                        )
-                    }
+                    update={"login_profile": analysis.login_profile.model_copy(update={"site": site_id})}
                 )
             record = {
                 "site_id": site_id,
@@ -714,9 +710,7 @@ If the page has CAPTCHA or an external identity-provider flow, or no safe form c
 """
 
 
-def _static_login_phase_is_safe(
-    soup: BeautifulSoup, phase: Any, *, login_url: str, base_url: str
-) -> bool:
+def _static_login_phase_is_safe(soup: BeautifulSoup, phase: Any, *, login_url: str, base_url: str) -> bool:
     """Validate public login form structure before seeding an inactive login draft."""
     try:
         submit = soup.select_one(phase.submit_selector)
@@ -792,9 +786,7 @@ async def _analyze_login_profile(
         safe_methods = [
             option
             for option in profile.methods
-            if _static_login_phase_is_safe(
-                soup, option.phases[0], login_url=login_url, base_url=login_url
-            )
+            if _static_login_phase_is_safe(soup, option.phases[0], login_url=login_url, base_url=login_url)
         ]
         if not safe_methods:
             return None
@@ -807,9 +799,7 @@ async def _analyze_login_profile(
                 "user_note": safe_methods[0].user_note,
             }
         )
-    elif not _static_login_phase_is_safe(
-        soup, profile.phases[0], login_url=login_url, base_url=login_url
-    ):
+    elif not _static_login_phase_is_safe(soup, profile.phases[0], login_url=login_url, base_url=login_url):
         return None
     return profile
 
@@ -987,9 +977,7 @@ def _validate_bid_form(
     return False, "فرم قابل‌ارسال و فیلدهای لازم در صفحه جزئیات پیدا نشدند."
 
 
-def select_site_discovery_paths(
-    links: list[tuple[str, str]], *, limit: int = _MAX_PAGES - 1
-) -> list[str]:
+def select_site_discovery_paths(links: list[tuple[str, str]], *, limit: int = _MAX_PAGES - 1) -> list[str]:
     """Reserve bounded evidence slots for projects, login and trust pages."""
     projects: list[str] = []
     login_pages: list[str] = []
@@ -1095,9 +1083,7 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     if not analysis.is_freelance_marketplace or analysis.confidence < 0.80:
         raise ValueError("شواهد کافی برای تأیید یک بازار فریلنسری پیدا نشد؛ این سایت به فهرست اضافه نشد.")
     trust_signals, trust_risks = derive_public_trust_report(pages)
-    analysis = analysis.model_copy(
-        update={"trust_signals": trust_signals, "trust_risks": trust_risks}
-    )
+    analysis = analysis.model_copy(update={"trust_signals": trust_signals, "trust_risks": trust_risks})
     # Validate the generated listing selectors against a fetched same-origin listing page.
     listing_url = urljoin(base_url + "/", analysis.listing_path.lstrip("/"))
     async with httpx.AsyncClient(
@@ -1141,9 +1127,7 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         login_evidence = login_snapshot.get("controls") or login_links
         if not login_evidence and not _LOGIN_WORDS.search(login_text):
             raise ValueError("صفحه ورود تشخیص‌داده‌شده نشانه قابل مشاهده‌ای از فرآیند ورود ندارد.")
-        login_profile = await _analyze_login_profile(
-            login_html, login_url, llm, site="pending"
-        )
+        login_profile = await _analyze_login_profile(login_html, login_url, llm, site="pending")
         analysis = analysis.model_copy(update={"login_profile": login_profile})
     except Exception as exc:
         if isinstance(exc, ValueError):

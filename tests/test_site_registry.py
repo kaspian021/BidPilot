@@ -141,7 +141,8 @@ def test_rejected_site_never_enters_approved_registry(tmp_path):
         registry.approve(pending["site_id"], admin_id="admin-1")
 
 
-def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, monkeypatch):
     monkeypatch.setenv("BIDPILOT_SITE_REGISTRY_DIR", str(tmp_path / "site-registry"))
     reset_site_registry_cache()
     registry = SiteRegistryStore()
@@ -165,6 +166,13 @@ def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, monkeypat
     registry.enable_bidding(record["site_id"], admin_id="owner")
     available_sources()
     assert get_source_class(record["site_id"]).default_settings["bid"]["enabled"] is True
+
+    # An already-created source instance picks up the server-approved change too.
+    source._playbook_mode = lambda: "off"
+    source._submit_bid_builtin = AsyncMock(return_value="submitted")
+    result = await source.submit_bid(None, None, 100, 3)
+    assert result == "submitted"
+    source._submit_bid_builtin.assert_awaited_once()
     reset_site_registry_cache()
 
 

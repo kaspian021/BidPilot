@@ -1,7 +1,18 @@
+from unittest.mock import AsyncMock
+
+import httpx
 import pytest
+import respx
 
 from bidpilot.config import AppConfig, get_secrets
-from bidpilot.site_registry import SiteAnalysis, SiteRegistryStore, reset_site_registry_cache, validate_site_url
+from bidpilot.site_registry import (
+    SiteAnalysis,
+    SiteRegistryStore,
+    _fetch_public_html,
+    _validate_bid_form,
+    reset_site_registry_cache,
+    validate_site_url,
+)
 from bidpilot.sources import available_sources, create_source, get_source_class
 
 
@@ -19,6 +30,11 @@ def good_analysis(**overrides):
         "project_link_selector": "h2 a",
         "budget_selector": ".budget",
         "detail_path_template": "/projects/{external_id}",
+        "bid_form_selector": "form#bid",
+        "amount_selector": "input[name='amount']",
+        "proposal_selector": "textarea[name='proposal']",
+        "submit_selector": "button[type='submit']",
+        "success_markers": ["پیشنهاد شما با موفقیت ثبت شد"],
     }
     data.update(overrides)
     return SiteAnalysis.model_validate(data)
@@ -69,7 +85,16 @@ def test_market_config_is_declarative_and_contains_no_credentials():
     assert config["auth"]["login_url"] == "/login"
     assert config["list"]["path"] == "/projects"
     assert config["detail"]["path"] == "/projects/{external_id}"
-    assert config["bid"]["browser_submit"] is True
+    assert config["bid"]["enabled"] is False
+    assert config["bid"]["browser_submit"] is False
+    assert config["bid"]["form_selectors"] == []
+    assert config["bid"]["fields"]["amount"] == []
+
+    verified = good_analysis(bid_ready=True, bid_validation_note="فرم بررسی شد.")
+    verified_config = verified.market_config("https://marketplace.example.org")
+    assert verified_config["bid"]["enabled"] is True
+    assert verified_config["bid"]["browser_submit"] is True
+    assert verified_config["bid"]["form_selectors"] == ["form#bid"]
     assert "password" not in str(config).lower()
     assert "cookie=" not in str(config).lower()
 
@@ -131,3 +156,92 @@ def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, monkeypat
     assert source.base_url == "https://new-freelance-market.example.org"
     assert source.settings["list"]["path"] == "/projects"
     reset_site_registry_cache()
+
+
+def test_bid_form_validation_requires_live_controls_and_site_success_marker():
+    analysis = good_analysis()
+    html = """
+    <form id="bid" action="/projects/123/propose" method="post">
+      <input name="amount" type="number">
+      <textarea name="proposal"></textarea>
+      <button type="submit">ارسال پیشنهاد</button>
+    </form>
+    """
+    ready, note = _validate_bid_form(
+        html,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is True
+    assert "بررسی شدند" in note
+
+    # A form without the configured proposal/amount/submit controls must be read-only.
+    incomplete = '<form id="bid"><textarea name="proposal"></textarea></form>'
+    ready, _ = _validate_bid_form(
+        incomplete,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False
+
+    # Even a structurally correct form is not live-enabled without a site-specific
+    # success signal; a generic HTTP 200 is not proof that the bid was accepted.
+    no_success = good_analysis(success_markers=[])
+    ready, _ = _validate_bid_form(
+        html,
+        no_success,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False
+
+
+def test_bid_form_validation_rejects_cross_origin_submission():
+    analysis = good_analysis()
+    html = """
+    <form id="bid" action="https://collector.invalid/submit" method="post">
+      <input name="amount" type="number">
+      <textarea name="proposal"></textarea>
+      <button type="submit">ارسال پیشنهاد</button>
+    </form>
+    """
+    ready, note = _validate_bid_form(
+        html,
+        analysis,
+        base_url="https://marketplace.example.org",
+        detail_url="https://marketplace.example.org/projects/123",
+    )
+    assert ready is False
+    assert "دامنه‌ای خارج" in note
+
+
+@pytest.mark.asyncio
+async def test_site_discovery_pins_validated_ip_and_preserves_tls_hostname(monkeypatch):
+    from bidpilot import site_registry
+
+    resolver = AsyncMock(side_effect=[{"93.184.216.34"}, {"93.184.216.34"}])
+    monkeypatch.setattr(site_registry, "_resolve_public_host", resolver)
+
+    with respx.mock() as router:
+        route = router.get("https://93.184.216.34/projects").mock(
+            return_value=httpx.Response(
+                200,
+                text="<html><body>public project listing</body></html>",
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        )
+        async with httpx.AsyncClient(trust_env=False) as client:
+            html = await _fetch_public_html(
+                client,
+                "https://marketplace.example.org/projects",
+                "https://marketplace.example.org",
+            )
+
+    assert "public project listing" in html
+    request = route.calls.last.request
+    assert request.url.host == "93.184.216.34"
+    assert request.headers["host"] == "marketplace.example.org"
+    assert request.extensions["sni_hostname"] == "marketplace.example.org"
+    assert resolver.await_count == 2

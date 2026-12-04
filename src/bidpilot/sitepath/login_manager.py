@@ -88,7 +88,10 @@ def site_login_target(site: str) -> tuple[str, str]:
     from ..sources.html_market import load_yaml_settings
 
     cls = get_source_class(site)
-    settings = load_yaml_settings(getattr(cls, "config_file", Path("config.yaml")))
+    defaults = getattr(cls, "default_settings", None)
+    settings = defaults if isinstance(defaults, dict) else load_yaml_settings(
+        getattr(cls, "config_file", Path("config.yaml"))
+    )
     base_url = str(settings.get("base_url") or getattr(cls, "default_base_url", "") or "").rstrip("/")
     auth = settings.get("auth") or {}
     path = str(auth.get("login_url") or auth.get("login_path") or "/login")

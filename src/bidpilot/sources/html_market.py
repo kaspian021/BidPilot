@@ -280,8 +280,25 @@ class HtmlMarketSource(Source):
             raise SourceError(f"GET {safe_requested} -> HTTP {response.status_code}")
         return response.text
 
+    def _login_route_gate(self) -> tuple[bool, str]:
+        """The shared route must be approved before a per-user credential is tested."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        try:
+            from ..user_sites import site_login_path_ready
+
+            if not site_login_path_ready(self.name):
+                return False, (
+                    f"مسیر ورود «{self.name}» فعلاً تأییدشده یا فعال نیست؛ "
+                    "این سایت تا پایان تحلیل و آزمون مجدد متوقف می‌ماند."
+                )
+        except Exception:  # noqa: BLE001 - inability to verify the route must fail closed
+            return False, f"وضعیت مسیر ورود «{self.name}» قابل تأیید نیست؛ عملیات ورود متوقف شد."
+        return True, ""
+
     def _verified_login_gate(self) -> tuple[bool, str]:
-        """Fail closed unless this user's session and this site's shared route are proven."""
+        """Live reads/bids require both a site-proven route and this user's tested session."""
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
             return True, ""
@@ -291,17 +308,7 @@ class HtmlMarketSource(Source):
                 f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
                 "از /market همین سایت را متصل و آزمایش کن."
             )
-        try:
-            from ..user_sites import site_login_path_ready
-
-            if not site_login_path_ready(self.name):
-                return False, (
-                    f"مسیر ورود «{self.name}» فعلاً تأییدشده یا فعال نیست؛ "
-                    "این سایت تا پایان تحلیل و آزمون مجدد از ارسال پیشنهاد کنار گذاشته شده است."
-                )
-        except Exception:  # noqa: BLE001 - inability to verify the route must fail closed
-            return False, f"وضعیت مسیر ورود «{self.name}» قابل تأیید نیست؛ ارسال پیشنهاد متوقف شد."
-        return True, ""
+        return self._login_route_gate()
 
     def credentials_present(self) -> bool:
         auth = self.settings.get("auth") or {}
@@ -366,11 +373,14 @@ class HtmlMarketSource(Source):
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
             return True, "این سایت ورود لازم ندارد."
-        gate_ok, gate_message = self._verified_login_gate()
-        if not gate_ok:
-            return False, gate_message
         if not self.credentials.ready:
             return False, f"نشست «{self.name}» ثبت نشده است — /market را برای همین سایت بزن."
+        # This is the operation that proves a new user's credentials. It must
+        # require the shared site route, but cannot require verified_ready yet:
+        # that flag is written only after this check returns success.
+        route_ok, route_message = self._login_route_gate()
+        if not route_ok:
+            return False, route_message
 
         if auth.get("mode") == "credentials":
             ok, detail = await self.login()

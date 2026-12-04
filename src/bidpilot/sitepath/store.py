@@ -65,6 +65,25 @@ class PlaybookStore:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
+    def metadata(self, site: str) -> dict[str, Any]:
+        """Return site-level operational metadata (never credentials or user state)."""
+        with _lock:
+            data = self._load(site)
+            value = data.get("metadata")
+            return dict(value) if isinstance(value, dict) else {}
+
+    def update_metadata(self, site: str, **values: Any) -> dict[str, Any]:
+        """Atomically update site-level state while preserving path versions."""
+        with _lock:
+            data = self._load(site)
+            metadata = data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+            metadata.update(values)
+            data["metadata"] = metadata
+            self._save(site, data)
+            return dict(metadata)
+
     # --------------------------------------------------------------- reading
     def _entry(self, data: dict[str, Any], version: int | None) -> dict[str, Any] | None:
         for entry in data["versions"]:

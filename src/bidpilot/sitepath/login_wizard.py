@@ -42,6 +42,7 @@ class LoginWizard:
     delete_message: Callable[[Any], Awaitable[Any]]
     llm: Any | None = None
     user_agent: str = ""
+    requester_id: str = ""
     session: LoginSession | None = None
     version: int | None = None
     inputs: list[LoginInput] = field(default_factory=list)
@@ -51,7 +52,18 @@ class LoginWizard:
 
     # ------------------------------------------------------------------ start
     async def start(self) -> WizardResult | None:
-        known = self.manager.stored(self.site) is not None
+        state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
+        owner = str(state.get("relogin_owner") or "")
+        if state.get("login_state") == "relearning" and owner and owner != self.requester_id:
+            await self.send(
+                f"⏳ مسیر ورود «{escape(self.label)}» در حال به‌روزرسانی توسط کاربر دیگری است؛ "
+                "تا پایان آزمون از این سایت استفاده نمی‌کنیم."
+            )
+            return await self._finish(WizardResult("paused", reason="relearning_by_other"))
+        force_learn = state.get("login_state") in {"paused", "relearning"}
+        if state.get("login_state") == "paused" and hasattr(self.manager, "mark_relearning"):
+            self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason="retry_after_pause")
+        known = self.manager.stored(self.site) is not None and not force_learn
         await self.send(
             f"🔎 {'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"
             f"<i>{'چند ثانیه' if known else 'برای اولین بار چند دقیقه طول می‌کشد؛ بعد از این برای همه سریع است'}.</i>"
@@ -62,6 +74,7 @@ class LoginWizard:
             login_url=self.login_url,
             llm=self.llm,
             user_agent=self.user_agent,
+            force_learn=force_learn,
         )
         outcome = await self.session.open()
         return await self._handle(outcome)
@@ -71,6 +84,15 @@ class LoginWizard:
         """Called with each message of the user while the wizard is active."""
         if self.finished or self.session is None or not self.inputs:
             return None
+        state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
+        owner = str(state.get("relogin_owner") or "")
+        if state.get("login_state") == "relearning" and owner and owner != self.requester_id:
+            await self.send(
+                f"⏳ مسیر ورود «{escape(self.label)}» توسط کاربر دیگری در حال بررسی است؛ "
+                "این ورود متوقف شد تا نسخهٔ جدید تأیید شود."
+            )
+            await self.cancel()
+            return WizardResult("paused", reason="relearning_by_other")
         current = self.inputs[len(self.values)]
         if current.secret and message_id is not None:
             try:
@@ -92,6 +114,13 @@ class LoginWizard:
 
     async def cancel(self) -> None:
         self.finished = True
+        state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
+        if (
+            state.get("login_state") == "relearning"
+            and str(state.get("relogin_owner") or "") == self.requester_id
+            and hasattr(self.manager, "mark_paused")
+        ):
+            self.manager.mark_paused(self.site, reason="relearn_cancelled")
         if self.session is not None:
             await self.session.close()
 
@@ -115,6 +144,39 @@ class LoginWizard:
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
         self.manager.record(self.site, self.version, self.session, outcome)
+        if outcome.status == "structural" and self.version is not None:
+            if hasattr(self.manager, "mark_relearning"):
+                self.manager.mark_relearning(
+                    self.site, owner_id=self.requester_id, reason="stored_login_path_mismatch"
+                )
+            await self.send(
+                f"⏳ ساختار صفحهٔ ورود «{escape(self.label)}» با مسیر ذخیره‌شده هماهنگ نیست. "
+                "فعلاً سایت برای همه متوقف شد؛ همین حالا مسیر جدید را تحلیل می‌کنم و پس از ورود موفق دوباره فعال می‌شود."
+            )
+            if self.session is not None:
+                await self.session.close()
+            self.session, self.version = self.manager.new_session(
+                site=self.site,
+                base_url=self.base_url,
+                login_url=self.login_url,
+                llm=self.llm,
+                user_agent=self.user_agent,
+                force_learn=True,
+            )
+            fresh = await self.session.open()
+            if fresh.status in {"need_input"}:
+                await self.send("✅ فرم جدید تحلیل شد؛ حالا اطلاعات لازم همین سایت را وارد کن.")
+                return await self._handle(fresh)
+            if hasattr(self.manager, "mark_paused"):
+                self.manager.mark_paused(
+                    self.site, reason=f"relearn_failed:{fresh.status}"
+                )
+            await self.send(
+                f"❌ تحلیل دوبارهٔ مسیر ورود «{escape(self.label)}» کامل نشد. "
+                "سایت برای همه غیرفعال می‌ماند تا مسیر جدید با ورود موفق تأیید شود. "
+                "کپچا یا خطای شبکه به‌معنی اشتباه بودن رمز نیست."
+            )
+            return await self._finish(WizardResult("paused", reason=fresh.status))
         if outcome.status == "need_input":
             self.inputs, self.values = outcome.inputs, []
             if outcome.user_note:

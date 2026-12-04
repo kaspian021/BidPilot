@@ -4291,6 +4291,7 @@ class BotService:
             send=send,
             delete_message=delete,
             llm=client,
+            requester_id=str(chat_id),
         )
         wizard._llm_client = client  # type: ignore[attr-defined]  # closed when the wizard ends
         self._login_wizards[chat_id] = wizard
@@ -4344,6 +4345,9 @@ class BotService:
             except Exception:  # noqa: BLE001
                 pass
         site = wizard.site
+        if result.status == "paused":
+            # The shared login path is globally unavailable until a successful re-learn.
+            return
         if result.status == "ok" and result.cookie_header:
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")

@@ -285,7 +285,8 @@ class HtmlMarketSource(Source):
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
             return True, ""
-        if not self.credentials.verified_ready:
+        credentials = getattr(self, "credentials", None)
+        if credentials is None or not credentials.verified_ready:
             return False, (
                 f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
                 "از /market همین سایت را متصل و آزمایش کن."
@@ -1027,9 +1028,6 @@ class HtmlMarketSource(Source):
         delivery_days: int | None,
     ) -> SubmissionResult:
         """Built-in flow, the shared AI-learned site path, and self-healing between them."""
-        gate_ok, gate_message = self._verified_login_gate()
-        if not gate_ok:
-            return self.fail(gate_message)
         bid_cfg = self.settings.get("bid") or {}
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
@@ -1063,6 +1061,11 @@ class HtmlMarketSource(Source):
                 "ارسال پیشنهاد برای این سایت غیرفعال است؛ فرم و نتیجهٔ ارسال هنوز به‌صورت امن "
                 "اعتبارسنجی نشده‌اند. این سایت فعلاً فقط برای مشاهدهٔ پروژه‌ها فعال است." + detail
             )
+        # The admin kill switch takes precedence; when bidding is otherwise allowed,
+        # require this exact user's tested session and the shared route before any fallback.
+        gate_ok, gate_message = self._verified_login_gate()
+        if not gate_ok:
+            return self.fail(gate_message)
         if self._playbook_mode() == "off":
             return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
         from ..sitepath import get_manager

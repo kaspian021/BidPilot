@@ -26,72 +26,109 @@ jobs:
           python - <<'PY'
           from pathlib import Path
 
-          def edit(path: str, replacements: list[tuple[str, str]]) -> None:
-              file = Path(path)
-              text = file.read_text(encoding="utf-8")
-              for old, new in replacements:
-                  count = text.count(old)
-                  if count != 1:
-                      raise SystemExit(f"{path}: expected exactly one match, found {count}: {old[:90]!r}")
-                  text = text.replace(old, new, 1)
-              file.write_text(text, encoding="utf-8")
+          def write_lines(path, lines):
+              Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-          import re
+          # Move the compatibility aliases below every import; this resolves E402
+          # without changing their runtime values or names.
+          path = "src/bidpilot/bot.py"
+          lines = Path(path).read_text(encoding="utf-8").splitlines()
+          starts = [i for i, line in enumerate(lines) if line.startswith("# Admin helpers alias - bot.py")]
+          if len(starts) != 1:
+              raise SystemExit(f"{path}: expected one helper block, found {len(starts)}")
+          start = starts[0]
+          ends = [i for i in range(start, len(lines)) if lines[i].startswith('    return "───────────────"')]
+          if len(ends) != 1:
+              raise SystemExit(f"{path}: expected one hr return, found {len(ends)}")
+          end = ends[0]
+          helper = lines[start:end + 1]
+          del lines[start:end + 1]
+          markers = [i for i, line in enumerate(lines) if line == "from .sitecheck import check_site"]
+          if len(markers) != 1:
+              raise SystemExit(f"{path}: expected one final import marker, found {len(markers)}")
+          insert_at = markers[0] + 1
+          lines[insert_at:insert_at] = ["", *helper, ""]
+          for i, line in enumerate(lines):
+              if "raise BotAPIError" in line and "پاسخ نامعتبر تلگرام" in line:
+                  lines[i] = line + " from None"
+          write_lines(path, lines)
 
-          bot_path = Path("src/bidpilot/bot.py")
-          bot = bot_path.read_text(encoding="utf-8")
-          helper = re.search(
-              r"# Admin helpers alias - bot\\.py historically used esc/hr as short names\\nesc = escape\\n+def hr\\(\\) -> str:\\n    return [^\\n]+",
-              bot,
-          )
-          if not helper:
-              raise SystemExit("bot.py: helper block not found")
-          helper_block = helper.group(0)
-          bot = bot[:helper.start()] + bot[helper.end():]
-          marker = "from .sitecheck import check_site\\n"
-          if bot.count(marker) != 1:
-              raise SystemExit("bot.py: expected one final module import marker")
-          bot = bot.replace(marker, marker + "\\n" + helper_block + "\\n\\n", 1)
-          bot_path.write_text(bot, encoding="utf-8")
-          edit("src/bidpilot/bot.py", [
-              (
-                  "raise BotAPIError(f\\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\\")",
-                  "raise BotAPIError(f\\"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})\\") from None",
-              ),
-          ])
-          edit("src/bidpilot/digest.py", [
-              ("            first, last = items[0], items[-1]\n", "            last = items[-1]\n"),
-          ])
-          edit("src/bidpilot/logging_utils.py", [
-              ("lines = [l for l in lines if f\" {level} \" in l or f\"| {level}\" in l or level in l]",
-               "lines = [line for line in lines if f\" {level} \" in line or f\"| {level}\" in line or level in line]"),
-              ("lines = [l for l in lines if g in l.lower()]",
-               "lines = [line for line in lines if g in line.lower()]"),
-          ])
-          edit("src/bidpilot/obs.py", [
+          # Imports from other modules belong with imports, before the context manager.
+          path = "src/bidpilot/per_user.py"
+          lines = Path(path).read_text(encoding="utf-8").splitlines()
+          starts = [i for i, line in enumerate(lines) if line.startswith("from .llm_providers import DEFAULT_PROVIDER")]
+          if len(starts) != 1:
+              raise SystemExit(f"{path}: expected one llm provider import, found {len(starts)}")
+          start = starts[0]
+          if start + 1 >= len(lines) or lines[start + 1] != "from .settings_store import SettingsStore":
+              raise SystemExit(f"{path}: expected SettingsStore next to LLM imports")
+          imported = lines[start:start + 2]
+          del lines[start:start + 2]
+          typing_lines = [i for i, line in enumerate(lines) if line == "from typing import Any"]
+          if len(typing_lines) != 1:
+              raise SystemExit(f"{path}: expected one typing import, found {len(typing_lines)}")
+          at = typing_lines[0] + 1
+          lines[at:at] = ["", *imported]
+          write_lines(path, lines)
+
+          # Unused local: the call creates/loads the DB user and must remain for its side effect.
+          path = "src/bidpilot/subscriptions/manager.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          old = "        user = await self.get_or_create_user(chat_id)"
+          if text.count(old) != 1:
+              raise SystemExit(f"{path}: expected one create-user assignment")
+          p.write_text(text.replace(old, "        await self.get_or_create_user(chat_id)", 1), encoding="utf-8")
+
+          # Explicitly indicate equal lengths are required; the length is checked above this loop.
+          path = "src/bidpilot/sitepath/login_runner.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          if text.count("zip(phase.inputs, values)") != 1:
+              raise SystemExit(f"{path}: expected one inputs/values zip")
+          p.write_text(text.replace("zip(phase.inputs, values)", "zip(phase.inputs, values, strict=True)", 1), encoding="utf-8")
+
+          # Remove a discarded first item while keeping the newest incident record.
+          path = "src/bidpilot/digest.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          old = "first, last = items[0], items[-1]"
+          if text.count(old) != 1:
+              raise SystemExit(f"{path}: expected one unused first/last assignment")
+          p.write_text(text.replace(old, "last = items[-1]", 1), encoding="utf-8")
+
+          # Rename the single-letter line variable for readability.
+          path = "src/bidpilot/logging_utils.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          for old, new in (
+              ('[l for l in lines if f" {level} " in l or f"| {level}" in l or level in l]',
+               '[line for line in lines if f" {level} " in line or f"| {level}" in line or level in line]'),
+              ("[l for l in lines if g in l.lower()]",
+               "[line for line in lines if g in line.lower()]"),
+          ):
+              if text.count(old) != 1:
+                  raise SystemExit(f"{path}: expected exactly one ambiguous line comprehension: {old}")
+              text = text.replace(old, new, 1)
+          p.write_text(text, encoding="utf-8")
+
+          # ContextVar defaults must be immutable; None gives every context a fresh empty mapping.
+          path = "src/bidpilot/obs.py"
+          p = Path(path)
+          text = p.read_text(encoding="utf-8")
+          replacements = (
               ('_ctx: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("bidpilot_ctx", default={})',
                '_ctx: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("bidpilot_ctx", default=None)'),
-              ("return dict(_ctx.get())", "return dict(_ctx.get() or {})"),
-              ("    ctx = _ctx.get()\n", "    ctx = _ctx.get() or {}\n"),
-              ("    merged = {**_ctx.get(), **{k: v for k, v in fields.items() if v is not None}}",
-               "    merged = {**(_ctx.get() or {}), **{k: v for k, v in fields.items() if v is not None}}"),
-          ])
-          edit("src/bidpilot/per_user.py", [
-              (
-                  "from typing import Any\n\n# Context var for per-user credential lookup during source creation\n",
-                  "from typing import Any\n\nfrom .llm_providers import DEFAULT_PROVIDER, PRESETS, get_preset\nfrom .settings_store import SettingsStore\n\n# Context var for per-user credential lookup during source creation\n",
-              ),
-              (
-                  "\n\nfrom .llm_providers import DEFAULT_PROVIDER, PRESETS, get_preset\nfrom .settings_store import SettingsStore\n\n# ---------------------------------------------------------------------------\n",
-                  "\n\n# ---------------------------------------------------------------------------\n",
-              ),
-          ])
-          edit("src/bidpilot/sitepath/login_runner.py", [
-              ("zip(phase.inputs, values)", "zip(phase.inputs, values, strict=True)"),
-          ])
-          edit("src/bidpilot/subscriptions/manager.py", [
-              ("        user = await self.get_or_create_user(chat_id)\n", "        await self.get_or_create_user(chat_id)\n"),
-          ])
+              ("dict(_ctx.get())", "dict(_ctx.get() or {})"),
+              ("ctx = _ctx.get()", "ctx = _ctx.get() or {}"),
+              ("{**_ctx.get(), **{k: v for k, v in fields.items() if v is not None}}",
+               "{**(_ctx.get() or {}), **{k: v for k, v in fields.items() if v is not None}}"),
+          )
+          for old, new in replacements:
+              if text.count(old) != 1:
+                  raise SystemExit(f"{path}: expected exactly one ContextVar use: {old}")
+              text = text.replace(old, new, 1)
+          p.write_text(text, encoding="utf-8")
           PY
       - name: Format and verify
         run: |

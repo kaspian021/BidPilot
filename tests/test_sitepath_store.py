@@ -77,7 +77,6 @@ def test_site_metadata_round_trips_without_touching_path_versions(tmp_path):
     assert store.active("ponisha")[0] == version
 
 
-
 def test_route_claim_is_exclusive_and_manual_only_disables_automatic_replay(tmp_path):
     from bidpilot.sitepath.login_manager import LoginPathManager
     from bidpilot.sitepath.login_schema import parse_login_path
@@ -96,7 +95,6 @@ def test_route_claim_is_exclusive_and_manual_only_disables_automatic_replay(tmp_
 def test_corrupt_file_is_treated_as_empty(tmp_path):
     (tmp_path / "ponisha.json").write_text("{broken", encoding="utf-8")
     assert PlaybookStore(tmp_path).active("ponisha") is None
-
 
 
 def test_first_custom_site_login_reuses_registration_analysis_as_inactive_seed(tmp_path, monkeypatch):
@@ -199,9 +197,7 @@ def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
         },
         site="ponisha",
     )
-    manager = LoginPathManager(
-        PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
-    )
+    manager = LoginPathManager(PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path))
 
     # First AI analysis is persisted as a draft but never used for other users/bids.
     version = manager.save_pending("ponisha", parsed, owner_id="777")

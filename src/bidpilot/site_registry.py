@@ -456,15 +456,15 @@ class SiteRegistryStore:
                     continue
                 if record.get("status") != "approved":
                     raise ValueError("ابتدا باید انتشار سایت توسط مدیر تأیید شود.")
-                approved_by = str(record.get("approved_by") or "")
-                if approved_by and str(admin_id) == approved_by:
-                    raise ValueError("فعال‌سازی ارسال زنده باید پس از آزمون، توسط مدیر دوم انجام شود.")
                 analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
                 if not analysis.bid_ready:
                     raise ValueError(
                         "فرم ارسال پیشنهاد از نظر فنی آماده نیست؛ سایت فقط برای مشاهده قابل انتشار است. "
                         + analysis.bid_validation_note
                     )
+                approved_by = str(record.get("approved_by") or "")
+                if approved_by and str(admin_id) == approved_by:
+                    raise ValueError("فعال‌سازی ارسال زنده باید پس از آزمون، توسط مدیر دوم انجام شود.")
                 if record.get("bid_enabled"):
                     raise ValueError("ارسال پیشنهاد برای این سایت قبلاً فعال شده است.")
                 record["bid_ready"] = True

@@ -647,7 +647,7 @@ class BotService:
             await self._handle_admin_callback(chat, data)
             return
 
-        if data.startswith("ch:")
+        if data.startswith("ch:"):
             _, index, choice_index = (data.split(":") + ["", "", ""])[:3]
             flow = self._flows.get(chat)
             if not flow or str(flow.index) != index:
@@ -3359,6 +3359,136 @@ class BotService:
             await self._post_setup(chat_id)
             return
         await self.send(chat_id, "✅ ذخیره شد.\n\n" + status_text(self.store))
+
+    # ---------------------------------------------------- custom marketplace discovery
+    async def _begin_site_add(self, chat_id: str) -> None:
+        self._site_add_waiting.add(str(chat_id))
+        await self.send(
+            chat_id,
+            "➕ <b>افزودن سایت فریلنسری جدید</b>\n"
+            "آدرس اصلی سایت را بفرست؛ فقط دامنه با HTTPS، مثل:\n"
+            "<code>https://example.com</code>\n\n"
+            "نام سایت را هوش مصنوعی از صفحات عمومی تشخیص می‌دهد. "
+            "بعد از تحلیل، درخواست برای تأیید مدیر ارسال می‌شود.\n"
+            "لغو: /cancel",
+        )
+
+    async def _process_site_add_input(self, chat_id: str, raw: str) -> None:
+        from .site_registry import SiteRegistryStore, SiteAnalysis, analyze_custom_site, validate_site_url
+
+        self._site_add_waiting.discard(str(chat_id))
+        value = raw.strip()
+        # Optional display-name override: https://domain.tld | My Site
+        parts = value.split("|", 1)
+        url_text = parts[0].strip()
+        requested_name = parts[1].strip() if len(parts) > 1 else ""
+        await self.send(
+            chat_id,
+            "⌛ <b>در حال بررسی و تحلیل سایت</b>\n"
+            "اعتبارسنجی دامنه، بررسی صفحات عمومی و تشخیص بازار پروژه در حال انجام است.\n"
+            "تا پایان بررسی، سایت در فهرست Market فعال نمی‌شود.",
+        )
+        client = None
+        try:
+            base_url = validate_site_url(url_text)
+            from .llm_providers import build_client
+            from .profile_import import _provider_for_user
+
+            provider, llm_cfg = await _provider_for_user(self.store, str(chat_id))
+            if provider is None:
+                raise ValueError("برای تحلیل سایت ابتدا کلید هوش مصنوعی خودت را در /llm تأیید کن.")
+            client = build_client(provider, llm_cfg)
+            analysis = await analyze_custom_site(base_url, client)
+            if requested_name:
+                analysis = SiteAnalysis.model_validate(
+                    analysis.model_copy(update={"site_name": requested_name}).model_dump()
+                )
+            record = SiteRegistryStore().create_pending(base_url, analysis, requested_by=str(chat_id))
+        except Exception as exc:
+            log.info("[SITE_DISCOVERY] rejected chat=%s error_type=%s", chat_id, type(exc).__name__)
+            await self.send(
+                chat_id,
+                "❌ <b>سایت برای ثبت تأیید نشد.</b>\n"
+                f"{escape(str(exc)[:400])}\n\n"
+                "هیچ حساب یا اطلاعات محرمانه‌ای دریافت یا ذخیره نشده است.",
+            )
+            return
+        finally:
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
+        site_id = str(record["site_id"])
+        admin_markup = {
+            "inline_keyboard": [[
+                {"text": "✅ تأیید و انتشار برای همه", "callback_data": f"site-review:approve:{site_id}"},
+                {"text": "❌ رد درخواست", "callback_data": f"site-review:reject:{site_id}"},
+            ]]
+        }
+        detail = (
+            "🧪 <b>تحلیل سایت کامل شد — منتظر تأیید مدیر</b>\n"
+            f"نام: <b>{escape(str(record['name']))}</b>\n"
+            f"دامنه: <code>{escape(str(record['base_url']))}</code>\n"
+            f"شناسه: <code>{escape(site_id)}</code>\n"
+            f"اطمینان AI: {float(analysis.confidence):.0%}\n"
+            f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
+            f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
+            "سلکتورهای فهرست با صفحه زنده تطبیق داده شدند. مسیر ورود هر کاربر هنگام اتصال حساب "
+            "با LoginWizard اثبات می‌شود؛ مسیر پیشنهاد نیز پیش از ارسال واقعی باید آزمایش شود."
+        )
+        await self.send(chat_id, detail)
+        admins = [str(x) for x in self.store.get_list("telegram.chat_ids") if self._require_admin(str(x))]
+        if str(chat_id) in admins:
+            await self.send(chat_id, "📥 <b>درخواست جدید آماده بررسی مدیر است.</b>\n\n" + detail, admin_markup)
+        else:
+            for admin_chat in admins:
+                await self.send(admin_chat, "📥 <b>درخواست جدید سایت برای بررسی مدیر</b>\n\n" + detail, admin_markup)
+
+    async def _site_review_callback(self, chat_id: str, data: str) -> None:
+        if not self._require_admin(str(chat_id)):
+            await self.send(chat_id, "⛔ فقط مدیر ربات می‌تواند سایت جدید را تأیید یا رد کند.")
+            return
+        try:
+            from .site_registry import SiteRegistryStore
+            from .sources import available_sources
+
+            parts = data.split(":")
+            if len(parts) != 3 or parts[1] not in {"approve", "reject"}:
+                await self.send(chat_id, "درخواست بررسی معتبر نیست.")
+                return
+            action, site_id = parts[1], parts[2]
+            registry = SiteRegistryStore()
+            record = (
+                registry.approve(site_id, admin_id=str(chat_id))
+                if action == "approve"
+                else registry.reject(site_id, admin_id=str(chat_id), reason="رد توسط مدیر")
+            )
+            if action == "approve":
+                # Refreshes the dynamic source registry; only approved sites appear in /market.
+                available_sources()
+                await self.send(
+                    chat_id,
+                    f"✅ سایت «{escape(str(record['name']))}» تأیید و به فهرست عمومی Sites و Market اضافه شد.\n"
+                    "کاربر می‌تواند از /sites آن را فعال کند و سپس از /market حسابش را متصل کند.",
+                )
+            else:
+                await self.send(chat_id, f"❌ درخواست سایت «{escape(str(record['name']))}» رد شد.")
+            requester = str(record.get("requested_by") or "")
+            if requester and requester != str(chat_id):
+                message = (
+                    f"✅ سایت «{escape(str(record['name']))}» توسط مدیر تأیید شد و اکنون در /sites و /market قابل انتخاب است."
+                    if action == "approve"
+                    else f"❌ درخواست افزودن سایت «{escape(str(record['name']))}» توسط مدیر رد شد."
+                )
+                await self.send(requester, message)
+            try:
+                self._log_admin_action(chat_id, f"site_{action}", site_id=site_id, requested_by=requester)
+            except Exception:
+                pass
+        except Exception as exc:
+            await self.send(chat_id, f"⚠️ بررسی سایت انجام نشد: {escape(str(exc)[:300])}")
 
     # ---------------------------------------------------- AI-guided site login
     async def _maybe_smart_login(self, chat_id: str) -> bool:

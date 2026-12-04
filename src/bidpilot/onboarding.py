@@ -1274,8 +1274,8 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     (``active`` = selected to run, in the user's priority order).
     """
     from .credentials import site_credentials
-    from .sources import available_sources
     from .sitepath.login_manager import get_login_manager
+    from .sources import available_sources
 
     login_manager = get_login_manager()
     selected: list[str] = []

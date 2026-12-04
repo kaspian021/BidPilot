@@ -65,6 +65,19 @@ def test_store_versions_stats_rollback_and_cap(tmp_path):
     assert store.sites() == ["ponisha"]
 
 
+
+def test_site_metadata_round_trips_without_touching_path_versions(tmp_path):
+    store = PlaybookStore(tmp_path, suffix=".login")
+    assert store.metadata("ponisha") == {}
+    version = store.save_new("ponisha", parse_playbook(good()))
+    store.update_metadata("ponisha", login_state="relearning", relogin_owner="777")
+    assert store.metadata("ponisha") == {"login_state": "relearning", "relogin_owner": "777"}
+    assert store.active("ponisha")[0] == version
+    store.update_metadata("ponisha", login_state="ready", relogin_owner="")
+    assert store.metadata("ponisha")["login_state"] == "ready"
+    assert store.active("ponisha")[0] == version
+
+
 def test_corrupt_file_is_treated_as_empty(tmp_path):
     (tmp_path / "ponisha.json").write_text("{broken", encoding="utf-8")
     assert PlaybookStore(tmp_path).active("ponisha") is None
@@ -94,11 +107,13 @@ def test_login_manager_saves_only_proven_paths_and_relearns_broken_ones(tmp_path
     class S:
         learned_live = True
 
-    # a path nobody proved is never stored
+    # a path nobody proved is never stored or marked available
+    assert not mgr.is_available("s")
     mgr.record("s", None, S(), LoginOutcome("bad_login", path=path("#a")))
-    assert mgr.stored("s") is None
+    assert mgr.stored("s") is None and not mgr.is_available("s")
     mgr.record("s", None, S(), LoginOutcome("ok", path=path("#a")))
     v, _ = mgr.stored("s")
+    assert mgr.is_available("s") and mgr.state("s")["login_state"] == "ready"
     # wrong passwords and captchas never count against the stored path
     for status in ("bad_login", "captcha", "transient"):
         mgr.record("s", v, S(), LoginOutcome(status))
@@ -107,9 +122,12 @@ def test_login_manager_saves_only_proven_paths_and_relearns_broken_ones(tmp_path
     S.learned_live = False
     mgr.record("s", v, S(), LoginOutcome("structural", path=path("#a")))
     mgr.record("s", v, S(), LoginOutcome("structural", path=path("#a")))
-    assert mgr.stored("s") is None
+    assert mgr.stored("s") is None and not mgr.is_available("s")
+    mgr.mark_relearning("s", owner_id="777", reason="schema_changed")
+    assert mgr.state("s")["login_state"] == "relearning"
     S.learned_live = True
     mgr.record("s", None, S(), LoginOutcome("ok", path=path("#new")))
     assert mgr.stored("s")[0] == v + 1
+    assert mgr.is_available("s") and mgr.state("s")["relogin_owner"] == ""
     # the playbook store and the login store never mix their files
     assert PlaybookStore(tmp_path).sites() == []

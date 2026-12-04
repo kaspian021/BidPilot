@@ -209,6 +209,9 @@ async def test_post_setup_reports_the_login_and_offers_the_start_button(env, mon
         return SiteCheck("parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", projects=12)
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
+    from bidpilot.sitepath.login_manager import LoginPathManager
+
+    monkeypatch.setattr(LoginPathManager, "is_available", lambda self, site: True)
     env.update({"marketplace.name": "parscoders", "credentials.parscoders.cookie": "PHPSESSID=x"})
     api = FakeAPI()
     service = _service(env, api)

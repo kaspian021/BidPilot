@@ -326,46 +326,36 @@ def test_login_success_requires_real_authenticated_page_evidence():
         async def is_visible(self):
             return False
 
+    class Context:
+        def __init__(self, cookies):
+            self._cookies = cookies
+
+        async def cookies(self):
+            return self._cookies
+
     class Page:
         url = "https://fake.test/dashboard"
+
+        def __init__(self, text, cookies=()):
+            self._text = text
+            self.context = Context(list(cookies))
 
         def locator(self, selector):
             return Locator()
 
         async def evaluate(self, *_args):
-            return "به صفحه اصلی خوش آمدید"
+            return self._text
 
     async def go():
         session = LoginSession(site="fake", base_url="https://fake.test", path=path)
-        session._page = Page()
-        session._context = type(
-            "Context", (), {"cookies": lambda self: _async_cookies([])}
-        )()
+        session._page = Page("به صفحه اصلی خوش آمدید")
         assert not await session._logged_in(5.0)
-        session._page = type(
-            "AuthenticatedPage",
-            (),
-            {
-                "url": "https://fake.test/dashboard",
-                "evaluate": lambda self, *_: _async_text("خروج از حساب"),
-                "locator": lambda self, selector: Locator(),
-            },
-        )()
+        session._page = Page("خروج از حساب")
         assert await session._logged_in(5.0)
-        session._page = type(
-            "CookieAuthenticatedPage",
-            (),
-            {
-                "url": "https://fake.test/dashboard",
-                "evaluate": lambda self, *_: _async_text("به پنل کاربری خوش آمدید"),
-                "locator": lambda self, selector: Locator(),
-            },
-        )()
-        session._context = type(
-            "Context",
-            (),
-            {"cookies": lambda self: _async_cookies([{"name": "sessionid", "domain": "fake.test", "path": "/"}])},
-        )()
+        session._page = Page(
+            "به پنل کاربری خوش آمدید",
+            [{"name": "sessionid", "domain": "fake.test", "path": "/"}],
+        )
         assert await session._logged_in(5.0)
 
     async def _async_cookies(value):
@@ -377,6 +367,16 @@ def test_login_success_requires_real_authenticated_page_evidence():
     run(go())
     assert _cookie_matches(".fake.test", "www.fake.test")
     assert not _cookie_matches("sub.fake.test", "fake.test")
+
+
+
+def test_same_site_requires_https_origin_or_loopback_test_server():
+    from bidpilot.sitepath.login_runner import same_site
+
+    assert same_site("https://www.fake.test/login", "https://fake.test")
+    assert not same_site("https://fake.test:444/login", "https://fake.test")
+    assert not same_site("http://fake.test/login", "https://fake.test")
+    assert same_site("http://127.0.0.1:8123/login", "http://127.0.0.1:8123")
 
 
 def test_captcha_page_is_reported_not_attempted():

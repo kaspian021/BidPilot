@@ -696,7 +696,9 @@ class BotService:
             command, _, rest = text.partition(" ")
             await self.handle_command(str(chat_id), command.lower(), rest.strip())
             return
-        await self.handle_text(str(chat_id), text)
+        await self.handle_text(
+            str(chat_id), text, message_id=message.get("message_id")
+        )
 
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data") or "")
@@ -3762,18 +3764,36 @@ class BotService:
         rows.append([{"text": "لغو", "callback_data": "cmd:cancel"}])
         return {"inline_keyboard": rows}
 
-    async def handle_text(self, chat_id: str, text: str) -> None:
+    async def handle_text(
+        self, chat_id: str, text: str, *, message_id: int | str | None = None
+    ) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             await self.send(chat_id, "دستور را نمی‌شناسم.\n\n" + HELP_TEXT, self._menu_keyboard())
             return
-        await self._consume_answer(chat_id, text)
+        await self._consume_answer(chat_id, text, message_id=message_id)
 
-    async def _consume_answer(self, chat_id: str, raw: Any) -> None:
+    async def _consume_answer(
+        self, chat_id: str, raw: Any, *, message_id: int | str | None = None
+    ) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             return
         question = flow.current
+        if question.kind == "secret" and message_id is not None:
+            # Delete secret-bearing Telegram messages before validation or persistence.
+            # The user can re-send the value if validation fails; the secret must not
+            # remain visible in chat history.
+            deleter = getattr(self.api, "delete_message", None)
+            if callable(deleter):
+                try:
+                    await deleter(chat_id, message_id)
+                except Exception as exc:  # noqa: BLE001 - deletion is best effort
+                    log.warning(
+                        "Could not delete secret Telegram message chat=%s error=%s",
+                        chat_id,
+                        type(exc).__name__,
+                    )
         try:
             value = parse_answer(question, raw, self.store)
         except QuestionError as exc:

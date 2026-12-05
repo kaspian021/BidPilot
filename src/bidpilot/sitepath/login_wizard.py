@@ -71,6 +71,7 @@ class LoginWizard:
     method_options: list[Any] = field(default_factory=list)
     values: list[str] = field(default_factory=list)
     bad_attempts: int = 0
+    method_lease_claimed: bool = False
     finished: bool = False
 
     # ------------------------------------------------------------------ start
@@ -170,9 +171,24 @@ class LoginWizard:
             if selected is None:
                 await self.send("⚠️ شمارهٔ روش ورود معتبر نیست؛ یکی از شماره‌های فهرست را بفرست یا /cancel.")
                 return None
+            catalog_mode = getattr(self.session, "catalog_mode", False)
+            if catalog_mode and self.manager.stored_method(self.site, selected.id) is None:
+                claimed = self.manager.claim_method_learning(
+                    self.site,
+                    selected.id,
+                    owner_id=self.requester_id,
+                    reason="first_route_validation",
+                )
+                if not claimed:
+                    await self.send(
+                        "⏳ مسیر این روش ورود اکنون توسط کاربر دیگری در حال بررسی است. "
+                        "لطفاً پس از پایان بررسی دوباره همین روش را انتخاب کن."
+                    )
+                    return None
+                self.method_lease_claimed = True
             self.method_options = []
             await self.send(f"✅ روش «{escape(selected.label)}» انتخاب شد.")
-            if getattr(self.session, "catalog_mode", False):
+            if catalog_mode:
                 outcome = await self.session.select_catalog_method(selected.id)
                 self.version = getattr(self.session, "selected_version", None)
             else:
@@ -197,6 +213,21 @@ class LoginWizard:
         outcome = await self.session.submit(values)
         return await self._handle(outcome)
 
+    def _release_method_lease(self, reason: str, *, status: str | None = None) -> None:
+        if (
+            self.method_lease_claimed
+            and self.session is not None
+            and self.session.selected_method_id
+        ):
+            self.manager.release_method_learning(
+                self.site,
+                self.session.selected_method_id,
+                owner_id=self.requester_id,
+                reason=reason,
+                status=status,
+            )
+            self.method_lease_claimed = False
+
     async def cancel(self) -> None:
         self.finished = True
         state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
@@ -206,6 +237,7 @@ class LoginWizard:
             and hasattr(self.manager, "mark_paused")
         ):
             self.manager.mark_paused(self.site, reason="relearn_cancelled", owner_id=self.requester_id)
+        self._release_method_lease("user_cancelled")
         if self.session is not None:
             await self.session.close()
 
@@ -249,6 +281,11 @@ class LoginWizard:
             )
         except Exception:  # noqa: BLE001
             pass
+        if result.status != "ok":
+            self._release_method_lease(
+                result.reason or result.status,
+                status="paused" if getattr(self.session, "selected_version", None) is not None else None,
+            )
         if self.session is not None:
             await self.session.close()
         return result
@@ -260,7 +297,7 @@ class LoginWizard:
                 self.manager.save_catalog(
                     self.site, outcome.catalog, owner_id=self.requester_id
                 )
-            elif outcome.status in {"ok", "structural"} and self.session.selected_method_id:
+            elif outcome.status == "structural" and self.session.selected_method_id:
                 self.manager.record_method(
                     self.site,
                     self.session.selected_method_id,
@@ -317,6 +354,20 @@ class LoginWizard:
             and getattr(self.session, "catalog_mode", False)
             and self.session.selected_method_id
         ):
+            if not self.method_lease_claimed:
+                claimed = self.manager.claim_method_learning(
+                    self.site,
+                    self.session.selected_method_id,
+                    owner_id=self.requester_id,
+                    reason="verified_route_structure_changed",
+                )
+                if not claimed:
+                    await self.send(
+                        "⏳ مسیر این روش اکنون توسط کاربر دیگری به‌روزرسانی می‌شود؛ "
+                        "سایر روش‌های این سایت تحت تأثیر نیستند."
+                    )
+                    return await self._finish(WizardResult("paused", reason="method_relearning_by_other"))
+                self.method_lease_claimed = True
             if self.send_hourglass is not None:
                 await self.send_hourglass()
             await self.send(

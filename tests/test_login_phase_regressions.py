@@ -1,7 +1,6 @@
 import asyncio
 
-from bidpilot.sitepath import login_learner
-from bidpilot.sitepath import login_runner
+from bidpilot.sitepath import login_learner, login_runner
 from bidpilot.sitepath.login_runner import LoginSession
 from bidpilot.sitepath.login_schema import LoginPhase, parse_login_path
 

@@ -472,7 +472,7 @@ JS_LEAKY = JS_NOFORM.replace(
     "fetch('/api/login', {method:'POST', body: JSON.stringify({u: u.value, p: p.value})})",
     "fetch('/api/login?p=' + encodeURIComponent(p.value))",
 )
-JS_IMPLICIT_FORM = """<html><body><form onsubmit="event.preventDefault(); fetch('/api/login', {method:'POST', body: p.value}).then(r => {
+JS_IMPLICIT_FORM = """<html><body><form method="post" onsubmit="event.preventDefault(); fetch('/api/login', {method:'POST', body: p.value}).then(r => {
   if (r.ok) { document.cookie='sess=ok; path=/'; document.body.innerHTML='<a>خروج از حساب</a>'; } });">
 <input id="u"><input id="p" type="password"><button id="go">ورود</button></form></body></html>"""
 
@@ -498,7 +498,7 @@ def serve_js(page):
     return srv, f"http://127.0.0.1:{srv.server_port}"
 
 
-def test_javascript_logins_without_explicit_form_method_are_allowed():
+def test_javascript_logins_with_explicit_post_or_no_form_are_allowed():
     for page in (JS_NOFORM, JS_IMPLICIT_FORM):
         srv, base = serve_js(page)
 

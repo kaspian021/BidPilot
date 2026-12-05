@@ -1,7 +1,4 @@
 import asyncio
-import json
-
-import pytest
 
 from bidpilot.sitepath import login_learner
 from bidpilot.sitepath import login_runner

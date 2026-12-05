@@ -3700,20 +3700,24 @@ class BotService:
                 import logging
 
                 logging.getLogger(__name__).debug("per-user preview path failed, fallback to global: %s", e)
+        user_scope = None
         if chat_id is not None:
-            from .per_user import get_user, user_scope
+            from .per_user import get_user, user_scope as _user_scope
 
+            user_scope = _user_scope
             config_name = str(get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or "")
-            with user_scope(chat_id):
-                application = build_application(cfg)
         else:
             config_name = str(self.store.get("marketplace.name") or "")
-            application = build_application(cfg)
         if config_name and not cfg.source(config_name):
             # the store enabled a source that is not in config.yaml
             from .config import SourceConfig
 
             cfg.sources = [SourceConfig(type=config_name, settings={})]
+        if user_scope is not None:
+            with user_scope(chat_id):
+                application = build_application(cfg)
+        else:
+            application = build_application(cfg)
         try:
             await application.db.init()
             name = config_name if config_name in application.sources else None

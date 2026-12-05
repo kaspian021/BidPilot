@@ -218,10 +218,21 @@ class LoginWizard:
                 logging.INFO if result.status == "ok" else logging.WARNING,
                 site=self.site,
                 result_status=result.status,
-                reason_code=result.reason if result.reason in {
-                    "ok", "cancelled", "bad_login", "captcha", "external_auth",
-                    "unsafe_form", "structural", "transient", "failed", "snapshot_empty",
-                } else "",
+                reason_code=result.reason
+                if result.reason
+                in {
+                    "ok",
+                    "cancelled",
+                    "bad_login",
+                    "captcha",
+                    "external_auth",
+                    "unsafe_form",
+                    "structural",
+                    "transient",
+                    "failed",
+                    "snapshot_empty",
+                }
+                else "",
                 phase=self.session.phase if self.session is not None else -1,
             )
         except Exception:  # noqa: BLE001
@@ -400,9 +411,17 @@ class LoginWizard:
                 logging.INFO,
                 site=self.site,
                 status=outcome.status,
-                notice_code=outcome.status if outcome.status in {
-                    "captcha", "external_auth", "unsafe_form", "structural", "transient", "failed",
-                } else "generic",
+                notice_code=outcome.status
+                if outcome.status
+                in {
+                    "captcha",
+                    "external_auth",
+                    "unsafe_form",
+                    "structural",
+                    "transient",
+                    "failed",
+                }
+                else "generic",
             )
         except Exception:  # noqa: BLE001
             pass

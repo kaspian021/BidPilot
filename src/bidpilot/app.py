@@ -430,9 +430,21 @@ class Application:
                 results[name] = (False, str(exc))
         return results
 
-    def filter_preview(self):
+    def filter_preview(self, *, defer_budget: bool = False):
+        """Build the profile-aware project filter used by preview flows.
+
+        defer_budget is for listing cards whose budget may only be visible on
+        the detail page. The strict filter still runs after enrichment.
+        """
+        from .filters import without_budget_constraints
+
+        config = (
+            without_budget_constraints(self.config.filters)
+            if defer_budget
+            else self.config.filters
+        )
         return ProjectFilter(
-            self.config.filters,
+            config,
             profile_skills=list(self.config.profile.stack),
             profile_role=self.config.profile.role,
         )

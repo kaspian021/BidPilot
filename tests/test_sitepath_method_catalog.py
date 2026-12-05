@@ -126,3 +126,80 @@ def test_unconfirmed_method_path_is_not_persisted(tmp_path):
     )
 
     assert manager.stored_method("sample", "password") is None
+
+
+
+def test_method_learning_leases_are_exclusive_per_method_not_per_site(tmp_path):
+    manager = LoginPathManager(
+        PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
+    )
+
+    assert manager.claim_method_learning("sample", "password", owner_id="user-a")
+    assert not manager.claim_method_learning("sample", "password", owner_id="user-b")
+    # A different method on the same site can be learned concurrently.
+    assert manager.claim_method_learning("sample", "sms", owner_id="user-b")
+
+    assert manager.method_state("sample", "password") == "relearning"
+    assert manager.method_state("sample", "sms") == "relearning"
+
+    manager.release_method_learning(
+        "sample", "password", owner_id="user-a", reason="test_release"
+    )
+    assert manager.method_state("sample", "password") == "unlearned"
+    assert manager.method_state("sample", "sms") == "relearning"
+
+
+def test_broken_method_does_not_pause_another_verified_method(tmp_path):
+    manager = LoginPathManager(
+        PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
+    )
+    manager.save_catalog(
+        "sample",
+        LoginMethodCatalog(
+            site="sample",
+            login_path="/login",
+            methods=[
+                LoginMethodSummary(id="password", label="ورود با رمز"),
+                LoginMethodSummary(id="sms", label="ورود با پیامک"),
+            ],
+            recommended_method_id="password",
+        ),
+    )
+    password_path = _route("sample", "password", "#email")
+    sms_path = _route("sample", "sms", "#phone")
+    manager.record_method(
+        "sample", "password", None, _LearnedSession(), LoginOutcome("ok", path=password_path)
+    )
+    manager.record_method(
+        "sample", "sms", None, _LearnedSession(), LoginOutcome("ok", path=sms_path)
+    )
+    password_version = manager.stored_method("sample", "password")[0]
+
+    for _ in range(2):
+        manager.record_method(
+            "sample",
+            "password",
+            password_version,
+            _LearnedSession(),
+            LoginOutcome("structural", path=password_path),
+        )
+
+    assert manager.method_state("sample", "password") == "paused"
+    assert manager.stored_method("sample", "password") is None
+    assert manager.stored_method("sample", "sms") is not None
+    assert manager.is_available("sample")
+    assert manager.state("sample")["login_state"] == "ready"
+
+
+def test_paused_legacy_route_is_not_migrated_into_a_verified_method(tmp_path):
+    manager = LoginPathManager(
+        PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path)
+    )
+    legacy = _route("sample", "password", "#email")
+    version = manager.store.save_new("sample", legacy, activate=True)
+    manager.store.update_metadata("sample", login_state="paused")
+    manager.store.record("sample", version, False)
+
+    assert manager.catalog("sample", migrate_legacy=True) is None
+    assert manager.store.active("sample")[0] == version
+    assert manager.stored_method("sample", "password") is None

@@ -723,10 +723,16 @@ class LoginSession:
         if self.path.expects_more and self.llm is not None and elapsed > 1.5 and len(self.path.phases) < 3:
             phase, more, reason = await ll.describe_next_phase(page, self.llm, site=self.site)
             if phase is None:
-                if reason.startswith("blocked:"):
+                if reason.startswith("blocked:rejected"):
                     return LoginOutcome(
                         "bad_login",
-                        "سایت مرحلهٔ بعدیِ قابل‌ورودی نشان نداد؛ مقدار واردشده پذیرفته نشد.",
+                        "سایت صریحاً اعلام کرد اطلاعات واردشده پذیرفته نشده است.",
+                        path=self.path,
+                    )
+                if reason.startswith("blocked:"):
+                    return LoginOutcome(
+                        "structural",
+                        "پس از ارسال، مرحلهٔ ورود بعدی به‌صورت ایمن قابل‌شناسایی نبود؛ مسیر باید دوباره تحلیل شود.",
                         path=self.path,
                     )
                 if reason.startswith("llm_error:"):

@@ -181,6 +181,15 @@ class BidPipeline:
             profile_skills=list(config.profile.stack),
             profile_role=config.profile.role,
         )
+        from .filters import without_detail_constraints
+
+        # Listing cards frequently omit project budgets; keep relevance and
+        # safety filtering early, but defer all budget rules until detail fetch.
+        self.pre_enrich_filter = ProjectFilter(
+            without_detail_constraints(config.filters),
+            profile_skills=list(config.profile.stack),
+            profile_role=config.profile.role,
+        )
         self.live = config.runtime.live if live is None else live
         self.max_projects = max_projects or config.runtime.max_projects_per_poll
         self.delivery_days = int(config.pricing.get("delivery_days", 14))
@@ -349,20 +358,24 @@ class BidPipeline:
         log.info(report.summary())
         return report
 
-    async def _filter_skip_plan(self, project: Project, report: RunReport) -> BidPlan | None:
-        """Evaluate the filters; return a SKIPPED plan when the project is out."""
-        decision = self.project_filter.evaluate(project)
+    async def _filter_skip_plan(
+        self, project: Project, report: RunReport, *, evaluator: ProjectFilter | None = None
+    ) -> BidPlan | None:
+        """Evaluate one filter stage; return a SKIPPED plan when the project is out."""
+        active_filter = evaluator or self.project_filter
+        decision = active_filter.evaluate(project)
         log.debug(
             "[PIPELINE][FILTER] source=%s id=%s title=%r allowed=%s reason=%r "
-            "require_budget=%s require_skill_match=%s profile_skills=%r",
+            "require_budget=%s require_skill_match=%s profile_skills=%r stage=%s",
             project.source,
             project.external_id,
             project.title,
             decision.allowed,
             decision.reason,
-            self.config.filters.require_budget,
-            self.config.filters.require_skill_match,
-            self.project_filter.skill_keywords,
+            active_filter.config.require_budget,
+            active_filter.config.require_skill_match,
+            active_filter.skill_keywords,
+            "pre_enrich" if evaluator is self.pre_enrich_filter else "final",
         )
         if decision.allowed:
             return None
@@ -416,15 +429,16 @@ class BidPipeline:
             project.employer_deadline,
             len(project.description or ""),
         )
-        skipped_plan = await self._filter_skip_plan(project, report)
+        # 1) Reject irrelevant/unsafe listing cards cheaply, but do not reject
+        # a missing budget yet: Ponisha and other SPA cards often omit it even
+        # though the project detail page contains the employer's actual budget.
+        skipped_plan = await self._filter_skip_plan(project, report, evaluator=self.pre_enrich_filter)
         if skipped_plan is not None:
             return skipped_plan
 
-        # 2) Only now — for a project we might actually bid on — pay for the
-        # detail page (full description, exact budget range, deadline).
-        # Fetching details for every listing card used to mean ~25 extra
-        # requests per poll for projects that were mostly filtered out, which
-        # is what got the client throttled/disconnected by the marketplace.
+        # 2) Enrich only relevant candidates, then apply the full strict filter.
+        # This avoids detail requests for unrelated projects without losing
+        # projects whose budget is available only on their own detail page.
         enrich = getattr(self.sources.get(project.source), "enrich_project", None)
         if enrich is not None:
             try:
@@ -437,15 +451,16 @@ class BidPipeline:
                     type(exc).__name__,
                 )
                 enriched = project
-            if enriched is not project:
+            if enriched is not None:
                 project = enriched
                 budget_debug = project.budget.model_dump() if project.budget else None
                 raw = project.raw or {}
-                # The exact budget range/skills from the detail page can
-                # legitimately change the verdict (e.g. max-only -> range).
-                skipped_plan = await self._filter_skip_plan(project, report)
-                if skipped_plan is not None:
-                    return skipped_plan
+
+        # Budget/price constraints are authoritative only after the detail
+        # page had a chance to provide a project-scoped value. Never guess one.
+        skipped_plan = await self._filter_skip_plan(project, report)
+        if skipped_plan is not None:
+            return skipped_plan
 
         # The marketplace project page is the only authority for whether we
         # already bid. The database stores submission history for rate limits,

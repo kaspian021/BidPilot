@@ -1337,40 +1337,73 @@ def mark_setup_complete(store: SettingsStore, *, complete: bool = True) -> None:
 PROOF_KEY = "run.proof"
 
 
-def preview_proof(store: SettingsStore) -> dict[str, Any]:
-    """The stored proof that a proposal was already built without sending it."""
-    raw = store.get(PROOF_KEY)
+def _preview_proof_key(chat_id: str | int | None = None) -> str:
+    return f"users.{str(chat_id).strip()}.run.proof" if chat_id is not None else PROOF_KEY
+
+
+def _preview_site(store: SettingsStore, chat_id: str | int | None = None) -> str:
+    if chat_id is not None:
+        from .per_user import get_user
+
+        site = get_user(store, chat_id, "marketplace.name")
+        names = get_user(store, chat_id, "marketplace.names")
+        if not site and isinstance(names, (list, tuple)) and names:
+            site = names[0]
+        if site:
+            return str(site)
+    return _current_marketplace(store)
+
+
+def preview_proof(store: SettingsStore, chat_id: str | int | None = None) -> dict[str, Any]:
+    """The stored proof that this user generated a proposal without sending it."""
+    raw = store.get(_preview_proof_key(chat_id))
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
-def preview_is_fresh(store: SettingsStore) -> bool:
-    """True when a preview/dry-run succeeded *for the site that is active now*."""
-    proof = preview_proof(store)
+def preview_is_fresh(store: SettingsStore, chat_id: str | int | None = None) -> bool:
+    """True only when this user's proof matches their currently selected site."""
+    proof = preview_proof(store, chat_id)
     if not proof.get("ok"):
         return False
     site = str(proof.get("site") or "")
-    return not site or site == _current_marketplace(store)
+    return not site or site == _preview_site(store, chat_id)
 
 
-def mark_preview_ok(store: SettingsStore, kind: str = "preview", *, note: str = "") -> None:
-    """Remember that a real proposal was generated (``preview`` or ``dry_run``)."""
+def invalidate_preview_proof(store: SettingsStore, chat_id: str | int | None = None) -> None:
+    """Invalidate this user's previous proof after a preview that generated no proposal."""
     store.set(
-        PROOF_KEY,
+        _preview_proof_key(chat_id),
+        {
+            "ok": False,
+            "kind": "failed",
+            "site": _preview_site(store, chat_id),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "note": "preview_did_not_generate_a_proposal",
+        },
+    )
+
+
+def mark_preview_ok(
+    store: SettingsStore, kind: str = "preview", *, note: str = "", chat_id: str | int | None = None
+) -> None:
+    """Remember that a proposal was generated for this user and site."""
+    store.set(
+        _preview_proof_key(chat_id),
         {
             "ok": True,
             "kind": kind,
-            "site": _current_marketplace(store),
+            "site": _preview_site(store, chat_id),
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "note": note[:300],
         },
     )
 
 
-def preview_proof_text(store: SettingsStore) -> str:
+def preview_proof_text(store: SettingsStore, chat_id: str | int | None = None) -> str:
     """Short Persian line for /status — empty when nothing proved yet."""
-    if not preview_is_fresh(store):
+    if not preview_is_fresh(store, chat_id):
         return ""
-    proof = preview_proof(store)
+    proof = preview_proof(store, chat_id)
     kind = "پیش‌نمایش" if proof.get("kind") != "dry_run" else "دور آزمایشی"
     return f"🎯 یک {kind} موفق ثبت شده — حالت واقعی باز است"
 
@@ -1422,7 +1455,10 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
     # Fallback to global if per-user not set (old installs)
     if not has_key:
         has_key = bool(store.get("llm.api_key") or store.get(f"llm.keys.{provider}"))
-    marketplace = _current_marketplace(store)
+    from .user_sites import user_sites
+
+    selected_sites = user_sites(store, chat_id)
+    marketplace = selected_sites[0] if selected_sites else _current_marketplace(store)
     if marketplace == "mock":
         creds_ok = True
     else:
@@ -1459,7 +1495,7 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
             get_user(store, chat_id, "profile.import_error") or store.get("profile.import_error") or ""
         ),
         "bid_percent": bid_percent(store),  # TODO per-user
-        "preview": preview_is_fresh(store),
+        "preview": preview_is_fresh(store, chat_id=chat_id),
         "setup_completed": bool(store.get("setup.completed")),
         "full_name": full_name,
     }
@@ -1486,9 +1522,9 @@ def missing_steps(
     return missing
 
 
-def status_text(store: SettingsStore) -> str:
-    """Human-readable status used by the bot's /status and by ``bidpilot setup --status``."""
-    state = readiness(store)
+def status_text(store: SettingsStore, chat_id: str | int | None = None) -> str:
+    """Human-readable status for a user chat or the global terminal setup."""
+    state = user_readiness(store, chat_id) if chat_id is not None else readiness(store)
     mark = lambda ok: "✅" if ok else "❌"  # noqa: E731
     lines = [
         "<b>وضعیت BidPilot</b>",
@@ -1502,7 +1538,7 @@ def status_text(store: SettingsStore) -> str:
         f"{mark(state['credentials'])} سایت فعال: {site_label(state['marketplace'])}",
         f"{mark(bool(state['tone']))} لحن: {state['tone'] or 'تعیین نشده'}",
         f"{mark(state['style'])} دستورهای سبک: " + ("ثبت شده" if state["style"] else "ثبت نشده (اختیاری)"),
-        _profile_status_line(state, store),
+        _profile_status_line(state, store, chat_id=chat_id),
         f"💰 قیمت: {to_persian_digits(str(state['bid_percent']))}٪ بودجه‌ی کارفرما",
         f"حالت ارسال: {'🔴 واقعی' if state['mode'] == 'live' else '🧪 آزمایشی'}",
         f"{mark(state['preview'])} آزمایش بی‌خطر: "
@@ -1512,9 +1548,18 @@ def status_text(store: SettingsStore) -> str:
     return "\n".join(lines)
 
 
-def _profile_status_line(state: dict[str, Any], store: SettingsStore) -> str:
+def _profile_status_line(
+    state: dict[str, Any], store: SettingsStore, *, chat_id: str | int | None = None
+) -> str:
     """Never claim «از رزومه» when the resume was never actually read."""
-    name = str(store.get("profile.full_name") or "").strip()
+    if chat_id is not None:
+        from .per_user import get_user
+
+        name = str(
+            get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
+        ).strip()
+    else:
+        name = str(store.get("profile.full_name") or "").strip()
     if not name:
         return "❌ پروفایل: وارد نشده"
     source = _profile_source_label(state.get("profile_source") or "")
@@ -1781,6 +1826,7 @@ __all__ = [
     "apply_answer",
     "llm_questions",
     "marketplace_questions",
+    "invalidate_preview_proof",
     "mark_preview_ok",
     "mark_setup_complete",
     "missing_steps",

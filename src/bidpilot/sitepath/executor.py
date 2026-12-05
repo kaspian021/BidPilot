@@ -125,8 +125,33 @@ async def _run_steps(page: Any, playbook: Playbook, debug: dict[str, Any]) -> Su
     return None
 
 
-async def _confirmed(page: Any, playbook: Playbook, before_url: str) -> str | None:
+async def _confirmation_baseline(page: Any, playbook: Playbook) -> dict[str, Any]:
+    """Capture pre-submit state so stale page text cannot confirm a new bid."""
+    try:
+        body = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+    except Exception:
+        body = ""
+    try:
+        notices = [str(value).strip() for value in await bs._visible_notices(page) if str(value).strip()]
+    except Exception:
+        notices = []
+    form_visible = None
+    if playbook.success.form_hidden:
+        try:
+            locator = page.locator(playbook.success.form_hidden).first
+            if await locator.count():
+                form_visible = bool(await locator.is_visible())
+        except Exception:
+            form_visible = None
+    return {"body": str(body or ""), "notices": notices, "form_visible": form_visible}
+
+
+async def _confirmed(
+    page: Any, playbook: Playbook, before_url: str, baseline: dict[str, Any] | None = None
+) -> str | None:
+    """Confirm only evidence that appeared as a result of this one submit click."""
     success = playbook.success
+    baseline = baseline or {}
     try:
         if (
             success.url_contains
@@ -135,14 +160,21 @@ async def _confirmed(page: Any, playbook: Playbook, before_url: str) -> str | No
         ):
             return "url"
         if success.text_contains:
-            text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
-            if any(t in str(text) for t in success.text_contains):
-                return "text"
-        if success.form_hidden and not await page.locator(success.form_hidden).first.is_visible():
-            return "form_hidden"
-        notices = [n for n in await bs._visible_notices(page) if n]
-        if any(any(g in n for g in _GENERIC_OK) and not any(b in n for b in _GENERIC_BAD) for n in notices):
-            return "notice"
+            text = str(await page.evaluate("() => (document.body ? document.body.innerText : '')"))
+            old_text = str(baseline.get("body") or "")
+            if any(t in text and t not in old_text for t in success.text_contains):
+                return "new_text"
+        if success.form_hidden and baseline.get("form_visible") is True:
+            if not await page.locator(success.form_hidden).first.is_visible():
+                return "form_hidden_transition"
+        notices = [str(value).strip() for value in await bs._visible_notices(page) if str(value).strip()]
+        old_notices = set(baseline.get("notices") or [])
+        new_notices = [value for value in notices if value not in old_notices]
+        if any(
+            any(g in notice for g in _GENERIC_OK) and not any(b in notice for b in _GENERIC_BAD)
+            for notice in new_notices
+        ):
+            return "new_notice"
     except Exception:  # noqa: BLE001 - page navigating: try again on the next poll
         return None
     return None
@@ -267,11 +299,12 @@ async def run_playbook(
                     if dry_run:
                         return _result(True, "آزمایش مسیر موفق بود (بدون ارسال).", dry=True, extra=debug)
 
+                    baseline = await _confirmation_baseline(page, playbook)
                     before_url = str(page.url)
                     await submit.click(timeout=bs._STEP_TIMEOUT_MS)  # exactly one click, never retried
                     deadline = time.monotonic() + _CONFIRM_WAIT_S
                     while time.monotonic() < deadline:
-                        how = await _confirmed(page, playbook, before_url)
+                        how = await _confirmed(page, playbook, before_url, baseline)
                         if how:
                             return _result(
                                 True,

@@ -43,6 +43,7 @@ from .onboarding import (
     all_questions,
     apply_answer,
     bid_percent,
+    invalidate_preview_proof,
     mark_preview_ok,
     mark_setup_complete,
     missing_steps,
@@ -1468,7 +1469,7 @@ class BotService:
             return
 
         live = state["mode"] == "live"
-        if live and not preview_is_fresh(self.store):
+        if live and not preview_is_fresh(self.store, chat_id=chat_id):
             await self.send(chat_id, self._need_test_text(), self._need_test_keyboard())
             return
         mode_line = (
@@ -1548,7 +1549,9 @@ class BotService:
         if runner.running:
             await self.send(chat_id, runner.status_text(), self._run_keyboard())
             return
-        if self.store.get("runtime.submit_mode") == "live" and not preview_is_fresh(self.store):
+        if self.store.get("runtime.submit_mode") == "live" and not preview_is_fresh(
+            self.store, chat_id=chat_id
+        ):
             await self.send(chat_id, self._need_test_text(), self._need_test_keyboard())
             return
         ent = await self._entitlements(chat_id)
@@ -2156,7 +2159,7 @@ class BotService:
             )
 
     async def _cmd_status(self, chat_id: str) -> None:
-        text = status_text(self.store)
+        text = status_text(self.store, chat_id=chat_id)
         rows = sites_overview(self.store, chat_id)
         sites = "\n".join(
             f"{'🟢' if row['active'] else ('✅' if row['ready'] else '⚪️')} "
@@ -3475,25 +3478,41 @@ class BotService:
         )
         try:
             messages = await self._generate_preview(limit=1, chat_id=chat_id)
-        except Exception as exc:
-            await self.send(chat_id, f"❌ پیش‌نمایش ناموفق بود: {escape(str(exc))}")
+        except Exception:
+            log.exception("[PREVIEW] generation failed chat_id=%s", chat_id)
+            invalidate_preview_proof(self.store, chat_id=chat_id)
+            await self.send(
+                chat_id,
+                "❌ پیش‌نمایش ساخته نشد؛ جزئیات خطا فقط در لاگ ترمینال ثبت شد. /test و /llm را بررسی کن.",
+            )
             return
         if not messages:
+            invalidate_preview_proof(self.store, chat_id=chat_id)
             await self.send(
                 chat_id,
                 "پروژه‌ای برای پیش‌نمایش پیدا نشد (یا همه با فیلترها/بودجه رد شدند).\n"
-                "برای دیدن دلیل رد شدن‌ها و روشن/خاموش کردن قاعده‌ها: /filters",
+                "هنوز آزمایش موفقی ثبت نشده و ارسال واقعی قفل می‌ماند. برای بررسی فیلترها /filters را بزن.",
             )
             return
-        mark_preview_ok(self.store, "preview", note=messages[-1][:200])
+        proposal_marker = "🧪 <b>پیش‌نمایش پیشنهاد</b>"
+        proposal_generated = any(proposal_marker in message for message in messages)
+        if proposal_generated:
+            mark_preview_ok(
+                self.store,
+                "preview",
+                note=next(m[:200] for m in messages if proposal_marker in m),
+                chat_id=chat_id,
+            )
+        else:
+            # A discovery note, adapter warning, or rejection summary is not a
+            # generated proposal and must never unlock live submission.
+            invalidate_preview_proof(self.store, chat_id=chat_id)
         for message in messages:
             await self.send(chat_id, message)
         if any("403" in message or "۴۰۳" in message or "Forbidden" in message for message in messages):
-            # a blocked IP is not something the user can fix by reading the log
             await self.send(
                 chat_id,
-                "🔌 سرویس هوش مصنوعی به این اتصال ۴۰۳ داد. با یک پروکسی/VPN محلی درست می‌شود؛ "
-                "آدرسش را همین‌جا بده.",
+                "🔌 سرویس هوش مصنوعی به این اتصال دسترسی نداد. اتصال یا مدل را با /llm و /test بررسی کن.",
                 {
                     "inline_keyboard": [
                         [{"text": "🔌 تنظیم پروکسی", "callback_data": "llm:proxy"}],
@@ -3501,12 +3520,16 @@ class BotService:
                     ]
                 },
             )
-        if self.store.get("runtime.submit_mode") == "live":
+        if not proposal_generated:
             await self.send(
                 chat_id,
-                "✅ آزمایش انجام شد؛ حالا /run در حالت واقعی باز است.",
+                "⚠️ این بار متن پیشنهاد واقعی تولید نشد؛ بنابراین آزمایش موفق ثبت نشد و /run در حالت واقعی همچنان قفل است.\n"
+                "پس از رفع مشکل و مشاهدهٔ پیش‌نمایش یک پیشنهاد، قفل خودکار باز می‌شود.",
             )
-
+        elif self.store.get("runtime.submit_mode") == "live":
+            await self.send(
+                chat_id, "✅ یک پیش‌نمایش واقعی از پیشنهاد ساخته شد؛ حالا /run در حالت واقعی باز است."
+            )
     async def _generate_preview(self, limit: int = 1, chat_id: str | None = None) -> list[str]:
         """Build a throw-away Application and generate real proposals (per-user LLM)."""
         from .app import build_application
@@ -3562,12 +3585,22 @@ class BotService:
                     secrets.llm_keys[pid] = provider.api_key or ""
                     secrets.llm_api_key = provider.api_key
                     # Build app with per-user secrets
-                    config_name = str(self.store.get("marketplace.name") or "")
+                    config_name = str(
+                        get_user(self.store, chat_id, "marketplace.name")
+                        or self.store.get("marketplace.name")
+                        or ""
+                    )
                     if config_name and not cfg.source(config_name):
                         from .config import SourceConfig
 
                         cfg.sources = [SourceConfig(type=config_name, settings={})]
-                    application = build_application(cfg, secrets)
+                    from .per_user import user_scope
+
+                    # Source adapters resolve and bind this user's site credentials
+                    # during construction; without this scope preview silently
+                    # falls back to the machine/global account and fails auth gates.
+                    with user_scope(chat_id):
+                        application = build_application(cfg, secrets)
                     # Continue with per-user application
                     try:
                         await application.db.init()
@@ -3593,11 +3626,32 @@ class BotService:
                         if notes:
                             messages.append(notes)
                         rejected: dict[str, int] = {}
+                        pre_filter_preview = application.filter_preview(defer_budget=True)
                         filter_preview = application.filter_preview()
+                        enrich_project = getattr(source, "enrich_project", None)
                         proposals = 0
                         for project in projects:
                             if proposals >= limit:
                                 break
+                            decision = pre_filter_preview.evaluate(project)
+                            if not decision:
+                                key = decision.reason.split("—")[0].strip()[:90]
+                                rejected[key] = rejected.get(key, 0) + 1
+                                continue
+                            if enrich_project is not None:
+                                try:
+                                    enriched = await enrich_project(project)
+                                    if enriched is not None:
+                                        project = enriched
+                                except Exception as exc:  # detail is best-effort; strict filters still apply
+                                    import logging
+
+                                    logging.getLogger(__name__).warning(
+                                        "[PREVIEW][ENRICH-FAILED] source=%s id=%s error_type=%s",
+                                        name,
+                                        project.external_id,
+                                        type(exc).__name__,
+                                    )
                             decision = filter_preview.evaluate(project)
                             if not decision:
                                 key = decision.reason.split("—")[0].strip()[:90]
@@ -3664,13 +3718,27 @@ class BotService:
                 import logging
 
                 logging.getLogger(__name__).debug("per-user preview path failed, fallback to global: %s", e)
-        config_name = str(self.store.get("marketplace.name") or "")
+        user_scope = None
+        if chat_id is not None:
+            from .per_user import get_user
+            from .per_user import user_scope as _user_scope
+
+            user_scope = _user_scope
+            config_name = str(
+                get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or ""
+            )
+        else:
+            config_name = str(self.store.get("marketplace.name") or "")
         if config_name and not cfg.source(config_name):
             # the store enabled a source that is not in config.yaml
             from .config import SourceConfig
 
             cfg.sources = [SourceConfig(type=config_name, settings={})]
-        application = build_application(cfg)
+        if user_scope is not None:
+            with user_scope(chat_id):
+                application = build_application(cfg)
+        else:
+            application = build_application(cfg)
         try:
             await application.db.init()
             name = config_name if config_name in application.sources else None
@@ -3690,11 +3758,32 @@ class BotService:
                 messages.append(notes)
 
             rejected: dict[str, int] = {}
+            pre_filter_preview = application.filter_preview(defer_budget=True)
             filter_preview = application.filter_preview()
+            enrich_project = getattr(source, "enrich_project", None)
             proposals = 0
             for project in projects:
                 if proposals >= limit:
                     break
+                decision = pre_filter_preview.evaluate(project)
+                if not decision:
+                    key = decision.reason.split("—")[0].strip()[:90]
+                    rejected[key] = rejected.get(key, 0) + 1
+                    continue
+                if enrich_project is not None:
+                    try:
+                        enriched = await enrich_project(project)
+                        if enriched is not None:
+                            project = enriched
+                    except Exception as exc:  # detail is best-effort; strict filters still apply
+                        import logging
+
+                        logging.getLogger(__name__).warning(
+                            "[PREVIEW][ENRICH-FAILED] source=%s id=%s error_type=%s",
+                            name,
+                            project.external_id,
+                            type(exc).__name__,
+                        )
                 decision = filter_preview.evaluate(project)
                 if not decision:
                     key = decision.reason.split("—")[0].strip()[:90]
@@ -4147,7 +4236,7 @@ class BotService:
             return
         if flow.name == "mode":
             live = str(self.store.get("runtime.submit_mode")) == "live"
-            if live and not preview_is_fresh(self.store):
+            if live and not preview_is_fresh(self.store, chat_id=chat_id):
                 await self.send(
                     chat_id,
                     "🔴 حالت واقعی ثبت شد — ولی تا یک آزمایش موفق، /run واقعی را باز نمی‌کند.\n"

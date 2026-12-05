@@ -97,6 +97,51 @@ async def test_full_cycle_submits_bids_and_skips_blacklisted(tmp_path):
     await application.close()
 
 
+async def test_budget_filter_runs_after_on_demand_detail_enrichment(tmp_path):
+    from bidpilot.models import Budget
+
+    config = make_config(tmp_path, submit_mode="dry_run")
+    config.filters.require_budget = True
+    config.filters.require_skill_match = True
+    config.profile.stack = ["Python"]
+    config.sources = [
+        SourceConfig(
+            type="mock",
+            settings={
+                "projects": [
+                    {
+                        "external_id": "detail-budget",
+                        "title": "پروژه عمومی",
+                        "description": "",
+                        "skills": [],
+                    }
+                ],
+                "latency": 0,
+            },
+        )
+    ]
+    application, _ = await build_app(config)
+    enriched_ids = []
+
+    async def enrich(project):
+        enriched_ids.append(project.external_id)
+        return project.model_copy(
+            update={
+                "budget": Budget(min=500_000, max=1_000_000),
+                "description": "توسعه سرویس با Python",
+                "skills": ["Python"],
+            }
+        )
+
+    application.sources["mock"].enrich_project = enrich
+    report = (await application.cycle())[0]
+
+    assert enriched_ids == ["detail-budget"]
+    assert report.dry_run == 1
+    assert report.skipped == 0
+    await application.close()
+
+
 async def test_second_cycle_does_not_rebid(tmp_path):
     application, _ = await build_app(make_config(tmp_path))
     first = (await application.cycle())[0]

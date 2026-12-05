@@ -23,11 +23,35 @@ def _session(cookies):
 async def test_success_exports_only_same_site_authentication_cookies():
     session = _session(
         [
-            {"name": "PHPSESSID", "value": "private-session", "domain": ".example.com", "path": "/", "secure": True},
-            {"name": "XSRF-TOKEN", "value": "csrf-value", "domain": ".example.com", "path": "/", "secure": True},
-            {"name": "_ga", "value": "analytics-value", "domain": ".example.com", "path": "/", "secure": True},
+            {
+                "name": "PHPSESSID",
+                "value": "private-session",
+                "domain": ".example.com",
+                "path": "/",
+                "secure": True,
+            },
+            {
+                "name": "XSRF-TOKEN",
+                "value": "csrf-value",
+                "domain": ".example.com",
+                "path": "/",
+                "secure": True,
+            },
+            {
+                "name": "_ga",
+                "value": "analytics-value",
+                "domain": ".example.com",
+                "path": "/",
+                "secure": True,
+            },
             {"name": "user_preference", "value": "fa", "domain": ".example.com", "path": "/", "secure": True},
-            {"name": "other_session", "value": "other-domain", "domain": ".other.test", "path": "/", "secure": True},
+            {
+                "name": "other_session",
+                "value": "other-domain",
+                "domain": ".other.test",
+                "path": "/",
+                "secure": True,
+            },
         ]
     )
 
@@ -40,8 +64,20 @@ async def test_success_exports_only_same_site_authentication_cookies():
 async def test_success_does_not_mistake_csrf_cookie_for_authenticated_session():
     session = _session(
         [
-            {"name": "XSRF-TOKEN", "value": "csrf-value", "domain": ".example.com", "path": "/", "secure": True},
-            {"name": "_ga", "value": "analytics-value", "domain": ".example.com", "path": "/", "secure": True},
+            {
+                "name": "XSRF-TOKEN",
+                "value": "csrf-value",
+                "domain": ".example.com",
+                "path": "/",
+                "secure": True,
+            },
+            {
+                "name": "_ga",
+                "value": "analytics-value",
+                "domain": ".example.com",
+                "path": "/",
+                "secure": True,
+            },
         ]
     )
 

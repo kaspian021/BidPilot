@@ -65,6 +65,41 @@ def test_store_versions_stats_rollback_and_cap(tmp_path):
     assert store.sites() == ["ponisha"]
 
 
+def test_bid_candidate_is_not_active_until_explicit_activation(tmp_path):
+    store = PlaybookStore(tmp_path)
+    candidate = parse_playbook(good())
+
+    version = store.save_candidate("ponisha", candidate)
+
+    assert store.active("ponisha") is None
+    assert store.pending_candidate("ponisha")[0] == version
+    assert store.activate_candidate("ponisha", version, expected_active=None)
+    assert store.active("ponisha")[0] == version
+    assert store.pending_candidate("ponisha") is None
+
+
+def test_candidate_owner_is_required_for_pending_and_activation(tmp_path):
+    store = PlaybookStore(tmp_path)
+    version = store.save_candidate("ponisha", parse_playbook(good()), owner_id="owner-a")
+
+    assert store.pending_candidate("ponisha", owner_id="owner-a")[0] == version
+    assert store.pending_candidate("ponisha", owner_id="owner-b") is None
+    assert not store.activate_candidate("ponisha", version, expected_active=None, owner_id="owner-b")
+    assert store.active("ponisha") is None
+    assert store.activate_candidate("ponisha", version, expected_active=None, owner_id="owner-a")
+    assert store.active("ponisha")[0] == version
+
+
+def test_discarding_candidate_preserves_previous_active_route(tmp_path):
+    store = PlaybookStore(tmp_path)
+    active = store.save_new("ponisha", parse_playbook(good()))
+    candidate = store.save_candidate("ponisha", parse_playbook(good(submit_selector="button.new")))
+
+    assert store.discard_candidate("ponisha", candidate)
+    assert store.active("ponisha")[0] == active
+    assert store.pending_candidate("ponisha") is None
+
+
 def test_site_metadata_round_trips_without_touching_path_versions(tmp_path):
     store = PlaybookStore(tmp_path, suffix=".login")
     assert store.metadata("ponisha") == {}

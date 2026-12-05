@@ -464,7 +464,7 @@ class LoginWizard:
                 else ""
             )
             keyboard: list[list[dict[str, str]]] = []
-            for index, option in enumerate(self.method_options, 1):
+            for option in self.method_options:
                 description = f" — {escape(option.description)}" if option.description else ""
                 recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
                 availability = ""
@@ -478,13 +478,15 @@ class LoginWizard:
                         availability = " — <i>نیازمند تحلیل مجدد</i>"
                     elif method_state == "relearning":
                         availability = " — <i>در حال به‌روزرسانی</i>"
-                lines.append(
-                    f"<b>{escape(option.label)}</b>{recommended}{description}{availability}"
+                lines.append(f"<b>{escape(option.label)}</b>{recommended}{description}{availability}")
+                keyboard.append(
+                    [
+                        {
+                            "text": ("⭐ " if option.id == recommended_id else "") + str(option.label),
+                            "callback_data": f"login-method:{option.id}",
+                        }
+                    ]
                 )
-                keyboard.append([{
-                    "text": ("⭐ " if option.id == recommended_id else "") + str(option.label),
-                    "callback_data": f"login-method:{option.id}",
-                }])
             if recommended_id and self.session.catalog and self.session.catalog.recommendation_reason:
                 lines.append(f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}")
             lines.append("برای انتخاب، روی دکمهٔ روش موردنظر بزن؛ برای لغو /cancel.")

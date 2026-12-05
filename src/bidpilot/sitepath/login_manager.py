@@ -9,9 +9,9 @@ from typing import Any
 from urllib.parse import urljoin
 
 from .. import obs
+from .login_catalog import LoginMethodCatalog, LoginMethodSummary, parse_login_catalog
 from .login_runner import LoginOutcome, LoginSession
 from .login_schema import LoginMethodOption, LoginPath, parse_login_path
-from .login_catalog import LoginMethodCatalog, LoginMethodSummary, parse_login_catalog
 from .store import PlaybookStore
 
 log = logging.getLogger(__name__)

@@ -458,12 +458,17 @@ class LoginWizard:
             for index, option in enumerate(self.method_options, 1):
                 description = f" — {escape(option.description)}" if option.description else ""
                 recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
-                manual_only = (
-                    self.manager.method_state(self.site, option.id) == "manual_only"
-                    if getattr(self.session, "catalog_mode", False)
-                    else False
-                )
-                availability = " — <i>ورود خودکار موقتاً غیرفعال</i>" if manual_only else ""
+                availability = ""
+                if getattr(self.session, "catalog_mode", False):
+                    method_state = self.manager.method_state(self.site, option.id)
+                    if method_state == "manual_only":
+                        availability = " — <i>ورود خودکار موقتاً غیرفعال</i>"
+                    elif self.manager.stored_method(self.site, option.id) is not None:
+                        availability = " — <i>مسیر ورود تأییدشده</i>"
+                    elif method_state == "paused":
+                        availability = " — <i>نیازمند تحلیل مجدد</i>"
+                    elif method_state == "relearning":
+                        availability = " — <i>در حال به‌روزرسانی</i>"
                 lines.append(
                     f"{index}) <b>{escape(option.label)}</b>{recommended}{description}{availability}"
                 )

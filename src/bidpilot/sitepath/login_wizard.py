@@ -374,10 +374,6 @@ class LoginWizard:
         if outcome.status == "bad_login":
             self.bad_attempts += 1
             if self.bad_attempts >= MAX_BAD_ATTEMPTS:
-                await self.send(
-                    "❌ سایت اطلاعات ورود را نپذیرفت. تعداد تلاش‌ها به حد مجاز رسید؛ "
-                    "اطلاعات حساب را بررسی کن و بعداً دوباره تلاش کن."
-                )
                 return await self._finish(WizardResult("fallback", reason="bad_login"))
             await self.send("❌ سایت اطلاعات ورود را نپذیرفت. اطلاعات را بررسی کن و دوباره بفرست.")
             self.inputs, self.values = outcome.inputs or self.inputs, []
@@ -410,5 +406,6 @@ class LoginWizard:
             )
         except Exception:  # noqa: BLE001
             pass
-        await self.send("⚠️ " + _user_facing_failure(outcome.status))
+        # The bot's completion handler sends the single user-facing action message.
+        # This layer records diagnostics only and never forwards internal error details.
         return await self._finish(WizardResult("fallback", reason=outcome.status))

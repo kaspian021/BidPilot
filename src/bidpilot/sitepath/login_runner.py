@@ -982,17 +982,16 @@ class LoginSession:
                                 if (element) previous.add(element);
                             } catch (_) {}
                         }
-                        if ([...previous].some(visible)) return false;
                         const currentInputs = [...document.querySelectorAll(
                             'input:not([type="hidden"]),textarea,select'
                         )].filter(visible);
                         const newInputs = currentInputs.filter(element => !previous.has(element));
-                        if (!newInputs.length) return false;
                         const path = location.pathname || '';
                         const authPath = /login|log-in|signin|sign-in|auth|verify|verification|otp|challenge/i.test(path);
                         const pageText = (document.title || '') + ' '
                             + (document.body ? document.body.innerText.slice(0, 1200) : '');
                         const authNotice = /کد.{0,18}(?:تایید|تأیید)|(?:تایید|تأیید).{0,18}کد|verification code|one.?time code|security code|enter code/i.test(pageText);
+                        if (!newInputs.length && !authNotice) return false;
                         return authPath || authNotice;
                     }""",
                     selectors,

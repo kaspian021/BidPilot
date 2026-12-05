@@ -4682,7 +4682,7 @@ class BotService:
             from .sitepath.login_manager import get_login_manager
             from .sitepath.login_runner import LoginOutcome
 
-            get_login_manager().record_method(
+            saved = get_login_manager().record_method(
                 site,
                 method_id,
                 getattr(session, "selected_version", None),
@@ -4690,12 +4690,20 @@ class BotService:
                 LoginOutcome("ok", message="site adapter confirmed session", path=path),
                 owner_id=chat_id,
             )
-            login_wizard.method_lease_claimed = False
+            if saved:
+                login_wizard.method_lease_claimed = False
+            else:
+                self._release_unverified_login_method(
+                    login_wizard, site, chat_id, reason="route_confirmation_not_saved"
+                )
         except Exception as exc:  # noqa: BLE001
             log.warning(
                 "could not confirm shared login method site=%s error_type=%s",
                 site,
                 type(exc).__name__,
+            )
+            self._release_unverified_login_method(
+                login_wizard, site, chat_id, reason="route_confirmation_failed"
             )
 
     async def _post_setup(
@@ -4743,7 +4751,24 @@ class BotService:
             )
             return False
         await self.send(chat_id, f"🔐 حالا ورود به «{escape(site_label(site_name))}» را بررسی می‌کنم…")
-        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id, site=site_name)
+        try:
+            check = await check_site(
+                self.store, config_path=self.config_path, chat_id=chat_id, site=site_name
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "site session verification failed site=%s error_type=%s",
+                site_name,
+                type(exc).__name__,
+            )
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="site_session_verification_error"
+            )
+            await self.send(
+                chat_id,
+                "بررسی نهایی نشست این سایت کامل نشد؛ مسیر ورود مشترک تأیید نشد و دوباره از /market تلاش کن.",
+            )
+            return False
         await self.send(chat_id, check.message())
         if not check.ok:
             self._release_unverified_login_method(

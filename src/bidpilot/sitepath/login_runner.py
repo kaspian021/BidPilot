@@ -25,20 +25,24 @@ from .login_schema import LoginInput, LoginMethodOption, LoginPath
 log = logging.getLogger(__name__)
 
 _SETTLE_S = 12.0
-_ERROR_WORDS = (
-    "اشتباه",
-    "نادرست",
-    "نامعتبر",
-    "صحیح نیست",
-    "یافت نشد",
-    "نشد",
-    "خطا",
-    "منقضی",
-    "invalid",
-    "incorrect",
-    "wrong",
-    "error",
+_AUTH_REJECTION_PATTERNS = (
+    r"(?:رمز|گذرواژه).{0,35}(?:اشتباه|نادرست|نامعتبر)",
+    r"(?:اشتباه|نادرست|نامعتبر).{0,35}(?:رمز|گذرواژه)",
+    r"(?:نام\s*کاربری|ایمیل|شماره\s*(?:موبایل|تلفن)).{0,40}(?:اشتباه|نادرست|نامعتبر|وجود\s*ندارد|یافت\s*نشد)",
+    r"(?:اطلاعات|مشخصات|اعتبارنامه).{0,30}ورود.{0,30}(?:اشتباه|نادرست|نامعتبر)",
+    r"(?:کد|رمز\s*یک\s*بارمصرف|رمز\s*یکبارمصرف).{0,30}(?:اشتباه|نادرست|نامعتبر|منقضی)",
+    r"(?:اشتباه|نادرست|نامعتبر|منقضی).{0,30}(?:کد|رمز\s*یک\s*بارمصرف|رمز\s*یکبارمصرف)",
+    r"(?:رمز|گذرواژه|نام\s*کاربری|ایمیل|شماره\s*(?:موبایل|تلفن)|اطلاعات\s*ورود|کد).{0,40}(?:wrong|incorrect|invalid|expired)",
+    r"(?:wrong|incorrect|invalid|expired).{0,40}(?:password|credential|username|email|phone|code|otp)",
+    r"(?:user|account).{0,40}(?:not found|does not exist|not exist)",
+    r"(?:password|credential|username|email|phone|code|otp).{0,40}(?:wrong|incorrect|invalid|expired)",
 )
+
+
+def _is_explicit_auth_rejection(notice: str) -> bool:
+    """Only treat an unambiguous credential/code rejection as bad_login."""
+    folded = " ".join(str(notice or "").casefold().replace("ي", "ی").replace("ك", "ک").split())
+    return any(re.search(pattern, folded, re.IGNORECASE) for pattern in _AUTH_REJECTION_PATTERNS)
 
 
 def _bare(host: str) -> str:
@@ -377,13 +381,11 @@ class LoginSession:
                     )
                 scheme_error = self._scheme_error()
                 return ("unsafe_form", scheme_error) if scheme_error else ("", "")
-            # HTML forms default to GET when the method is omitted. Never infer that
-            # JavaScript will prevent native submission; require an explicit POST form.
-            if str(details.get("method") or "").strip() != "post":
+            method = str(details.get("method") or "").strip().casefold()
+            if method not in {"", "get", "post"}:
                 return (
                     "unsafe_form",
-                    "فرم ورود با روش POST صریح تنظیم نشده است (روش پیش‌فرض فرم GET است)؛ "
-                    "ورود خودکار متوقف شد.",
+                    "روش ارسال فرم ورود پشتیبانی و امن نیست؛ ورود خودکار متوقف شد.",
                 )
             if not same_site(str(details.get("action") or ""), self.base_url):
                 return (
@@ -402,7 +404,45 @@ class LoginSession:
                     "ارسال مسدود شد و مسیر باید دوباره تحلیل شود.",
                 )
             scheme_error = self._scheme_error()
-            return ("unsafe_form", scheme_error) if scheme_error else ("", "")
+            if scheme_error:
+                return "unsafe_form", scheme_error
+            if method in {"", "get"}:
+                # The form's native GET would place submitted values in the URL.
+                # Install a per-form guard: let same-origin JavaScript submit handlers
+                # run, but cancel any native form navigation as a fail-safe.
+                guarded = await self._page.locator(phase.submit_selector).first.evaluate(
+                    """(submit) => {
+                        const form = submit.form || submit.closest('form');
+                        if (!form) return false;
+                        if (!form.__bidpilotNativeGetBlocked) {
+                            form.addEventListener('submit', event => event.preventDefault(), true);
+                            try {
+                                Object.defineProperty(form, 'submit', {
+                                    configurable: true,
+                                    value: function bidpilotBlockedNativeSubmit() {}
+                                });
+                            } catch (_) { return false; }
+                            form.__bidpilotNativeGetBlocked = true;
+                        }
+                        return true;
+                    }"""
+                )
+                if not guarded:
+                    return (
+                        "unsafe_form",
+                        "فرم ورود روش POST امنی اعلام نکرده و محافظ ارسال بومی GET هم نصب نشد.",
+                    )
+                action = urlsplit(str(details.get("action") or ""))
+                obs.event(
+                    "login_form_native_get_guarded",
+                    logging.WARNING,
+                    site=self.site,
+                    phase=self.phase,
+                    form_method="default_get" if method == "" else "get",
+                    action_host=action.hostname or "",
+                    action_path=action.path or "",
+                )
+            return "", ""
         except Exception as exc:  # noqa: BLE001 - unknown form semantics fail closed
             return (
                 "structural",
@@ -889,13 +929,36 @@ class LoginSession:
             # A concrete site error is stronger evidence than a speculative next-screen
             # analysis. Do not spend another LLM call trying to discover an OTP screen
             # when the page already says that the submitted value was rejected.
-            notices = [n for n in await bs._visible_notices(page) if any(w in n for w in _ERROR_WORDS)]
-            if notices and elapsed > 2.0:
-                return LoginOutcome("bad_login", notices[0][:200], path=self.path)
+            notices = await bs._visible_notices(page)
+            rejection = next((notice for notice in notices if _is_explicit_auth_rejection(notice)), "")
+            if rejection and elapsed > 2.0:
+                obs.event(
+                    "login_submit_auth_rejected",
+                    logging.WARNING,
+                    site=self.site,
+                    phase=self.phase,
+                    reason_code="explicit_credential_or_code_rejection",
+                )
+                return LoginOutcome(
+                    "bad_login",
+                    "سایت صریحاً اعلام کرد شناسه، گذرواژه یا کد واردشده پذیرفته نشده است.",
+                    path=self.path,
+                )
             nxt = await self._next_screen(elapsed)
             if nxt is not None:
                 return nxt
-        return LoginOutcome("bad_login", "سایت بعد از ارسال، وارد‌شدن را تأیید نکرد.", path=self.path)
+        obs.event(
+            "login_submit_unconfirmed",
+            logging.WARNING,
+            site=self.site,
+            phase=self.phase,
+            reason_code="no_positive_login_or_explicit_rejection",
+        )
+        return LoginOutcome(
+            "transient",
+            "سایت نتیجهٔ ورود را تأیید نکرد؛ اطلاعات واردشده لزوماً اشتباه نیست.",
+            path=self.path,
+        )
 
     async def _unexpected_login_input_screen(self) -> bool:
         """Detect a newly-rendered login step even when the first AI pass missed it."""
@@ -919,17 +982,16 @@ class LoginSession:
                                 if (element) previous.add(element);
                             } catch (_) {}
                         }
-                        if ([...previous].some(visible)) return false;
                         const currentInputs = [...document.querySelectorAll(
                             'input:not([type="hidden"]),textarea,select'
                         )].filter(visible);
                         const newInputs = currentInputs.filter(element => !previous.has(element));
-                        if (!newInputs.length) return false;
                         const path = location.pathname || '';
                         const authPath = /login|log-in|signin|sign-in|auth|verify|verification|otp|challenge/i.test(path);
                         const pageText = (document.title || '') + ' '
                             + (document.body ? document.body.innerText.slice(0, 1200) : '');
                         const authNotice = /کد.{0,18}(?:تایید|تأیید)|(?:تایید|تأیید).{0,18}کد|verification code|one.?time code|security code|enter code/i.test(pageText);
+                        if (!newInputs.length && !authNotice) return false;
                         return authPath || authNotice;
                     }""",
                     selectors,

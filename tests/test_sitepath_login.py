@@ -460,3 +460,89 @@ def test_captcha_page_is_reported_not_attempted():
         run(go())
     finally:
         srv.shutdown()
+
+
+JS_NOFORM = """<html><body><div><input id="u"><input id="p" type="password"><button id="go" type="button">ورود</button></div>
+<script>document.getElementById('go').onclick = async () => {
+  const r = await fetch('/api/login', {method:'POST', body: JSON.stringify({u: u.value, p: p.value})});
+  if (r.ok) { document.cookie = 'sess=ok; path=/'; document.body.innerHTML = '<a>خروج از حساب</a>'; }
+  else { document.body.insertAdjacentHTML('beforeend', "<div class='alert'>رمز عبور اشتباه است</div>"); }
+};</script></body></html>"""
+JS_LEAKY = JS_NOFORM.replace("fetch('/api/login', {method:'POST', body: JSON.stringify({u: u.value, p: p.value})})",
+                             "fetch('/api/login?p=' + encodeURIComponent(p.value))")
+JS_IMPLICIT_FORM = """<html><body><form onsubmit="event.preventDefault(); fetch('/api/login', {method:'POST', body: p.value}).then(r => {
+  if (r.ok) { document.cookie='sess=ok; path=/'; document.body.innerHTML='<a>خروج از حساب</a>'; } });">
+<input id="u"><input id="p" type="password"><button id="go">ورود</button></form></body></html>"""
+
+
+def serve_js(page):
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(page.encode())
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200 if "secret" in str(self.requestline) or True else 401)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+def test_javascript_logins_without_explicit_form_method_are_allowed():
+    for page in (JS_NOFORM, JS_IMPLICIT_FORM):
+        srv, base = serve_js(page)
+
+        async def go():
+            s = LoginSession(site="fake", base_url=base, login_url=base + "/login", llm=LLM(PASSWORD_ANSWER))
+            first = await s.open()
+            assert first.status == "need_input", first.message
+            ok = await s.submit(["09121234567", "secret"])
+            await s.close()
+            return ok
+
+        try:
+            assert run(go()).status == "ok"
+        finally:
+            srv.shutdown()
+
+
+def test_password_in_the_url_is_blocked_even_for_javascript_logins():
+    srv, base = serve_js(JS_LEAKY)
+
+    async def go():
+        s = LoginSession(site="fake", base_url=base, login_url=base + "/login", llm=LLM(PASSWORD_ANSWER))
+        assert (await s.open()).status == "need_input"
+        out = await s.submit(["09121234567", "secret-pass"])
+        await s.close()
+        return out
+
+    try:
+        out = run(go())
+        assert out.status == "unsafe_form" and "آدرس" in out.message
+    finally:
+        srv.shutdown()
+
+
+def test_manual_only_verdicts_expire_and_old_detector_versions_are_rechecked(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from bidpilot.sitepath import login_manager as lm
+    from bidpilot.sitepath.store import PlaybookStore
+
+    mgr = lm.LoginPathManager(PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path))
+    mgr.mark_manual_only("ponisha", reason="manual_login_required:external_auth")
+    assert mgr.state("ponisha")["login_state"] == "manual_only"
+    old = (datetime.now(timezone.utc) - lm.MANUAL_ONLY_TTL - timedelta(minutes=1)).isoformat()
+    mgr.store.update_metadata("ponisha", login_state_at=old)
+    assert mgr.state("ponisha")["login_state"] == "unlearned"
+    mgr.mark_manual_only("ponisha", reason="x")
+    mgr.store.update_metadata("ponisha", login_state_detector=1)  # verdict from a buggy older detector
+    assert mgr.state("ponisha")["login_state"] == "unlearned"

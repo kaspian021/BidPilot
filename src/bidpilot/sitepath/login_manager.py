@@ -19,6 +19,12 @@ RELEARN_AFTER = 2
 DAILY_RELEARN_CAP = 2
 
 
+#: Bump when the captcha/external/unsafe detection changes: older "manual only" verdicts
+#: may have been false positives and are re-checked instead of being trusted forever.
+DETECTOR_VERSION = 3
+MANUAL_ONLY_TTL = timedelta(hours=6)
+
+
 class LoginPathManager:
     def __init__(self, store: PlaybookStore | None = None) -> None:
         self.store = store or PlaybookStore(Path("data/sitepaths"), suffix=".login", parser=parse_login_path)
@@ -30,6 +36,8 @@ class LoginPathManager:
         status = str(metadata.get("login_state") or ("ready" if active else "unlearned"))
         if active is None and status == "ready":
             status = "unlearned"
+        if status == "manual_only" and self._manual_only_stale(metadata):
+            status = "unlearned" if active is None else "paused"
         if status == "relearning":
             started_raw = str(metadata.get("relogin_started_at") or "")
             try:
@@ -53,6 +61,19 @@ class LoginPathManager:
             "relogin_owner": "" if status == "paused" else str(metadata.get("relogin_owner") or ""),
             "has_path": active is not None,
         }
+
+    @staticmethod
+    def _manual_only_stale(metadata: dict[str, Any]) -> bool:
+        """A captcha/external verdict from an older detector or older than the TTL is re-checked."""
+        if int(metadata.get("login_state_detector") or 0) != DETECTOR_VERSION:
+            return True
+        try:
+            at = datetime.fromisoformat(str(metadata.get("login_state_at") or ""))
+        except ValueError:
+            return True
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - at > MANUAL_ONLY_TTL
 
     def is_available(self, site: str) -> bool:
         state = self.state(site)
@@ -107,6 +128,8 @@ class LoginPathManager:
         self.store.update_metadata(
             site,
             login_state="manual_only",
+            login_state_detector=DETECTOR_VERSION,
+            login_state_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             relogin_owner="",
             relogin_started_at="",
             pending_version=None,

@@ -500,7 +500,7 @@ def test_javascript_logins_without_explicit_form_method_are_allowed():
     for page in (JS_NOFORM, JS_IMPLICIT_FORM):
         srv, base = serve_js(page)
 
-        async def go():
+        async def go(base: str = base):
             s = LoginSession(site="fake", base_url=base, login_url=base + "/login", llm=LLM(PASSWORD_ANSWER))
             first = await s.open()
             assert first.status == "need_input", first.message

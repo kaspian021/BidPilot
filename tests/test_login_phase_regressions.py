@@ -107,9 +107,7 @@ def test_next_phase_rejects_non_unique_selector_and_retries(monkeypatch):
             },
             {
                 "phase": {
-                    "inputs": [
-                        {"kind": "otp", "label": "کد تایید", "selector": "#code"}
-                    ],
+                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": "#code"}],
                     "submit_selector": "#verify",
                 }
             },

@@ -125,6 +125,7 @@ class _PlaybookLLMChain:
             raise last_error
         raise RuntimeError("no playbook LLM provider is configured")
 
+
 class HtmlMarketSource(Source):
     """Fetch projects and post bids on any HTML marketplace."""
 
@@ -189,9 +190,7 @@ class HtmlMarketSource(Source):
         # A one-time route candidate may only be replayed by the account that
         # learned it. Store an irreversible scoped tag, never the Telegram ID.
         self._playbook_owner_id = (
-            hashlib.sha256(str(chat_id).encode("utf-8")).hexdigest()[:24]
-            if chat_id is not None
-            else "cli"
+            hashlib.sha256(str(chat_id).encode("utf-8")).hexdigest()[:24] if chat_id is not None else "cli"
         )
         self.credentials: SiteCredentials = site_credentials(
             self.name,
@@ -1065,7 +1064,9 @@ class HtmlMarketSource(Source):
             except Exception as exc:  # noqa: BLE001 - try the next configured provider
                 log.warning(
                     "[PLAYBOOK][LLM-INIT] source=%s provider=%s error_type=%s",
-                    self.name, provider.id, type(exc).__name__
+                    self.name,
+                    provider.id,
+                    type(exc).__name__,
                 )
                 continue
             self._llm_clients.append(client)

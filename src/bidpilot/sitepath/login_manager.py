@@ -54,10 +54,19 @@ class LoginPathManager:
                 log.warning("[LOGIN_CATALOG] invalid stored catalogue site=%s", site)
         if not migrate_legacy:
             return None
+        legacy_metadata = self.store.metadata(site)
+        if str(legacy_metadata.get("login_state") or "") in {
+            "paused",
+            "manual_only",
+            "relearning",
+        }:
+            return None
         legacy = self.store.active(site)
         if legacy is None:
             return None
-        path = legacy[1]
+        legacy_version, path = legacy
+        if int(self.store.stats(site, legacy_version).get("streak", 0)) >= RELEARN_AFTER:
+            return None
         summaries: list[LoginMethodSummary] = []
         routes: list[tuple[str, LoginPath]] = []
         if path.methods:

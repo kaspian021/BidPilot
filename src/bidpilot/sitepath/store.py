@@ -305,6 +305,85 @@ class PlaybookStore:
             self._save(site, data)
             return next_version
 
+    def save_candidate(self, site: str, playbook: Any) -> int:
+        """Store a bid playbook as an inactive candidate awaiting real proof."""
+        with _lock:
+            data = self._load(site)
+            pending_version = data.get("bid_pending_version")
+            existing = self._entry(data, pending_version)
+            if existing:
+                try:
+                    parsed = self._parse(existing["playbook"], site=site)
+                except (PlaybookError, KeyError, TypeError, ValueError):
+                    parsed = None
+                if parsed is not None and parsed.fingerprint() == playbook.fingerprint():
+                    return int(existing["version"])
+                if int(existing.get("version", -1)) != int(data.get("active") or -2):
+                    data["versions"].remove(existing)
+            next_version = max((int(e.get("version", 0)) for e in data["versions"]), default=0) + 1
+            data["versions"].append(
+                {
+                    "version": next_version,
+                    "playbook": json.loads(playbook.model_dump_json()),
+                    "fingerprint": playbook.fingerprint(),
+                    "stats": {"ok": 0, "fail": 0, "streak": 0, "last_ok": None, "last_fail": None},
+                    "previous": data.get("active"),
+                }
+            )
+            data["bid_pending_version"] = next_version
+            keep = {data.get("active"), next_version}
+            ordered = sorted(data["versions"], key=lambda e: e["version"])
+            while len(ordered) > _KEEP_VERSIONS:
+                victim = next((e for e in ordered if e["version"] not in keep), None)
+                if victim is None:
+                    break
+                ordered.remove(victim)
+            data["versions"] = ordered
+            self._save(site, data)
+            return next_version
+
+    def pending_candidate(self, site: str) -> tuple[int, Any] | None:
+        """Load the inactive bid path awaiting its first confirmed submission."""
+        with _lock:
+            data = self._load(site)
+            version = data.get("bid_pending_version")
+            entry = self._entry(data, version)
+            if not entry:
+                return None
+            try:
+                return int(entry["version"]), self._parse(entry["playbook"], site=site)
+            except (PlaybookError, KeyError, TypeError, ValueError):
+                return None
+
+    def activate_candidate(self, site: str, version: int, *, expected_active: int | None = None) -> bool:
+        """Promote an inactive candidate only after an actual submission is confirmed."""
+        with _lock:
+            data = self._load(site)
+            if int(data.get("bid_pending_version") or -1) != int(version):
+                return False
+            if expected_active is not None and data.get("active") != expected_active:
+                return False
+            if self._entry(data, version) is None:
+                return False
+            data["active"] = int(version)
+            data["bid_pending_version"] = None
+            self._save(site, data)
+            return True
+
+    def discard_candidate(self, site: str, version: int) -> bool:
+        """Drop a candidate proven structurally broken; leave the active path intact."""
+        with _lock:
+            data = self._load(site)
+            if int(data.get("bid_pending_version") or -1) != int(version):
+                return False
+            data["bid_pending_version"] = None
+            if data.get("active") != int(version):
+                entry = self._entry(data, version)
+                if entry:
+                    data["versions"].remove(entry)
+            self._save(site, data)
+            return True
+
     def record(self, site: str, version: int, ok: bool) -> int:
         """Count one run of ``version``; returns the current consecutive-failure streak."""
         with _lock:

@@ -516,3 +516,79 @@ def test_browser_diagnostics_log_blocked_external_scripts_without_url_secrets(mo
     assert "<redacted>" in fields["path"]
     assert "private-query-token" not in repr(captured)
     assert ("login_browser_diagnostics_attached", logging.INFO, {"site": "market"}) in captured
+
+
+def test_same_site_allows_only_configured_host_and_first_party_subdomains():
+    assert login_runner.same_site(
+        "https://api.ponisha.ir/api/v1/auth/login",
+        "https://ponisha.ir",
+    )
+    assert login_runner.same_site("https://ponisha.ir/login", "https://www.ponisha.ir")
+    assert not login_runner.same_site("https://identity-provider.test/login", "https://ponisha.ir")
+    assert not login_runner.same_site("https://ponisha.ir.evil.test/login", "https://ponisha.ir")
+    assert not login_runner.same_site("https://evilponisha.ir/login", "https://ponisha.ir")
+    assert not login_runner.same_site("https://api.ponisha.ir:444/login", "https://ponisha.ir")
+
+
+def test_external_request_guard_allows_first_party_api_but_blocks_external_auth():
+    class Request:
+        resource_type = "fetch"
+        method = "POST"
+
+        def __init__(self, url):
+            self.url = url
+
+        def is_navigation_request(self):
+            return False
+
+    class Route:
+        def __init__(self, url):
+            self.request = Request(url)
+            self.continued = False
+            self.aborted = False
+
+        async def continue_(self):
+            self.continued = True
+
+        async def abort(self):
+            self.aborted = True
+
+    session = LoginSession(site="ponisha", base_url="https://ponisha.ir", path=None)
+    session._monitor_external_auth = True
+    first_party = Route("https://api.ponisha.ir/api/v1/auth/login")
+    external = Route("https://identity-provider.test/oauth/authorize")
+
+    async def go():
+        await session._guard_external_request(first_party)
+        assert first_party.continued is True
+        assert first_party.aborted is False
+        assert session._external_request_blocked is False
+
+        await session._guard_external_request(external)
+        assert external.aborted is True
+        assert session._external_request_blocked is True
+
+    run(go())
+
+
+def test_each_new_input_screen_refreshes_the_user_response_deadline(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(login_runner.time, "monotonic", lambda: now[0])
+    session = LoginSession(
+        site="example",
+        base_url="https://example.test",
+        path=_otp_path(),
+        timeout_s=240.0,
+    )
+    session.deadline = 110.0
+    now[0] = 200.0
+    assert session.expired is True
+
+    outcome = session._need_input()
+    assert outcome.status == "need_input"
+    assert session.deadline == 440.0
+    assert session.expired is False
+
+    now[0] = 350.0
+    session._need_input()
+    assert session.deadline == 590.0

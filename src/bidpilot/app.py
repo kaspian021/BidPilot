@@ -436,10 +436,10 @@ class Application:
         defer_budget is for listing cards whose budget may only be visible on
         the detail page. The strict filter still runs after enrichment.
         """
-        from .filters import without_budget_constraints
+        from .filters import without_detail_constraints
 
         config = (
-            without_budget_constraints(self.config.filters)
+            without_detail_constraints(self.config.filters)
             if defer_budget
             else self.config.filters
         )

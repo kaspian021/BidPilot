@@ -225,8 +225,6 @@ async def test_manual_only_marketplace_rechecks_live_login_before_cookie_fallbac
     assert get_user(store, "777", "credentials.ponisha.method") is None
     assert not any("کوکی نشست" in text for text in api.texts)
 
-
-
 async def test_new_shared_method_route_waits_for_site_adapter_confirmation(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

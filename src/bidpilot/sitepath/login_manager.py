@@ -30,7 +30,6 @@ class LoginPathManager:
     def __init__(self, store: PlaybookStore | None = None) -> None:
         self.store = store or PlaybookStore(Path("data/sitepaths"), suffix=".login", parser=parse_login_path)
 
-
     def _method_store(self, site: str, method_id: str) -> PlaybookStore:
         """Return an isolated version store for exactly one site/method pair."""
         if (

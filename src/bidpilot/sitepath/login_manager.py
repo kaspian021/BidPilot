@@ -39,7 +39,7 @@ class LoginPathManager:
             raise ValueError("invalid login method id")
         return PlaybookStore(
             self.store.root / "methods",
-            suffix=".login",
+            suffix=f".{method_id}.login",
             parser=parse_login_path,
         )
 

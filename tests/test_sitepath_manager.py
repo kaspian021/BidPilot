@@ -108,7 +108,6 @@ def test_learned_candidate_is_not_shared_until_site_confirms_submission(tmp_path
     assert h.learn_calls == 1
 
 
-
 def test_unverified_candidate_is_private_until_owner_confirms_first_bid(tmp_path):
     h = Harness(
         tmp_path,
@@ -136,6 +135,7 @@ def test_unverified_candidate_is_private_until_owner_confirms_first_bid(tmp_path
     assert shared.status is SubmissionStatus.SUBMITTED
     assert h.run_calls == ["#go", "#go", "#go"]
 
+
 def test_dry_run_never_activates_a_shared_bid_path(tmp_path):
     dry = SubmissionResult(status=SubmissionStatus.DRY_RUN, message="dry run")
     h = Harness(tmp_path, [dry], [LearnOutcome(playbook=pb(), reason="learned")])
@@ -159,6 +159,7 @@ def test_structurally_broken_candidate_is_discarded_without_activating(tmp_path)
     assert result.status is SubmissionStatus.FAILED
     assert h.mgr.store.active("s") is None
     assert h.mgr.store.pending_candidate("s") is None
+
 
 def test_no_llm_keeps_original_diagnosis(tmp_path):
     h = Harness(tmp_path, [])

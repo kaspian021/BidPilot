@@ -1454,7 +1454,10 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
     # Fallback to global if per-user not set (old installs)
     if not has_key:
         has_key = bool(store.get("llm.api_key") or store.get(f"llm.keys.{provider}"))
-    marketplace = _current_marketplace(store)
+    from .user_sites import user_sites
+
+    selected_sites = user_sites(store, chat_id)
+    marketplace = selected_sites[0] if selected_sites else _current_marketplace(store)
     if marketplace == "mock":
         creds_ok = True
     else:

@@ -21,6 +21,14 @@ log = logging.getLogger(__name__)
 
 MAX_BAD_ATTEMPTS = 3
 Send = Callable[[str], Awaitable[Any]]
+SendOptions = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+
+@dataclass(frozen=True)
+class _CookieMethodOption:
+    id: str = "cookie_session"
+    label: str = "اتصال با کوکی / نشست موجود"
+    description: str = "استفاده از نشست فعلی حساب؛ اعتبار آن جداگانه بررسی می‌شود"
 
 
 def _user_facing_failure(status: str) -> str:
@@ -61,6 +69,7 @@ class LoginWizard:
     manager: LoginPathManager
     send: Send
     delete_message: Callable[[Any], Awaitable[Any]]
+    send_options: SendOptions | None = None
     send_hourglass: Callable[[], Awaitable[Any]] | None = None
     llm: Any | None = None
     user_agent: str = ""
@@ -169,8 +178,11 @@ class LoginWizard:
                 if 0 <= index < len(self.method_options):
                     selected = self.method_options[index]
             if selected is None:
-                await self.send("⚠️ شمارهٔ روش ورود معتبر نیست؛ یکی از شماره‌های فهرست را بفرست یا /cancel.")
+                await self.send("⚠️ این انتخاب معتبر نیست؛ از دکمه‌های روش ورود استفاده کن یا /cancel.")
                 return None
+            if selected.id == "cookie_session":
+                self.method_options = []
+                return await self._finish(WizardResult("fallback", reason="manual_cookie"))
             catalog_mode = getattr(self.session, "catalog_mode", False)
             if catalog_mode and self.manager.method_state(self.site, selected.id) == "manual_only":
                 await self.send(
@@ -440,6 +452,8 @@ class LoginWizard:
             return await self._finish(WizardResult("paused", reason=fresh.status))
         if outcome.status == "choose_method":
             self.method_options = list(outcome.options)
+            if getattr(self.session, "catalog_mode", False):
+                self.method_options.append(_CookieMethodOption())
             lines = [
                 f"🔐 <b>روش‌های ورود شناسایی‌شده برای «{escape(self.label)}»</b>",
                 "روش‌ها در فهرست سراسری همین سایت ثبت شده‌اند. یکی را انتخاب کن:",
@@ -449,6 +463,7 @@ class LoginWizard:
                 if getattr(self.session, "catalog_mode", False) and self.session.catalog is not None
                 else ""
             )
+            keyboard: list[list[dict[str, str]]] = []
             for index, option in enumerate(self.method_options, 1):
                 description = f" — {escape(option.description)}" if option.description else ""
                 recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
@@ -464,16 +479,23 @@ class LoginWizard:
                     elif method_state == "relearning":
                         availability = " — <i>در حال به‌روزرسانی</i>"
                 lines.append(
-                    f"{index}) <b>{escape(option.label)}</b>{recommended}{description}{availability}"
+                    f"<b>{escape(option.label)}</b>{recommended}{description}{availability}"
                 )
+                keyboard.append([{
+                    "text": ("⭐ " if option.id == recommended_id else "") + str(option.label),
+                    "callback_data": f"login-method:{option.id}",
+                }])
             if recommended_id and self.session.catalog and self.session.catalog.recommendation_reason:
                 lines.append(f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}")
-            lines.append("شمارهٔ روش را بفرست؛ برای لغو /cancel.")
+            lines.append("برای انتخاب، روی دکمهٔ روش موردنظر بزن؛ برای لغو /cancel.")
             lines.append(
                 "پس از انتخاب، جزئیات همان روش تحلیل می‌شود؛ مسیر آن فقط بعد از ورود موفق و تأییدشده "
                 "برای همهٔ کاربران ذخیره خواهد شد."
             )
-            await self.send("\n".join(lines))
+            if self.send_options is not None:
+                await self.send_options("\n".join(lines), {"inline_keyboard": keyboard})
+            else:
+                await self.send("\n".join(lines))
             return None
         if outcome.status == "need_input":
             self.inputs, self.values = outcome.inputs, []

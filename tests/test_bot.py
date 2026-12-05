@@ -168,6 +168,36 @@ async def test_choice_callback_sets_live_mode(tmp_path, monkeypatch):
     assert store.get("runtime.submit_mode") == "live"
 
 
+async def test_login_method_inline_callback_reaches_active_wizard(tmp_path, monkeypatch):
+    service, api, store = make_service(tmp_path, monkeypatch)
+    store.set("telegram.chat_ids", ["777"])
+
+    class FakeWizard:
+        def __init__(self):
+            self.selected = []
+
+        async def on_text(self, value):
+            self.selected.append(value)
+            return None
+
+    wizard = FakeWizard()
+    service._login_wizards["777"] = wizard
+
+    await service.handle_update(
+        {
+            "update_id": 3,
+            "callback_query": {
+                "id": "login-cb",
+                "data": "login-method:password",
+                "message": {"chat": {"id": 777}},
+            },
+        }
+    )
+
+    assert "login-cb" in api.answered
+    assert wizard.selected == ["password"]
+
+
 async def test_mode_question_writes_into_effective_config(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     store.set("telegram.chat_ids", ["777"])

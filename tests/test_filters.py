@@ -145,7 +145,11 @@ def test_pre_enrichment_filter_defers_detail_rules_but_keeps_exclusions():
     # Cards often contain neither a budget nor skills/full description.
     listing_card = make_project("پروژه عمومی")
     assert pre.evaluate(listing_card).allowed
-    assert not ProjectFilter(config, profile_skills=list(PROFILE.stack), profile_role=PROFILE.role).evaluate(listing_card).allowed
+    assert (
+        not ProjectFilter(config, profile_skills=list(PROFILE.stack), profile_role=PROFILE.role)
+        .evaluate(listing_card)
+        .allowed
+    )
 
     # Explicit negative rules are safe to apply before opening the detail page.
     forbidden = make_project("هک اکانت با Flutter")
@@ -155,7 +159,11 @@ def test_pre_enrichment_filter_defers_detail_rules_but_keeps_exclusions():
     enriched = listing_card.model_copy(
         update={"title": "ساخت اپلیکیشن Flutter", "budget": Budget(min=2_000_000), "skills": ["Flutter"]}
     )
-    assert ProjectFilter(config, profile_skills=list(PROFILE.stack), profile_role=PROFILE.role).evaluate(enriched).allowed
+    assert (
+        ProjectFilter(config, profile_skills=list(PROFILE.stack), profile_role=PROFILE.role)
+        .evaluate(enriched)
+        .allowed
+    )
 
 def test_empty_profile_blocks_everything_until_it_is_filled():
     dec = ProjectFilter(FiltersConfig()).evaluate(make_project("ساخت اپ", budget=Budget(min=2_000_000)))

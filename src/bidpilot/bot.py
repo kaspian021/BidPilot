@@ -520,16 +520,14 @@ class BotService:
             active_flow = self._flows.get(chat_key)
             active_question = getattr(active_flow, "current", None) if active_flow is not None else None
             is_secret_flow = getattr(active_question, "kind", "") == "secret"
-            is_login_input = chat_key in self._login_wizards and bool(incoming_text) and not incoming_text.startswith("/")
+            is_login_input = (
+                chat_key in self._login_wizards and bool(incoming_text) and not incoming_text.startswith("/")
+            )
             is_sensitive_input = is_secret_flow or is_login_input
             txt_preview = (
                 "<redacted-user-secret>"
                 if is_sensitive_input
-                else str(
-                    incoming_text
-                    or update.get("callback_query", {}).get("data")
-                    or ""
-                )[:200]
+                else str(incoming_text or update.get("callback_query", {}).get("data") or "")[:200]
             )
             self._log_event(
                 "DEBUG",
@@ -4567,9 +4565,9 @@ class BotService:
 
                 manager = get_login_manager()
                 state = manager.state(site)
-                if state.get("login_state") == "relearning" and str(
-                    state.get("relogin_owner") or ""
-                ) == str(chat_id):
+                if state.get("login_state") == "relearning" and str(state.get("relogin_owner") or "") == str(
+                    chat_id
+                ):
                     # Release the atomic learning lease but keep the pending path for a retry.
                     manager.mark_paused(
                         site,
@@ -4577,7 +4575,9 @@ class BotService:
                         owner_id=chat_id,
                     )
             except Exception as exc:  # noqa: BLE001
-                log.warning("could not release login-learning lease site=%s error_type=%s", site, type(exc).__name__)
+                log.warning(
+                    "could not release login-learning lease site=%s error_type=%s", site, type(exc).__name__
+                )
             await self.send(
                 chat_id,
                 "❌ سایت اطلاعات ورود را نپذیرفت. مشخصات حساب را بررسی کن و بعداً دوباره /market را اجرا کن.",

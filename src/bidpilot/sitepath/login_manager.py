@@ -192,11 +192,28 @@ class LoginPathManager:
             if (route := self.stored_method(site, method.id)) is not None
         }
 
+    def method_state(self, site: str, method_id: str) -> str:
+        """Return this method's shared route status, expiring stale manual-only verdicts."""
+        store = self._method_store(site, method_id)
+        metadata = store.metadata(site)
+        status = str(metadata.get("login_state") or ("ready" if store.active(site) else "unlearned"))
+        if status == "manual_only" and self._manual_only_stale(metadata):
+            store.update_metadata(
+                site,
+                login_state="paused" if store.active(site) else "unlearned",
+                login_state_reason="manual_only_verdict_expired",
+            )
+            return "paused" if store.active(site) else "unlearned"
+        return status
+
     def claim_method_learning(
         self, site: str, method_id: str, *, owner_id: str, reason: str = "method_route_learning"
     ) -> bool:
         """Take an exclusive lease for one method without blocking other methods on the site."""
-        claimed = self._method_store(site, method_id).claim_metadata(
+        if self.method_state(site, method_id) == "manual_only":
+            return False
+        store = self._method_store(site, method_id)
+        claimed = store.claim_metadata(
             site,
             owner_id=owner_id,
             login_state_reason=str(reason)[:160],

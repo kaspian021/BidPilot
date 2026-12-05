@@ -116,11 +116,27 @@ class LoginSession:
         # must not be mistaken for an external identity provider. We only watch
         # for external auth traffic while the user is actually submitting a form.
         self._monitor_external_auth = False
+        #: values typed by the user for the current screen; they may never appear in a URL
+        self._secrets: list[str] = []
+        self._secret_in_url = False
+
+    def _leaks_secret(self, url: str) -> bool:
+        if not self._secrets:
+            return False
+        from urllib.parse import unquote_plus
+
+        haystack = unquote_plus(url)
+        return any(secret in haystack or secret in url for secret in self._secrets)
 
     async def _guard_external_request(self, route: Any) -> None:
         """Block third-party requests; only classify actual navigation/auth traffic."""
         request = route.request
         request_url = str(getattr(request, "url", "") or "")
+        if self._leaks_secret(request_url):
+            # A password or code in a query string would end up in history and server logs.
+            self._secret_in_url = True
+            await route.abort()
+            return
         if not same_site(request_url, self.base_url):
             resource_type = str(getattr(request, "resource_type", ""))
             main_frame_navigation = False
@@ -153,6 +169,12 @@ class LoginSession:
             return
         await route.continue_()
 
+    def _scheme_error(self) -> str:
+        parts = urlsplit(self.base_url)
+        if parts.scheme == "https" or (parts.hostname or "") in {"127.0.0.1", "localhost", "::1"}:
+            return ""
+        return "صفحهٔ ورود روی HTTP ساده است و رمز رمزنگاری نمی‌شود؛ ورود خودکار مجاز نیست."
+
     async def _phase_safety_error(self, phase: Any) -> str:
         """Require a same-origin POST form and ensure every secret field belongs to it."""
         assert self._page is not None
@@ -161,35 +183,44 @@ class LoginSession:
             details = await self._page.locator(phase.submit_selector).first.evaluate(
                 """(submit, selectors) => {
                     const form = submit.form || submit.closest('form');
-                    if (!form) return {error: 'missing_form'};
+                    const found = selectors.map(selector => document.querySelector(selector));
+                    if (!form) {
+                        // JavaScript login without a <form>: allowed only when every field exists;
+                        // the network guard still blocks any request to another site.
+                        return {noForm: true, missing: found.some(el => !el)};
+                    }
+                    const explicitMethod = submit.getAttribute('formmethod') || form.getAttribute('method') || '';
                     const action = submit.getAttribute('formaction') || form.getAttribute('action') || location.href;
-                    const method = (submit.getAttribute('formmethod') || form.getAttribute('method') || 'get').toLowerCase();
                     const target = (submit.getAttribute('formtarget') || form.getAttribute('target') || '').toLowerCase();
-                    const inputsSameForm = selectors.every(selector => {
-                        const input = document.querySelector(selector);
+                    const inputsSameForm = found.every(input => {
                         const owner = input && (input.form || input.closest('form'));
                         return Boolean(input && owner === form);
                     });
                     return {
                         action: new URL(action, location.href).href,
-                        method,
+                        method: explicitMethod.toLowerCase(),
                         target,
                         inputsSameForm
                     };
                 }""",
                 selectors,
             )
-            if not isinstance(details, dict) or details.get("error"):
-                return "دکمهٔ ورود به فرم استاندارد و قابل‌اعتبارسنجی متصل نیست؛ ورود خودکار مجاز نیست."
-            if str(details.get("method") or "").lower() != "post":
-                return "فرم ورود از روش POST امن استفاده نمی‌کند؛ ورود خودکار متوقف شد."
+            if not isinstance(details, dict):
+                return "ساختار فرم ورود قابل‌خواندن نیست؛ ورود خودکار متوقف شد."
+            if details.get("noForm"):
+                # JS-driven login (no <form>): same-site-only routing + the no-secret-in-URL guard apply.
+                return "فیلد ورود در صفحه پیدا نشد." if details.get("missing") else self._scheme_error()
+            # An explicit GET would put the password in the address; an implicit method means the
+            # page handles the submit with JavaScript, which the guards above keep same-site.
+            if str(details.get("method") or "") not in {"", "post"}:
+                return "فرم ورود صراحتاً با روش GET کار می‌کند و رمز در آدرس می‌آید؛ فقط روش POST امن است و ورود خودکار متوقف شد."
             if not same_site(str(details.get("action") or ""), self.base_url):
                 return "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود."
             if str(details.get("target") or "") not in {"", "_self"}:
                 return "فرم ورود در پنجره یا مقصد دیگری باز می‌شود؛ ورود خودکار متوقف شد."
             if not bool(details.get("inputsSameForm")):
                 return "فیلدهای ورود و دکمهٔ ارسال متعلق به یک فرم نیستند؛ ورود خودکار متوقف شد."
-            return ""
+            return self._scheme_error()
         except Exception as exc:  # noqa: BLE001 - unknown form semantics fail closed
             return f"ساختار فرم ورود قابل‌اعتبارسنجی نیست ({type(exc).__name__})؛ ورود خودکار متوقف شد."
 
@@ -362,6 +393,8 @@ class LoginSession:
             safety_error = await self._phase_safety_error(phase)
             if safety_error:
                 return LoginOutcome("unsafe_form", safety_error, path=self.path)
+            self._secrets = [v for v in values if len(v) >= 4]
+            self._secret_in_url = False
             for item, value in zip(phase.inputs, values, strict=True):
                 control = page.locator(item.selector).first
                 await control.wait_for(state="visible", timeout=6_000)
@@ -389,9 +422,17 @@ class LoginSession:
                 "structural", f"فرم ورود مطابق مسیر ذخیره‌شده پیدا نشد ({type(exc).__name__}).", path=self.path
             )
         try:
-            return await self._after_submit()
+            outcome = await self._after_submit()
+            if self._secret_in_url:
+                return LoginOutcome(
+                    "unsafe_form",
+                    "سایت می‌خواست رمز یا کد را در آدرس صفحه بفرستد؛ ربات مانع شد.",
+                    path=self.path,
+                )
+            return outcome
         finally:
             self._monitor_external_auth = False
+            self._secrets = []
 
     async def _logged_in(self, elapsed: float) -> bool:
         """Require positive evidence from the actual post-submit page, not just a redirect."""

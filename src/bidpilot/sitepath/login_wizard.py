@@ -322,10 +322,17 @@ class LoginWizard:
             self.inputs, self.values = outcome.inputs or self.inputs, []
             await self._ask_next()
             return None
+        if outcome.status in {"captcha", "external_auth", "unsafe_form"}:
+            try:
+                from .. import obs
+
+                obs.event("login_blocked", site=self.site, status=outcome.status, detail=str(outcome.message)[:240])
+            except Exception:  # noqa: BLE001
+                pass
         reasons = {
             "captcha": "این سایت کپچا دارد؛ ربات آن را دور نمی‌زند.",
-            "external_auth": "این سایت ورود را به یک دامنه یا سرویس هویت بیرونی می‌سپارد؛ اطلاعات حساب به آن دامنه ارسال نمی‌شود.",
-            "unsafe_form": "مقصد یا روش ارسال فرم ورود از نظر امنیتی قابل‌تأیید نیست؛ رمز و کد را وارد نکن.",
+            "external_auth": f"ورود به دامنه یا سرویس بیرونی وابسته است: {escape(outcome.message)}",
+            "unsafe_form": f"فرم ورود از نظر امنیتی تأیید نشد: {escape(outcome.message)}",
             "structural": "ساختار صفحهٔ ورود تغییر کرده و مسیر دوباره بررسی می‌شود.",
             "transient": f"الان به صفحهٔ ورود دسترسی نداشتم ({escape(outcome.message)}).",
         }

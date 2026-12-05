@@ -4594,7 +4594,10 @@ class BotService:
                 if result.reason in {"captcha", "external_auth", "unsafe_form"}:
                     if method_id and manager.catalog(site) is not None:
                         manager.mark_method_manual_only(
-                            site, method_id, reason=f"manual_auth_required:{result.reason}"
+                            site,
+                            method_id,
+                            reason=f"manual_auth_required:{result.reason}",
+                            owner_id=chat_id,
                         )
                     else:
                         manager.mark_manual_only(
@@ -4622,7 +4625,7 @@ class BotService:
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self._maybe_qualify_referral(chat_id)
-            await self._post_setup(chat_id, site=site)
+            await self._post_setup(chat_id, site=site, login_wizard=wizard)
             return
         # A human-assisted cookie fallback is offered only for this selected site.
         set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
@@ -4635,7 +4638,73 @@ class BotService:
             chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
         )
 
-    async def _post_setup(self, chat_id: str, *, site: str | None = None) -> bool:
+
+    def _release_unverified_login_method(
+        self, login_wizard: Any | None, site: str, chat_id: str, *, reason: str
+    ) -> None:
+        if login_wizard is None or not getattr(login_wizard, "method_lease_claimed", False):
+            return
+        session = getattr(login_wizard, "session", None)
+        method_id = str(getattr(session, "selected_method_id", "") or "")
+        if not method_id:
+            return
+        try:
+            from .sitepath.login_manager import get_login_manager
+
+            get_login_manager().release_method_learning(
+                site,
+                method_id,
+                owner_id=chat_id,
+                reason=reason,
+            )
+            login_wizard.method_lease_claimed = False
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "could not release method learning lease site=%s error_type=%s",
+                site,
+                type(exc).__name__,
+            )
+
+    def _confirm_login_method_route(self, login_wizard: Any | None, site: str, chat_id: str) -> None:
+        """Publish a method route only after the site's own adapter accepts this user's session."""
+        if login_wizard is None:
+            return
+        session = getattr(login_wizard, "session", None)
+        method_id = str(getattr(session, "selected_method_id", "") or "")
+        path = getattr(session, "path", None)
+        if not (
+            getattr(session, "catalog_mode", False)
+            and method_id
+            and path is not None
+        ):
+            return
+        try:
+            from .sitepath.login_manager import get_login_manager
+            from .sitepath.login_runner import LoginOutcome
+
+            get_login_manager().record_method(
+                site,
+                method_id,
+                getattr(session, "selected_version", None),
+                session,
+                LoginOutcome("ok", message="site adapter confirmed session", path=path),
+                owner_id=chat_id,
+            )
+            login_wizard.method_lease_claimed = False
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "could not confirm shared login method site=%s error_type=%s",
+                site,
+                type(exc).__name__,
+            )
+
+    async def _post_setup(
+        self,
+        chat_id: str,
+        *,
+        site: str | None = None,
+        login_wizard: Any | None = None,
+    ) -> bool:
         """Right after setup: prove the login works, then offer «شروع فعالیت».
 
         Only a *successful* test keeps a username/password credential: it is
@@ -4665,6 +4734,9 @@ class BotService:
         # Never let a global credential for another marketplace make this site look ready.
         creds_ready = _site_credentials(site_name, self.store, chat_id=chat_id).ready
         if not creds_ready:
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="user_session_not_ready"
+            )
             await self.send(
                 chat_id,
                 f"🔐 هنوز نشست «{escape(site_label(site_name))}» متصل نیست؛ /market را برای همین سایت کامل کن.",
@@ -4674,6 +4746,9 @@ class BotService:
         check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id, site=site_name)
         await self.send(chat_id, check.message())
         if not check.ok:
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="site_session_test_failed"
+            )
             try:
                 from .credentials import discard_unverified_password
 
@@ -4698,6 +4773,7 @@ class BotService:
             mark_credentials_verified(self.store, check.site, chat_id=chat_id, method=check.method)
         except Exception:  # noqa: BLE001
             pass
+        self._confirm_login_method_route(login_wizard, site_name, chat_id)
         if check.method == "credentials":
             await self.send(
                 chat_id,

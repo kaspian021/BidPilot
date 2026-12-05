@@ -124,9 +124,12 @@ class LoginSession:
 
     @staticmethod
     def _url_location(url: str) -> tuple[str, str]:
+        """Return only a redacted host/path; never include query, fragment or path tokens."""
         try:
             parsed = urlsplit(str(url or ""))
-            return parsed.hostname or "", parsed.path or "/"
+            path = scrub_sensitive(parsed.path or "/")
+            path = re.sub(r"/[A-Za-z0-9._~-]{32,}(?=/|$)", "/<redacted>", path)
+            return parsed.hostname or "", path
         except ValueError:
             return "", ""
 

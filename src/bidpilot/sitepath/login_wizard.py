@@ -16,7 +16,6 @@ from typing import Any
 from .login_manager import LoginPathManager
 from .login_runner import LoginOutcome, LoginSession
 from .login_schema import LoginInput, LoginMethodOption
-from .login_catalog import LoginMethodSummary
 
 log = logging.getLogger(__name__)
 

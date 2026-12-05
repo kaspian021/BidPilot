@@ -4550,6 +4550,22 @@ class BotService:
             # The wizard already sent the short user-facing paused notice.
             return
         if result.status != "ok" and result.reason == "bad_login":
+            try:
+                from .sitepath.login_manager import get_login_manager
+
+                manager = get_login_manager()
+                state = manager.state(site)
+                if state.get("login_state") == "relearning" and str(
+                    state.get("relogin_owner") or ""
+                ) == str(chat_id):
+                    # Release the atomic learning lease but keep the pending path for a retry.
+                    manager.mark_paused(
+                        site,
+                        reason="bad_login_attempts_exhausted",
+                        owner_id=chat_id,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not release login-learning lease site=%s error_type=%s", site, type(exc).__name__)
             await self.send(
                 chat_id,
                 "❌ سایت اطلاعات ورود را نپذیرفت. مشخصات حساب را بررسی کن و بعداً دوباره /market را اجرا کن.",

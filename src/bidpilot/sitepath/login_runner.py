@@ -41,9 +41,7 @@ _AUTH_REJECTION_PATTERNS = (
 
 def _is_explicit_auth_rejection(notice: str) -> bool:
     """Only treat an unambiguous credential/code rejection as bad_login."""
-    folded = " ".join(
-        str(notice or "").casefold().replace("ي", "ی").replace("ك", "ک").split()
-    )
+    folded = " ".join(str(notice or "").casefold().replace("ي", "ی").replace("ك", "ک").split())
     return any(re.search(pattern, folded, re.IGNORECASE) for pattern in _AUTH_REJECTION_PATTERNS)
 
 

@@ -214,7 +214,7 @@ _PAGE_PROMPT = f"""Analyse this marketplace's login page. Identify EVERY distinc
 Use only controls and labels that appear in the snapshot. Never invent fields, selectors, URLs, steps or alternative methods.
 Descriptions and user_note must explain only the observed steps and requested fields. Do not claim encryption, HTTPS security, MFA strength, privacy or storage guarantees; those are explained separately by the bot.
 Recognize the exact site-specific requirements: username, email, phone, password, SMS code, email code, or other visible field.
-Do NOT choose one method on behalf of the user. Return each safe available method as a separate option with a concise Persian label and explanation.
+Do NOT choose one method on behalf of the user. Return each safe available method as a separate option with a concise Persian label and explanation, but return NO MORE THAN FOUR methods. Every method must contain at least one phase, and every phase must contain at least one real visible input plus a submit control. If a candidate method cannot be fully described from the snapshot, omit that method rather than returning empty inputs.
 Do NOT propose bypassing CAPTCHA, MFA, rate limits, OAuth provider security, or other access controls. If a method requires a third-party identity provider or CAPTCHA, describe it as unsupported/manual rather than automating it.
 Answer with one JSON object:
 {{
@@ -558,6 +558,20 @@ async def describe_login_page(
         try:
             answer.setdefault("login_path", urlsplit(str(page.url)).path or "/login")
             methods = answer.get("methods")
+            if isinstance(methods, list) and len(methods) > 4:
+                # LoginPath intentionally caps independently selectable methods.
+                # Keep the first four model-ranked candidates instead of discarding
+                # an otherwise usable login path because the model over-enumerated.
+                obs.event(
+                    "login_learn_methods_capped",
+                    logging.WARNING,
+                    site=site,
+                    attempt=attempt,
+                    returned_count=len(methods),
+                    accepted_count=4,
+                )
+                answer["methods"] = methods[:4]
+                methods = answer["methods"]
             if isinstance(methods, list) and methods:
                 first = methods[0]
                 if isinstance(first, dict):
@@ -634,7 +648,12 @@ async def describe_login_page(
                 error_type=type(exc).__name__,
                 reason=scrub_sensitive(str(exc))[:180],
             )
-            feedback = f"Your previous answer was rejected: {str(exc)[:200]}. Fix it using only the snapshot."
+            feedback = (
+                f"Your previous answer was rejected: {str(exc)[:200]}. Fix it using only the snapshot. "
+                "Return at most four methods. Each method must have at least one phase; each phase "
+                "must contain at least one input with kind identifier, password, otp, or extra, "
+                "and a visible submit_selector. Never return an empty inputs list."
+            )
     out.reason = "not_understood"
     obs.event(
         "login_learn_failed",

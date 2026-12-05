@@ -4644,7 +4644,6 @@ class BotService:
             chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
         )
 
-
     def _release_unverified_login_method(
         self, login_wizard: Any | None, site: str, chat_id: str, *, reason: str
     ) -> None:

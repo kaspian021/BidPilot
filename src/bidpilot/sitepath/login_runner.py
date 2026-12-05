@@ -183,13 +183,22 @@ class LoginSession:
         try:
             selectors = [item.selector for item in phase.inputs]
             details = await self._page.locator(phase.submit_selector).first.evaluate(
-                """(submit, selectors) => {
+                """(submit, payload) => {
+                    const selectors = payload.selectors || [];
+                    const submitUnique = document.querySelectorAll(payload.submitSelector).length === 1;
+                    const matches = selectors.map(selector => Array.from(document.querySelectorAll(selector)));
+                    const selectorsUnique = matches.every(elements => elements.length === 1);
+                    const found = matches.map(elements => elements.length === 1 ? elements[0] : null);
                     const form = submit.form || submit.closest('form');
-                    const found = selectors.map(selector => document.querySelector(selector));
                     if (!form) {
                         // JavaScript login without a <form>: allowed only when every field exists;
                         // the network guard still blocks any request to another site.
-                        return {noForm: true, missing: found.some(el => !el)};
+                        return {
+                            noForm: true,
+                            missing: found.some(el => !el),
+                            submitUnique,
+                            selectorsUnique
+                        };
                     }
                     const explicitMethod = submit.getAttribute('formmethod') || form.getAttribute('method') || '';
                     const action = submit.getAttribute('formaction') || form.getAttribute('action') || location.href;
@@ -202,13 +211,17 @@ class LoginSession:
                         action: new URL(action, location.href).href,
                         method: explicitMethod.toLowerCase(),
                         target,
-                        inputsSameForm
+                        inputsSameForm,
+                        submitUnique,
+                        selectorsUnique
                     };
                 }""",
-                selectors,
+                {"selectors": selectors, "submitSelector": phase.submit_selector},
             )
             if not isinstance(details, dict):
                 return "structural", "ساختار فرم ورود قابل‌خواندن نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود."
+            if details.get("submitUnique") is False or details.get("selectorsUnique") is False:
+                return "structural", "انتخابگر فیلد یا دکمهٔ ورود یکتا نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود."
             if details.get("noForm"):
                 # JavaScript-driven login (no <form>): same-site-only routing + the no-secret-in-URL guard apply.
                 if details.get("missing"):

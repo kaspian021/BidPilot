@@ -128,6 +128,31 @@ def test_readiness_and_status(tmp_path):
     assert "Groq" in onboarding.status_text(store)
 
 
+
+def test_missing_steps_uses_the_requesting_users_marketplace_session(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    store = make_store(tmp_path)
+    store.update(
+        {
+            "telegram.bot_token": "1:x",
+            "telegram.chat_ids": ["42"],
+            "llm.provider": "groq",
+            "llm.api_key": "k",
+        }
+    )
+    calls = []
+
+    def per_user_credentials(site, _store, *, chat_id=None):
+        calls.append((site, str(chat_id) if chat_id is not None else None))
+        return SimpleNamespace(ready=True)
+
+    monkeypatch.setattr("bidpilot.credentials.site_credentials", per_user_credentials)
+    missing = onboarding.missing_steps(store, chat_id="42", include_recommended=False)
+    assert "حساب سایت فریلنسری (اتصال نشست و تأیید مسیر ورود)" not in missing
+    assert calls == [("parscoders", "42")]
+
+
 def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     answers = iter(

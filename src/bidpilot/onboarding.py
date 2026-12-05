@@ -1428,7 +1428,7 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
     else:
         from .credentials import site_credentials
 
-        creds_ok = site_credentials(marketplace, store).ready
+        creds_ok = site_credentials(marketplace, store, chat_id=chat_id).ready
     # Per-user profile name
     full_name = get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
     return {
@@ -1468,11 +1468,12 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
 def missing_steps(
     store: SettingsStore,
     *,
+    chat_id: str | int | None = None,
     include_recommended: bool = True,
     include_credentials: bool = True,
 ) -> list[str]:
-    """What is still missing. LLM and account connection can be separate setup stages."""
-    state = readiness(store)
+    """What is still missing, using the requesting user's account when available."""
+    state = user_readiness(store, chat_id) if chat_id is not None else readiness(store)
     missing: list[str] = []
     if not state["telegram"]:
         missing.append("اتصال تلگرام (توکن ربات + chat_id)")

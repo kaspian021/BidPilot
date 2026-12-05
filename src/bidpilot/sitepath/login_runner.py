@@ -1040,9 +1040,19 @@ class LoginSession:
             phase, more, reason = await ll.describe_next_phase(page, self.llm, site=self.site)
             if phase is None:
                 if reason.startswith("blocked:rejected"):
+                    # The model's interpretation is not evidence that credentials were
+                    # rejected. Explicit rejection notices were already checked above.
+                    # Without a matching visible notice, keep the result unconfirmed.
+                    obs.event(
+                        "login_next_phase_rejection_unverified",
+                        logging.WARNING,
+                        site=self.site,
+                        phase=self.phase,
+                        reason_code="model_claim_without_visible_auth_notice",
+                    )
                     return LoginOutcome(
-                        "bad_login",
-                        "سایت صریحاً اعلام کرد اطلاعات واردشده پذیرفته نشده است.",
+                        "transient",
+                        "سایت نتیجهٔ ورود را تأیید نکرد؛ اطلاعات واردشده لزوماً اشتباه نیست.",
                         path=self.path,
                     )
                 if reason.startswith("blocked:"):

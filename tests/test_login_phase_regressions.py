@@ -380,7 +380,7 @@ def test_unknown_blocked_reason_is_structural_not_bad_login(monkeypatch):
     run(go())
 
 
-def test_explicit_rejected_reason_remains_bad_login(monkeypatch):
+def test_model_claimed_rejection_without_visible_notice_is_transient(monkeypatch, caplog):
     async def rejected(_page, _llm, *, site=""):
         return None, False, "blocked:rejected"
 
@@ -396,9 +396,10 @@ def test_explicit_rejected_reason_remains_bad_login(monkeypatch):
     async def go():
         outcome = await session._next_screen(elapsed=2.0)
         assert outcome is not None
-        assert outcome.status == "bad_login"
+        assert outcome.status == "transient"
 
     run(go())
+    assert "LOGIN_NEXT_PHASE_REJECTION_UNVERIFIED" in caplog.text
 
 
 def test_html_form_without_explicit_method_is_allowed_only_with_native_get_guard():

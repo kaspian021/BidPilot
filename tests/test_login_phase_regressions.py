@@ -270,3 +270,27 @@ def test_explicit_rejected_reason_remains_bad_login(monkeypatch):
         assert outcome.status == "bad_login"
 
     run(go())
+
+
+def test_html_form_without_explicit_method_is_blocked_as_default_get():
+    phase = LoginPhase(
+        inputs=[{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
+        submit_selector="#continue",
+    )
+    session = LoginSession(site="example", base_url="https://example.test", path=None)
+    session._page = _Page(
+        details={
+            "action": "https://example.test/login",
+            "method": "",
+            "target": "_self",
+            "inputsSameForm": True,
+        }
+    )
+
+    async def go():
+        status, message = await session._phase_safety_check(phase)
+        assert status == "unsafe_form"
+        assert "POST" in message
+        assert "GET" in message
+
+    run(go())

@@ -866,6 +866,30 @@ class BotService:
             )
         except Exception:
             pass
+        # Cancellation has priority over onboarding and active conversations so
+        # /cancel closes the selected-site login wizard and any stale setup flow once.
+        if command.lower() == "/cancel":
+            login_cancelled = await self._cancel_login_wizard(chat_id)
+            flow_cancelled = self._flows.pop(chat_id, None) is not None
+            try:
+                self._log_event(
+                    "INFO",
+                    "conversation",
+                    "user cancelled active flow",
+                    chat_id=str(chat_id),
+                    login_wizard=login_cancelled,
+                    onboarding_flow=flow_cancelled,
+                )
+            except Exception:
+                pass
+            if login_cancelled:
+                await self.send(chat_id, "ورود لغو شد. هر وقت خواستی دوباره /market.")
+            elif flow_cancelled:
+                await self.send(chat_id, "لغو شد. هر وقت خواستی /setup یا /help.")
+            else:
+                await self.send(chat_id, "چیزی در جریان نیست. /help")
+            return
+
         # ── Gate: block all ops until LLM verified (Step 1) ──
         try:
             if is_onboarding_blocked(self.store, chat_id):
@@ -1016,13 +1040,6 @@ class BotService:
                 await self.send(chat_id, "⛔ فقط ادمین.")
                 return
             await self._handle_broadcast(chat_id, rest)
-        elif command == "/cancel":
-            if await self._cancel_login_wizard(chat_id):
-                await self.send(chat_id, "ورود لغو شد. هر وقت خواستی دوباره /market.")
-            elif self._flows.pop(chat_id, None):
-                await self.send(chat_id, "لغو شد. هر وقت خواستی /setup یا /help.")
-            else:
-                await self.send(chat_id, "چیزی در جریان نیست. /help")
         else:
             await self.send(chat_id, "این دستور را نمی‌شناسم.\n\n" + HELP_TEXT)
 

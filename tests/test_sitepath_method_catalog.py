@@ -150,7 +150,7 @@ def test_broken_method_does_not_pause_another_verified_method(tmp_path):
             login_path="/login",
             methods=[
                 LoginMethodSummary(id="password", label="ورود با رمز"),
-                LoginMethodSummary(id="sms", label="ورود با پیامک"),
+                LoginMethodSummary(id="sms", label="ورود با پیامک", trigger_selector="#sms-tab"),
             ],
             recommended_method_id="password",
         ),

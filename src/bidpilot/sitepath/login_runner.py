@@ -177,19 +177,33 @@ class LoginSession:
             return ""
         return "صفحهٔ ورود روی HTTP ساده است و رمز رمزنگاری نمی‌شود؛ ورود خودکار مجاز نیست."
 
-    async def _phase_safety_error(self, phase: Any) -> str:
-        """Require a same-origin POST form and ensure every secret field belongs to it."""
+    async def _phase_safety_check(self, phase: Any) -> tuple[str, str]:
+        """Return (status, message); structural ambiguity is blocked but can be relearned."""
         assert self._page is not None
         try:
             selectors = [item.selector for item in phase.inputs]
             details = await self._page.locator(phase.submit_selector).first.evaluate(
-                """(submit, selectors) => {
+                """(submit, payload) => {
+                    const selectors = payload.selectors || [];
+                    const preClickSelectors = payload.preClickSelectors || [];
+                    const submitUnique = document.querySelectorAll(payload.submitSelector).length === 1;
+                    const matches = selectors.map(selector => Array.from(document.querySelectorAll(selector)));
+                    const selectorsUnique = matches.every(elements => elements.length === 1);
+                    const preClicksUnique = preClickSelectors.every(
+                        selector => document.querySelectorAll(selector).length === 1
+                    );
+                    const found = matches.map(elements => elements.length === 1 ? elements[0] : null);
                     const form = submit.form || submit.closest('form');
-                    const found = selectors.map(selector => document.querySelector(selector));
                     if (!form) {
                         // JavaScript login without a <form>: allowed only when every field exists;
                         // the network guard still blocks any request to another site.
-                        return {noForm: true, missing: found.some(el => !el)};
+                        return {
+                            noForm: true,
+                            missing: found.some(el => !el),
+                            submitUnique,
+                            selectorsUnique,
+                            preClicksUnique
+                        };
                     }
                     const explicitMethod = submit.getAttribute('formmethod') || form.getAttribute('method') || '';
                     const action = submit.getAttribute('formaction') || form.getAttribute('action') || location.href;
@@ -202,29 +216,76 @@ class LoginSession:
                         action: new URL(action, location.href).href,
                         method: explicitMethod.toLowerCase(),
                         target,
-                        inputsSameForm
+                        inputsSameForm,
+                        submitUnique,
+                        selectorsUnique,
+                        preClicksUnique
                     };
                 }""",
-                selectors,
+                {
+                    "selectors": selectors,
+                    "submitSelector": phase.submit_selector,
+                    "preClickSelectors": phase.pre_clicks,
+                },
             )
             if not isinstance(details, dict):
-                return "ساختار فرم ورود قابل‌خواندن نیست؛ ورود خودکار متوقف شد."
+                return (
+                    "structural",
+                    "ساختار فرم ورود قابل‌خواندن نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
+                )
+            if (
+                details.get("submitUnique") is False
+                or details.get("selectorsUnique") is False
+                or details.get("preClicksUnique") is False
+            ):
+                return (
+                    "structural",
+                    "انتخابگر فیلد یا دکمهٔ ورود یکتا نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
+                )
             if details.get("noForm"):
-                # JS-driven login (no <form>): same-site-only routing + the no-secret-in-URL guard apply.
-                return "فیلد ورود در صفحه پیدا نشد." if details.get("missing") else self._scheme_error()
-            # An explicit GET would put the password in the address; an implicit method means the
-            # page handles the submit with JavaScript, which the guards above keep same-site.
-            if str(details.get("method") or "") not in {"", "post"}:
-                return "فرم ورود صراحتاً با روش GET کار می‌کند و رمز در آدرس می‌آید؛ فقط روش POST امن است و ورود خودکار متوقف شد."
+                # JavaScript-driven login (no <form>): same-site-only routing + the no-secret-in-URL guard apply.
+                if details.get("missing"):
+                    return (
+                        "structural",
+                        "یکی از فیلدهای ورود در صفحه پیدا نشد؛ مسیر باید دوباره تحلیل شود.",
+                    )
+                scheme_error = self._scheme_error()
+                return ("unsafe_form", scheme_error) if scheme_error else ("", "")
+            # HTML forms default to GET when the method is omitted. Never infer that
+            # JavaScript will prevent native submission; require an explicit POST form.
+            if str(details.get("method") or "").strip() != "post":
+                return (
+                    "unsafe_form",
+                    "فرم ورود با روش POST صریح تنظیم نشده است (روش پیش‌فرض فرم GET است)؛ "
+                    "ورود خودکار متوقف شد.",
+                )
             if not same_site(str(details.get("action") or ""), self.base_url):
-                return "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود."
+                return (
+                    "unsafe_form",
+                    "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود.",
+                )
             if str(details.get("target") or "") not in {"", "_self"}:
-                return "فرم ورود در پنجره یا مقصد دیگری باز می‌شود؛ ورود خودکار متوقف شد."
+                return (
+                    "unsafe_form",
+                    "فرم ورود در پنجره یا مقصد دیگری باز می‌شود؛ ورود خودکار متوقف شد.",
+                )
             if not bool(details.get("inputsSameForm")):
-                return "فیلدهای ورود و دکمهٔ ارسال متعلق به یک فرم نیستند؛ ورود خودکار متوقف شد."
-            return self._scheme_error()
+                return (
+                    "structural",
+                    "فیلدهای ورود و دکمهٔ ارسال متعلق به یک فرم نیستند؛ "
+                    "ارسال مسدود شد و مسیر باید دوباره تحلیل شود.",
+                )
+            scheme_error = self._scheme_error()
+            return ("unsafe_form", scheme_error) if scheme_error else ("", "")
         except Exception as exc:  # noqa: BLE001 - unknown form semantics fail closed
-            return f"ساختار فرم ورود قابل‌اعتبارسنجی نیست ({type(exc).__name__})؛ ورود خودکار متوقف شد."
+            return (
+                "structural",
+                f"ساختار فرم ورود قابل‌اعتبارسنجی نیست ({type(exc).__name__})؛ ارسال متوقف شد.",
+            )
+
+    async def _phase_safety_error(self, phase: Any) -> str:
+        """Backward-compatible message-only wrapper used by callers and focused tests."""
+        return (await self._phase_safety_check(phase))[1]
 
     # ------------------------------------------------------------------ life
     @property
@@ -336,7 +397,7 @@ class LoginSession:
                 ]
                 try:
                     missing = [
-                        selector for selector in selectors if await self._page.locator(selector).count() == 0
+                        selector for selector in selectors if await self._page.locator(selector).count() != 1
                     ]
                 except Exception as exc:  # noqa: BLE001
                     obs.event(
@@ -398,16 +459,16 @@ class LoginSession:
                 else [self.path.phases[0]]
             )
             for phase in phases_to_check:
-                safety_error = await self._phase_safety_error(phase)
+                safety_status, safety_error = await self._phase_safety_check(phase)
                 if safety_error:
                     obs.event(
                         "login_open_blocked",
                         logging.WARNING,
                         site=self.site,
-                        reason="unsafe_form",
+                        reason=safety_status,
                         detail=scrub_sensitive(safety_error)[:160],
                     )
-                    return LoginOutcome("unsafe_form", safety_error, path=self.path)
+                    return LoginOutcome(safety_status, safety_error, path=self.path)
             if self.path.methods:
                 if len(self.path.methods) == 1:
                     return self.select_method(self.path.methods[0].id)
@@ -484,16 +545,16 @@ class LoginSession:
                 received=len(values),
             )
             return LoginOutcome("failed", "تعداد مقدارها با فرم ورود نمی‌خواند.")
-        safety_error = await self._phase_safety_error(phase)
+        safety_status, safety_error = await self._phase_safety_check(phase)
         if safety_error:
             obs.event(
                 "login_submit_blocked",
                 logging.WARNING,
                 site=self.site,
-                reason="unsafe_form",
+                reason=safety_status,
                 detail=scrub_sensitive(safety_error)[:160],
             )
-            return LoginOutcome("unsafe_form", safety_error, path=self.path)
+            return LoginOutcome(safety_status, safety_error, path=self.path)
         try:
             for selector in phase.pre_clicks:
                 await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
@@ -513,16 +574,16 @@ class LoginSession:
                         path=self.path,
                     )
             # A tab or method switch may replace the form after the first check.
-            safety_error = await self._phase_safety_error(phase)
+            safety_status, safety_error = await self._phase_safety_check(phase)
             if safety_error:
                 obs.event(
                     "login_submit_blocked",
                     logging.WARNING,
                     site=self.site,
-                    reason="unsafe_form_after_method_switch",
+                    reason=f"{safety_status}_after_method_switch",
                     detail=scrub_sensitive(safety_error)[:160],
                 )
-                return LoginOutcome("unsafe_form", safety_error, path=self.path)
+                return LoginOutcome(safety_status, safety_error, path=self.path)
             self._secrets = [v for v in values if len(v) >= 4]
             self._secret_in_url = False
             for item, value in zip(phase.inputs, values, strict=True):
@@ -532,16 +593,16 @@ class LoginSession:
                 # they contain only digits; never apply bid-amount formatting here.
                 await bs._human_fill_input(page, control, "text", value)
             # Re-check the form after all values are filled but before any submit event.
-            safety_error = await self._phase_safety_error(phase)
+            safety_status, safety_error = await self._phase_safety_check(phase)
             if safety_error:
                 obs.event(
                     "login_submit_blocked",
                     logging.WARNING,
                     site=self.site,
-                    reason="unsafe_form_after_fill",
+                    reason=f"{safety_status}_after_fill",
                     detail=scrub_sensitive(safety_error)[:160],
                 )
-                return LoginOutcome("unsafe_form", safety_error, path=self.path)
+                return LoginOutcome(safety_status, safety_error, path=self.path)
             if self._external_request_blocked or not same_site(str(page.url), self.base_url):
                 obs.event(
                     "login_submit_blocked",
@@ -676,12 +737,15 @@ class LoginSession:
                 return LoginOutcome("captcha", "سایت بعد از ارسال کپچا نشان داد.", path=self.path)
             if await self._logged_in(elapsed):
                 return await self._success()
-            nxt = await self._next_screen(elapsed)
-            if nxt is not None:
-                return nxt
+            # A concrete site error is stronger evidence than a speculative next-screen
+            # analysis. Do not spend another LLM call trying to discover an OTP screen
+            # when the page already says that the submitted value was rejected.
             notices = [n for n in await bs._visible_notices(page) if any(w in n for w in _ERROR_WORDS)]
             if notices and elapsed > 2.0:
                 return LoginOutcome("bad_login", notices[0][:200], path=self.path)
+            nxt = await self._next_screen(elapsed)
+            if nxt is not None:
+                return nxt
         return LoginOutcome("bad_login", "سایت بعد از ارسال، وارد‌شدن را تأیید نکرد.", path=self.path)
 
     async def _next_screen(self, elapsed: float) -> LoginOutcome | None:
@@ -696,21 +760,50 @@ class LoginSession:
             except Exception:  # noqa: BLE001
                 return None
             return None
-        if self.path.expects_more and self.llm is not None and elapsed > 1.5 and len(self.path.phases) < 3:
+        if self.path.expects_more and elapsed > 1.5:
+            if len(self.path.phases) >= 3:
+                return LoginOutcome(
+                    "structural",
+                    "مسیر ورود بیش از سقف سه مرحلهٔ پشتیبانی‌شده ادامه دارد؛ مسیر باید دوباره تحلیل شود.",
+                    path=self.path,
+                )
+            if self.llm is None:
+                return LoginOutcome(
+                    "transient",
+                    "سرویس تحلیل مرحلهٔ بعدی در دسترس نیست؛ وضعیت ورود قطعی نیست.",
+                    path=self.path,
+                )
             phase, more, reason = await ll.describe_next_phase(page, self.llm, site=self.site)
             if phase is None:
-                return (
-                    None
-                    if reason.startswith("not_understood")
-                    else LoginOutcome(
+                if reason.startswith("blocked:rejected"):
+                    return LoginOutcome(
                         "bad_login",
-                        "سایت مرحلهٔ بعدی را نشان نداد؛ شاید مقدار واردشده درست نبود.",
+                        "سایت صریحاً اعلام کرد اطلاعات واردشده پذیرفته نشده است.",
                         path=self.path,
                     )
+                if reason.startswith("blocked:"):
+                    return LoginOutcome(
+                        "structural",
+                        "پس از ارسال، مرحلهٔ ورود بعدی به‌صورت ایمن قابل‌شناسایی نبود؛ مسیر باید دوباره تحلیل شود.",
+                        path=self.path,
+                    )
+                if reason.startswith("llm_error:"):
+                    return LoginOutcome(
+                        "transient",
+                        "تحلیل مرحلهٔ بعدی موقتاً در دسترس نبود؛ وضعیت ورود قطعی نیست.",
+                        path=self.path,
+                    )
+                # The path explicitly expected another phase, but two bounded attempts
+                # could not identify it from unique, observed selectors. Treat this as
+                # route drift: never ask the user to retry stale inputs on the old screen.
+                return LoginOutcome(
+                    "structural",
+                    "مرحلهٔ بعدی ورود از روی کنترل‌های قابل‌مشاهده قابل‌شناسایی نبود؛ مسیر باید دوباره تحلیل شود.",
+                    path=self.path,
                 )
-            safety_error = await self._phase_safety_error(phase)
+            safety_status, safety_error = await self._phase_safety_check(phase)
             if safety_error:
-                return LoginOutcome("unsafe_form", safety_error, path=self.path)
+                return LoginOutcome(safety_status, safety_error, path=self.path)
             self.path = self.path.model_copy(
                 update={"phases": [*self.path.phases, phase], "expects_more": more}
             )

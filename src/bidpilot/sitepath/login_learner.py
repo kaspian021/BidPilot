@@ -39,6 +39,42 @@ _SNAPSHOT_JS = """
 () => {
   const vis = (el) => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const forms = Array.from(document.forms);
+  const selectorFor = (el) => {
+    const unique = (selector) => {
+      try { return document.querySelectorAll(selector).length === 1; } catch (_) { return false; }
+    };
+    const id = el.getAttribute('id') || '';
+    if (id) {
+      const candidate = '#' + CSS.escape(id);
+      if (unique(candidate)) return candidate;
+    }
+    const name = el.getAttribute('name') || '';
+    if (name) {
+      const escaped = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\a ');
+      const candidate = el.tagName.toLowerCase() + '[name="' + escaped + '"]';
+      if (unique(candidate)) return candidate;
+    }
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1) {
+      let part = node.tagName.toLowerCase();
+      const nodeId = node.getAttribute('id') || '';
+      if (nodeId) {
+        const candidate = '#' + CSS.escape(nodeId);
+        if (unique(candidate)) { parts.unshift(candidate); break; }
+      }
+      const parent = node.parentElement;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter(child => child.tagName === node.tagName);
+        if (siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')';
+      }
+      parts.unshift(part);
+      node = parent;
+    }
+    const candidate = parts.join(' > ');
+    return unique(candidate) && document.querySelector(candidate) === el ? candidate : '';
+  };
   const out = [];
   for (const el of document.querySelectorAll('input,textarea,select,button,a,[role=tab],[role=button],label,form')) {
     const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
@@ -52,6 +88,13 @@ _SNAPSHOT_JS = """
     if (cls) item.c = cls.slice(0, 50);
     if (tag === 'label' || tag === 'button' || tag === 'a' || el.getAttribute('role')) {
       const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim(); if (txt) item.x = txt.slice(0, 50);
+    }
+    if (tag === 'form') {
+      item.f = forms.indexOf(el);
+    } else if (['input', 'textarea', 'select', 'button', 'a'].includes(tag) || el.getAttribute('role')) {
+      const form = el.form || el.closest('form');
+      item.f = form ? forms.indexOf(form) : -1;
+      item.s = selectorFor(el);
     }
     out.push(item);
     if (out.length >= 60) break;
@@ -70,7 +113,8 @@ _FIELDS_DOC = """Each input: {"kind":"identifier|password|otp|extra","label":"<P
 - identifier = username / email / phone number; password = the password; otp = a one-time code (SMS/email);
   extra = anything else the user must type.
 - label must be natural Persian shown to the user (e.g. «شماره موبایل», «نام کاربری یا ایمیل», «رمز عبور», «کد پیامکی»).
-- Selectors: plain CSS (#id, [name=..], .class, tag), prefer ids/name attributes. Never invent selectors."""
+- Every visible interactive control includes an "s" field: this is the exact, locally generated CSS selector for that element. Only non-empty "s" values are selectable. Use ONLY an exact "s" value from the snapshot; never construct or guess a selector.
+- Every interactive control includes "f": its owning form index, or -1 when it is not inside a form. For a normal HTML form, every input and the submit control MUST have the same non-negative "f". A JavaScript login without a form may use controls whose "f" is -1."""
 
 _PAGE_PROMPT = f"""Analyse this marketplace's login page. Identify EVERY distinct login method visibly offered by the site.
 {_FIELDS_DOC}
@@ -113,8 +157,14 @@ The top-level phases must match the first method and are retained for compatibil
 _NEXT_PHASE_PROMPT = f"""The robot just submitted the previous login screen and the site now shows the next screen.
 Describe ONLY this next screen (usually: a verification code the user receives).
 {_FIELDS_DOC}
-Answer: {{"phase":{{"pre_clicks":[],"inputs":[...],"submit_selector":"<css>"}},"expects_more":false}}
-If the page now shows an error (wrong number/password) or no further input, answer {{"blocked":"<short reason>"}}."""
+Choose input and submit controls from the visible snapshot only. Their exact selector is the "s" field; copy it character-for-character.
+For an HTML form, choose inputs and the submit control with the same non-negative "f" form index. Do not mix controls from separate forms.
+For a JavaScript-driven screen without a form, all chosen controls may have "f": -1.
+Answer: {{"phase":{{"pre_clicks":[],"inputs":[...],"submit_selector":"<exact s value>"}},"expects_more":false}}
+If a visible site notice explicitly rejects the submitted identifier/code, answer {{"blocked":"rejected"}}.
+If there is no further input and no explicit rejection notice, answer {{"blocked":"no_next_phase"}}.
+If the next step cannot be identified safely from the visible controls, answer {{"blocked":"unrecognized"}}.
+Never use "rejected" unless the page visibly says the submitted value was rejected. Never invent selectors, field names, steps, or URLs."""
 
 
 @dataclass
@@ -154,6 +204,8 @@ async def snapshot(page: Any, site: str = "") -> str:
         forms=sum(1 for item in items if item.get("t") == "form"),
         inputs=sum(1 for item in items if item.get("t") in {"input", "textarea", "select"}),
         buttons=sum(1 for item in items if item.get("t") in {"button", "a"}),
+        selector_candidates=sum(1 for item in items if item.get("s")),
+        controls_without_form=sum(1 for item in items if "f" in item and item.get("f") == -1),
         snapshot_chars=len(result),
     )
     return result
@@ -190,7 +242,7 @@ async def _ask(llm: Any, prompt: str, page: Any, *, site: str = "") -> dict[str,
 async def _selectors_exist(page: Any, selectors: list[str]) -> str:
     for selector in selectors:
         try:
-            if not await page.locator(selector).count():
+            if await page.locator(selector).count() != 1:
                 return selector
         except Exception:  # noqa: BLE001
             return selector
@@ -292,7 +344,9 @@ async def describe_login_page(
                     if path.methods:
                         valid_methods.append(path.methods[index])
                 elif not path.methods:
-                    raise ValueError(f"selector {missing!r} matches nothing on the page")
+                    raise ValueError(
+                        f"selector {missing!r} does not match exactly one visible control on the page"
+                    )
             if path.methods:
                 if not valid_methods:
                     raise ValueError("no login method has controls that match the page")
@@ -344,9 +398,11 @@ async def describe_login_page(
 
 async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[LoginPhase | None, bool, str]:
     """(phase, expects_more, reason) for the screen the site shows after the previous submit."""
+    feedback = ""
     for attempt in (1, 2):
         try:
-            answer = await _ask(llm, _NEXT_PHASE_PROMPT, page, site=site)
+            prompt = f"{_NEXT_PHASE_PROMPT}\n{feedback}".rstrip()
+            answer = await _ask(llm, prompt, page, site=site)
         except Exception as exc:  # noqa: BLE001
             obs.event(
                 "login_next_phase_failed",
@@ -359,11 +415,28 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
             return None, False, f"llm_error:{type(exc).__name__}"
         if not answer:
             obs.event("login_next_phase_invalid_response", logging.WARNING, site=site, attempt=attempt)
+            feedback = (
+                "Your previous response was not a valid JSON object. Return one JSON object only, "
+                "using the exact selectors shown in the snapshot's s fields."
+            )
             continue
-        if answer.get("blocked") or not isinstance(answer.get("phase"), dict):
-            reason = f"blocked:{str(answer.get('blocked', 'no phase'))[:120]}"
-            obs.event("login_next_phase_blocked", logging.WARNING, site=site, attempt=attempt, reason=reason)
+        if answer.get("blocked"):
+            reason = f"blocked:{str(answer.get('blocked'))[:120]}"
+            obs.event(
+                "login_next_phase_blocked",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                reason=scrub_sensitive(reason)[:160],
+            )
             return None, False, reason
+        if not isinstance(answer.get("phase"), dict):
+            obs.event("login_next_phase_validation_failed", logging.WARNING, site=site, attempt=attempt)
+            feedback = (
+                "Your previous JSON did not contain a phase object. Return a phase with at least one input "
+                "and a submit_selector, or return blocked only when no safe next step is visible."
+            )
+            continue
         try:
             phase = LoginPhase.model_validate(answer["phase"])
         except Exception as exc:  # noqa: BLE001
@@ -374,6 +447,10 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
                 attempt=attempt,
                 error_type=type(exc).__name__,
             )
+            feedback = (
+                "Your previous phase did not match the required schema. Use the exact field kinds, "
+                "Persian labels, and exact snapshot s selectors; do not add fields."
+            )
             continue
         missing = await _selectors_exist(page, [i.selector for i in phase.inputs] + [phase.submit_selector])
         if missing:
@@ -383,6 +460,13 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
                 site=site,
                 attempt=attempt,
                 selector=scrub_sensitive(missing)[:120],
+                match="missing_or_ambiguous",
+            )
+            feedback = (
+                f"Your previous selector {missing!r} did not identify exactly one visible control. "
+                "Re-read the current snapshot and copy only an exact selector from an item's s field. "
+                "For a normal form, use controls with one shared non-negative f index; never mix forms. "
+                "If no safe next input exists, return blocked."
             )
             continue
         obs.event(

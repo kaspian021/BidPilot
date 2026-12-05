@@ -790,9 +790,7 @@ Do not describe alternative login methods in this response. Never bypass CAPTCHA
 If this selected method is not present or cannot be described safely, answer {"blocked":"short reason"}."""
 
 
-async def discover_login_methods(
-    page: Any, llm: Any, site: str
-) -> LoginMethodCatalog | None:
+async def discover_login_methods(page: Any, llm: Any, site: str) -> LoginMethodCatalog | None:
     """Discover and rank the visible site-wide login choices without learning form paths."""
     page_url = urlsplit(str(getattr(page, "url", "") or ""))
     if await has_captcha(page):

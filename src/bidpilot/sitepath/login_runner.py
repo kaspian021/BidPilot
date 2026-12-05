@@ -62,19 +62,12 @@ def same_site(url_a: str, url_b: str) -> bool:
         # A marketplace may submit credentials to its own API subdomain (for example,
         # api.ponisha.ir). Trust only the configured host and dot-delimited children;
         # unrelated domains and lookalike suffixes remain outside the boundary.
-        same_site_host = bool(a_host and b_host) and (
-            a_host == b_host or a_host.endswith("." + b_host)
-        )
+        same_site_host = bool(a_host and b_host) and (a_host == b_host or a_host.endswith("." + b_host))
         if a.scheme == b.scheme == "https":
             return same_site_host and a_port == b_port == 443
         # Plain HTTP is permitted only for an explicit loopback test server.
         loopback = {"localhost", "127.0.0.1", "::1"}
-        return (
-            a.scheme == b.scheme == "http"
-            and a_host == b_host
-            and a_host in loopback
-            and a_port == b_port
-        )
+        return a.scheme == b.scheme == "http" and a_host == b_host and a_host in loopback and a_port == b_port
     except ValueError:
         return False
 

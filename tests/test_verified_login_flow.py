@@ -186,3 +186,41 @@ async def test_saved_cookie_is_not_preflighted_before_the_shared_login_route_is_
     assert await service._connect_marketplace_site("777", "parscoders")
     assert started == [("777", "parscoders")]
     assert not any("ورود به حساب انجام نشد" in text for text in api.texts)
+
+async def test_manual_only_marketplace_rechecks_live_login_before_cookie_fallback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import credentials as credentials_module
+    from bidpilot.sitepath import login_manager as login_manager_module
+    from bidpilot.per_user import get_user
+
+    service, api, store = make_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        credentials_module,
+        "site_credentials",
+        lambda *_args, **_kwargs: SimpleNamespace(verified_ready=False),
+    )
+
+    class Manager:
+        def state(self, site):
+            assert site == "ponisha"
+            return {"login_state": "manual_only"}
+
+    monkeypatch.setattr(login_manager_module, "get_login_manager", lambda: Manager())
+
+    async def entitlements(_chat_id):
+        return SimpleNamespace(max_sites=3)
+
+    started = []
+
+    async def start_login(chat_id, site):
+        started.append((chat_id, site))
+
+    monkeypatch.setattr(service, "_entitlements", entitlements)
+    monkeypatch.setattr(service, "_start_smart_login", start_login)
+
+    assert await service._connect_marketplace_site("777", "ponisha")
+    assert started == [("777", "ponisha")]
+    assert get_user(store, "777", "credentials.ponisha.method") is None
+    assert not any("کوکی نشست" in text for text in api.texts)
+

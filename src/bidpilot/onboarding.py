@@ -1813,6 +1813,7 @@ __all__ = [
     "apply_answer",
     "llm_questions",
     "marketplace_questions",
+    "invalidate_preview_proof",
     "mark_preview_ok",
     "mark_setup_complete",
     "missing_steps",

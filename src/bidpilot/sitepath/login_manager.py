@@ -272,15 +272,17 @@ class LoginPathManager:
         outcome: LoginOutcome,
         *,
         owner_id: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Record outcomes against one method; successful routes are shared only after proof."""
-        if not method_id:
-            return
+        if not method_id or (
+            outcome.path is not None and outcome.path.active_method_id != method_id
+        ):
+            return False
         store = self._method_store(site, method_id)
         metadata = store.metadata(site)
         current_owner = str(metadata.get("relogin_owner") or "")
         if current_owner and (owner_id is None or current_owner != str(owner_id)):
-            return
+            return False
         if outcome.status == "ok" and outcome.path is not None:
             if version is not None and not session.learned_live:
                 new_version = version
@@ -301,6 +303,7 @@ class LoginPathManager:
                 method_id=method_id,
                 version=new_version,
             )
+            return True
         elif outcome.status == "structural" and version is not None:
             streak = store.record(site, version, False)
             if streak >= RELEARN_AFTER:
@@ -319,6 +322,8 @@ class LoginPathManager:
                 version=version,
                 streak=streak,
             )
+            return True
+        return False
 
     def mark_method_manual_only(
         self, site: str, method_id: str, *, reason: str, owner_id: str | None = None

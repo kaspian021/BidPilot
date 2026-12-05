@@ -127,22 +127,27 @@ class SitePathManager:
         # first bid may have activated a route while this request was waiting.
         async with self._lock(site):
             active = self.store.active(site)
-            if active is not None:
-                return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+            if active is None:
+                pending = self.store.pending_candidate(site)
+                if pending is not None:
+                    return await self._try_candidate(site, pending, run_kwargs, expected_active=None)
 
-            pending = self.store.pending_candidate(site)
-            if pending is not None:
-                return await self._try_candidate(site, pending, run_kwargs, expected_active=None)
+                result = await legacy()
+                if not legacy_failure_is_structural(result):
+                    return result
+                candidate = await self._learn_and_store_locked(
+                    site, llm_factory, learn_kwargs, origin="learned", hint=""
+                )
+                if candidate is None:
+                    return result
+                return await self._try_candidate(site, candidate, run_kwargs, expected_active=None)
 
-            result = await legacy()
-            if not legacy_failure_is_structural(result):
-                return result
-            candidate = await self._learn_and_store_locked(
-                site, llm_factory, learn_kwargs, origin="learned", hint=""
-            )
-            if candidate is None:
-                return result
-            return await self._try_candidate(site, candidate, run_kwargs, expected_active=None)
+        # Do not run an active route while holding the bootstrap lock: after
+        # repeated structural failures it may need that same lock to heal.
+        active = self.store.active(site)
+        if active is not None:
+            return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+        return await legacy()
 
     @staticmethod
     def _safe_to_fallback(result: SubmissionResult) -> bool:

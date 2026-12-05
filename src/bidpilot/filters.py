@@ -227,7 +227,6 @@ class ProjectFilter:
 
         return FilterDecision(True)
 
-
     # ------------------------------------------------------------------ view
     def describe_keywords(self, limit: int = 12) -> str:
         if not self.skill_keywords:

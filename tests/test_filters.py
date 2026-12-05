@@ -127,6 +127,32 @@ def test_budget_range_and_excluded_words_still_work():
     assert flt.evaluate(make_project("ساخت اپ با Flutter", budget=Budget(min=2_000_000))).allowed
 
 
+
+def test_pre_enrichment_filter_defers_budget_only_rules_but_keeps_relevance_rules():
+    from bidpilot.filters import without_budget_constraints
+
+    config = FiltersConfig(min_budget=1_000_000, max_budget=10_000_000, skip_negotiable=True)
+    pre = ProjectFilter(
+        without_budget_constraints(config),
+        profile_skills=list(PROFILE.stack),
+        profile_role=PROFILE.role,
+    )
+    listing_card = make_project("ساخت اپلیکیشن با Flutter")
+
+    # Listing card has no budget, but it is relevant enough to fetch detail.
+    assert pre.evaluate(listing_card).allowed
+    assert not filtered().evaluate(listing_card).allowed
+
+    # Exclusion and skill checks are still active during the cheap pass.
+    forbidden = make_project("هک اکانت با Flutter")
+    unrelated = make_project("طراحی لوگو فروشگاه")
+    assert not pre.evaluate(forbidden).allowed
+    assert not pre.evaluate(unrelated).allowed
+
+    # The caller applies the original strict filter after enrichment.
+    enriched = make_project("ساخت اپلیکیشن با Flutter", budget=Budget(min=2_000_000))
+    assert ProjectFilter(config, profile_skills=list(PROFILE.stack)).evaluate(enriched).allowed
+
 def test_empty_profile_blocks_everything_until_it_is_filled():
     dec = ProjectFilter(FiltersConfig()).evaluate(make_project("ساخت اپ", budget=Budget(min=2_000_000)))
 

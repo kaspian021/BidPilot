@@ -348,7 +348,7 @@ class LoginPathManager:
         catalog = self.catalog(site)
         active = self.store.active(site)
         routes = self.method_routes(site) if catalog is not None else {}
-        has_path = bool(active is not None or routes)
+        has_path = bool(routes) if catalog is not None else active is not None
         status = (
             "ready"
             if catalog is not None

@@ -20,7 +20,8 @@ from .. import obs
 from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
 from . import login_learner as ll
-from .login_schema import LoginInput, LoginMethodOption, LoginPath
+from .login_catalog import LoginMethodCatalog
+from .login_schema import LoginInput, LoginPath
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +92,8 @@ class LoginOutcome:
     #: The (possibly completed) path — save it only after status == "ok".
     path: LoginPath | None = None
     user_note: str = ""
-    options: list[LoginMethodOption] = field(default_factory=list)
+    options: list[Any] = field(default_factory=list)
+    catalog: LoginMethodCatalog | None = None
 
 
 class LoginSession:
@@ -106,8 +108,16 @@ class LoginSession:
         user_agent: str = "",
         timeout_s: float = 240.0,
         hint: str = "",
+        catalog_mode: bool = False,
+        catalog: LoginMethodCatalog | None = None,
+        method_routes: dict[str, tuple[int, LoginPath]] | None = None,
     ) -> None:
         self.site, self.base_url, self.path, self.llm = site, base_url, path, llm
+        self.catalog_mode = bool(catalog_mode)
+        self.catalog = catalog
+        self.method_routes = dict(method_routes or {})
+        self.selected_method_id = ""
+        self.selected_version: int | None = None
         self.login_url = login_url or (urljoin(base_url, path.login_path) if path else base_url)
         self.user_agent, self.hint = user_agent, hint
         self.timeout_s = max(1.0, float(timeout_s))
@@ -568,6 +578,33 @@ class LoginSession:
             if await ll.has_captcha(self._page):
                 obs.event("login_open_blocked", logging.WARNING, site=self.site, reason="captcha")
                 return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
+            if self.catalog_mode:
+                if self.catalog is None:
+                    if self.llm is None:
+                        return LoginOutcome("failed", "برای شناسایی روش‌های ورود، سرویس تحلیل لازم است.")
+                    self.catalog = await ll.discover_login_methods(self._page, self.llm, self.site)
+                    if self.catalog is None:
+                        return LoginOutcome(
+                            "transient", "روش‌های ورود این سایت هنوز قابل شناسایی قطعی نیستند."
+                        )
+                current_path = urlsplit(str(self._page.url)).path or "/login"
+                if self.catalog.login_path != current_path:
+                    if self.llm is None:
+                        return LoginOutcome(
+                            "transient", "صفحه ورود سایت تغییر کرده و کاتالوگ نیاز به بازبینی دارد."
+                        )
+                    refreshed = await ll.discover_login_methods(self._page, self.llm, self.site)
+                    if refreshed is None:
+                        return LoginOutcome("transient", "فهرست روش‌های ورود پس از تغییر صفحه تأیید نشد.")
+                    self.catalog = refreshed
+                # Only the method catalogue is returned here. Detailed selectors and
+                # input phases are learned after the user selects one specific method.
+                return LoginOutcome(
+                    "choose_method",
+                    "روش‌های ورود این سایت شناسایی شدند.",
+                    options=list(self.catalog.methods),
+                    catalog=self.catalog,
+                )
             if self.path is not None:
                 # Validate every offered method before asking for a password or OTP.
                 phases = (
@@ -681,6 +718,127 @@ class LoginSession:
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
             return LoginOutcome("transient", f"باز کردن صفحهٔ ورود با خطا متوقف شد ({type(exc).__name__}).")
+
+    async def select_catalog_method(self, method_id: str, *, force_learn: bool = False) -> LoginOutcome:
+        """Activate one catalogue choice, then load or learn only that method's detailed route."""
+        if self._page is None or self.catalog is None:
+            return LoginOutcome("failed", "نشست شناسایی روش ورود در دسترس نیست.")
+        method = next((item for item in self.catalog.methods if item.id == method_id), None)
+        if method is None:
+            return LoginOutcome("failed", "روش ورود انتخاب‌شده در فهرست این سایت وجود ندارد.")
+        self.selected_method_id = method.id
+        self.selected_version = None
+        try:
+            if method.trigger_selector:
+                try:
+                    trigger_count = await self._page.locator(method.trigger_selector).count()
+                except Exception:
+                    trigger_count = 0
+                if trigger_count != 1:
+                    refreshed = (
+                        await ll.discover_login_methods(self._page, self.llm, self.site)
+                        if self.llm is not None
+                        else None
+                    )
+                    if refreshed is None:
+                        return LoginOutcome(
+                            "transient",
+                            "گزینهٔ انتخاب این روش تغییر کرده و فهرست جدید هنوز قابل تأیید نیست.",
+                        )
+                    self.catalog = refreshed
+                    return LoginOutcome(
+                        "choose_method",
+                        "فهرست روش‌های ورود سایت به‌روز شد.",
+                        options=list(refreshed.methods),
+                        catalog=refreshed,
+                    )
+                await self._page.locator(method.trigger_selector).click(timeout=bs._STEP_TIMEOUT_MS)
+                await asyncio.sleep(0.5)
+                if self._external_request_blocked or not same_site(str(self._page.url), self.base_url):
+                    return LoginOutcome(
+                        "external_auth",
+                        "این روش صفحه را به سرویس بیرونی هدایت کرد؛ اطلاعات حساب به آن مقصد ارسال نمی‌شود.",
+                    )
+            known = None if force_learn else self.method_routes.get(method.id)
+            if known is not None:
+                version, path = known
+                if path.active_method_id == method.id:
+                    selectors = [
+                        selector
+                        for phase in path.phases
+                        for selector in (
+                            *phase.pre_clicks,
+                            *(item.selector for item in phase.inputs),
+                            phase.submit_selector,
+                        )
+                    ]
+                    missing = []
+                    for selector in selectors:
+                        try:
+                            if await self._page.locator(selector).count() != 1:
+                                missing.append(selector)
+                        except Exception:
+                            missing.append(selector)
+                    if not missing:
+                        for phase in path.phases:
+                            status, error = await self._phase_safety_check(phase)
+                            if error:
+                                return LoginOutcome(status, error, path=path)
+                        self.path = path
+                        self.selected_version = version
+                        self.learned_live = False
+                        self.phase = 0
+                        return self._need_input()
+                    obs.event(
+                        "login_method_route_mismatch",
+                        logging.WARNING,
+                        site=self.site,
+                        method_id=method.id,
+                        missing_count=len(missing),
+                    )
+                    self.selected_version = version
+                    return LoginOutcome(
+                        "structural",
+                        "ساختار مسیر همین روش تغییر کرده است و باید دوباره تحلیل شود.",
+                        path=path,
+                    )
+            if self.llm is None:
+                return LoginOutcome("failed", "برای تحلیل جزئیات این روش، سرویس هوش مصنوعی لازم است.")
+            learned = await ll.describe_selected_login_method(self._page, self.llm, self.site, method)
+            if learned.path is None:
+                status = "captcha" if learned.captcha else "transient"
+                obs.event(
+                    "login_method_route_learning_incomplete",
+                    logging.WARNING,
+                    site=self.site,
+                    method_id=method.id,
+                    reason=learned.reason[:100],
+                )
+                return LoginOutcome(
+                    status,
+                    "جزئیات این روش هنوز با اطمینان قابل تحلیل نیست؛ مسیر تأییدنشده ذخیره نخواهد شد.",
+                )
+            for phase in learned.path.phases:
+                safety_status, safety_error = await self._phase_safety_check(phase)
+                if safety_error:
+                    return LoginOutcome(
+                        safety_status,
+                        safety_error,
+                        path=learned.path,
+                    )
+            self.path = learned.path
+            self.learned_live = True
+            self.phase = 0
+            return self._need_input()
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_method_selection_failed",
+                logging.WARNING,
+                site=self.site,
+                method_id=method.id,
+                error_type=type(exc).__name__,
+            )
+            return LoginOutcome("transient", "انتخاب و تحلیل این روش موقتاً کامل نشد.")
 
     def select_method(self, method_id: str) -> LoginOutcome:
         """Select one AI-verified method without changing other saved alternatives."""

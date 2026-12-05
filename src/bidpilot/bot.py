@@ -2053,7 +2053,9 @@ class BotService:
             return
         # fallback to legacy global readiness check for old installs
         state = readiness(self.store)
-        if not state["setup_completed"] or missing_steps(self.store, chat_id=chat_id, include_recommended=False):
+        if not state["setup_completed"] or missing_steps(
+            self.store, chat_id=chat_id, include_recommended=False
+        ):
             # If per-user done but global missing, skip legacy setup and show dashboard
             if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
                 self.store, chat_id
@@ -4060,7 +4062,9 @@ class BotService:
         if flow.mark_complete:
             mark_setup_complete(
                 self.store,
-                complete=not missing_steps(self.store, chat_id=chat_id, include_recommended=False, include_credentials=False),
+                complete=not missing_steps(
+                    self.store, chat_id=chat_id, include_recommended=False, include_credentials=False
+                ),
             )
             # referral qualification happens async
             try:
@@ -4590,14 +4594,27 @@ class BotService:
 
                 manager = get_login_manager()
                 state = manager.state(site)
+                method_id = str(getattr(wizard.session, "selected_method_id", "") or "")
                 if result.reason in {"captcha", "external_auth", "unsafe_form"}:
-                    manager.mark_manual_only(
-                        site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
-                    )
+                    if method_id and manager.catalog(site) is not None:
+                        manager.mark_method_manual_only(
+                            site,
+                            method_id,
+                            reason=f"manual_auth_required:{result.reason}",
+                            owner_id=chat_id,
+                        )
+                    else:
+                        manager.mark_manual_only(
+                            site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
+                        )
                 elif state.get("login_state") == "relearning" and str(
                     state.get("relogin_owner") or ""
                 ) == str(chat_id):
-                    manager.mark_paused(site, reason=f"login_not_proven:{result.status}", owner_id=chat_id)
+                    # This lease protects only first-time catalogue discovery. A failed
+                    # individual method must not pause other verified methods for the site.
+                    manager.mark_paused(
+                        site, reason=f"catalogue_not_proven:{result.status}", owner_id=chat_id
+                    )
                 state = manager.state(site)
                 if state.get("login_state") not in {"ready", "manual_only"}:
                     from .sitepath.login_wizard import _user_facing_failure
@@ -4614,7 +4631,7 @@ class BotService:
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self._maybe_qualify_referral(chat_id)
-            await self._post_setup(chat_id, site=site)
+            await self._post_setup(chat_id, site=site, login_wizard=wizard)
             return
         # A human-assisted cookie fallback is offered only for this selected site.
         set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
@@ -4627,7 +4644,76 @@ class BotService:
             chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
         )
 
-    async def _post_setup(self, chat_id: str, *, site: str | None = None) -> bool:
+    def _release_unverified_login_method(
+        self, login_wizard: Any | None, site: str, chat_id: str, *, reason: str
+    ) -> None:
+        if login_wizard is None or not getattr(login_wizard, "method_lease_claimed", False):
+            return
+        session = getattr(login_wizard, "session", None)
+        method_id = str(getattr(session, "selected_method_id", "") or "")
+        if not method_id:
+            return
+        try:
+            from .sitepath.login_manager import get_login_manager
+
+            get_login_manager().release_method_learning(
+                site,
+                method_id,
+                owner_id=chat_id,
+                reason=reason,
+            )
+            login_wizard.method_lease_claimed = False
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "could not release method learning lease site=%s error_type=%s",
+                site,
+                type(exc).__name__,
+            )
+
+    def _confirm_login_method_route(self, login_wizard: Any | None, site: str, chat_id: str) -> None:
+        """Publish a method route only after the site's own adapter accepts this user's session."""
+        if login_wizard is None:
+            return
+        session = getattr(login_wizard, "session", None)
+        method_id = str(getattr(session, "selected_method_id", "") or "")
+        path = getattr(session, "path", None)
+        if not (getattr(session, "catalog_mode", False) and method_id and path is not None):
+            return
+        try:
+            from .sitepath.login_manager import get_login_manager
+            from .sitepath.login_runner import LoginOutcome
+
+            saved = get_login_manager().record_method(
+                site,
+                method_id,
+                getattr(session, "selected_version", None),
+                session,
+                LoginOutcome("ok", message="site adapter confirmed session", path=path),
+                owner_id=chat_id,
+            )
+            if saved:
+                login_wizard.method_lease_claimed = False
+            else:
+                self._release_unverified_login_method(
+                    login_wizard, site, chat_id, reason="route_confirmation_not_saved"
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "could not confirm shared login method site=%s error_type=%s",
+                site,
+                type(exc).__name__,
+            )
+            self._release_unverified_login_method(
+                login_wizard, site, chat_id, reason="route_confirmation_failed"
+            )
+
+    async def _post_setup(
+        self,
+        chat_id: str,
+        *,
+        site: str | None = None,
+        login_wizard: Any | None = None,
+    ) -> bool:
         """Right after setup: prove the login works, then offer «شروع فعالیت».
 
         Only a *successful* test keeps a username/password credential: it is
@@ -4657,15 +4743,38 @@ class BotService:
         # Never let a global credential for another marketplace make this site look ready.
         creds_ready = _site_credentials(site_name, self.store, chat_id=chat_id).ready
         if not creds_ready:
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="user_session_not_ready"
+            )
             await self.send(
                 chat_id,
                 f"🔐 هنوز نشست «{escape(site_label(site_name))}» متصل نیست؛ /market را برای همین سایت کامل کن.",
             )
             return False
         await self.send(chat_id, f"🔐 حالا ورود به «{escape(site_label(site_name))}» را بررسی می‌کنم…")
-        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id, site=site_name)
+        try:
+            check = await check_site(
+                self.store, config_path=self.config_path, chat_id=chat_id, site=site_name
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "site session verification failed site=%s error_type=%s",
+                site_name,
+                type(exc).__name__,
+            )
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="site_session_verification_error"
+            )
+            await self.send(
+                chat_id,
+                "بررسی نهایی نشست این سایت کامل نشد؛ مسیر ورود مشترک تأیید نشد و دوباره از /market تلاش کن.",
+            )
+            return False
         await self.send(chat_id, check.message())
         if not check.ok:
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="site_session_test_failed"
+            )
             try:
                 from .credentials import discard_unverified_password
 
@@ -4690,6 +4799,7 @@ class BotService:
             mark_credentials_verified(self.store, check.site, chat_id=chat_id, method=check.method)
         except Exception:  # noqa: BLE001
             pass
+        self._confirm_login_method_route(login_wizard, site_name, chat_id)
         if check.method == "credentials":
             await self.send(
                 chat_id,
@@ -4859,7 +4969,9 @@ class BotService:
             from .onboarding import missing_steps, readiness
 
             state = readiness(self.store)
-            if not state["setup_completed"] or missing_steps(self.store, chat_id=chat_id, include_recommended=False):
+            if not state["setup_completed"] or missing_steps(
+                self.store, chat_id=chat_id, include_recommended=False
+            ):
                 # If per-user done but global missing, skip legacy setup and show dashboard
                 if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
                     self.store, chat_id

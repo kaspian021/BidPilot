@@ -15,7 +15,7 @@ from typing import Any
 
 from .login_manager import LoginPathManager
 from .login_runner import LoginOutcome, LoginSession
-from .login_schema import LoginInput, LoginMethodOption
+from .login_schema import LoginInput
 
 log = logging.getLogger(__name__)
 
@@ -68,9 +68,10 @@ class LoginWizard:
     session: LoginSession | None = None
     version: int | None = None
     inputs: list[LoginInput] = field(default_factory=list)
-    method_options: list[LoginMethodOption] = field(default_factory=list)
+    method_options: list[Any] = field(default_factory=list)
     values: list[str] = field(default_factory=list)
     bad_attempts: int = 0
+    method_lease_claimed: bool = False
     finished: bool = False
 
     # ------------------------------------------------------------------ start
@@ -138,6 +139,7 @@ class LoginWizard:
             llm=self.llm,
             user_agent=self.user_agent,
             force_learn=force_learn,
+            catalog_mode=True,
         )
         outcome = await self.session.open()
         return await self._handle(outcome)
@@ -169,9 +171,34 @@ class LoginWizard:
             if selected is None:
                 await self.send("⚠️ شمارهٔ روش ورود معتبر نیست؛ یکی از شماره‌های فهرست را بفرست یا /cancel.")
                 return None
+            catalog_mode = getattr(self.session, "catalog_mode", False)
+            if catalog_mode and self.manager.method_state(self.site, selected.id) == "manual_only":
+                await self.send(
+                    "🔐 این روش فعلاً برای ورود خودکار قابل استفاده نیست. "
+                    "یک روش دیگر را انتخاب کن؛ در غیر این صورت می‌توانی نشست شخصی را پس از ورود مستقیم از /market متصل کنی."
+                )
+                return None
+            if catalog_mode and self.manager.stored_method(self.site, selected.id) is None:
+                claimed = self.manager.claim_method_learning(
+                    self.site,
+                    selected.id,
+                    owner_id=self.requester_id,
+                    reason="first_route_validation",
+                )
+                if not claimed:
+                    await self.send(
+                        "⏳ مسیر این روش ورود اکنون توسط کاربر دیگری در حال بررسی است. "
+                        "لطفاً پس از پایان بررسی دوباره همین روش را انتخاب کن."
+                    )
+                    return None
+                self.method_lease_claimed = True
             self.method_options = []
             await self.send(f"✅ روش «{escape(selected.label)}» انتخاب شد.")
-            outcome = self.session.select_method(selected.id)
+            if catalog_mode:
+                outcome = await self.session.select_catalog_method(selected.id)
+                self.version = getattr(self.session, "selected_version", None)
+            else:
+                outcome = self.session.select_method(selected.id)
             return await self._handle(outcome)
         current = self.inputs[len(self.values)]
         if current.secret and message_id is not None:
@@ -192,6 +219,17 @@ class LoginWizard:
         outcome = await self.session.submit(values)
         return await self._handle(outcome)
 
+    def _release_method_lease(self, reason: str, *, status: str | None = None) -> None:
+        if self.method_lease_claimed and self.session is not None and self.session.selected_method_id:
+            self.manager.release_method_learning(
+                self.site,
+                self.session.selected_method_id,
+                owner_id=self.requester_id,
+                reason=reason,
+                status=status,
+            )
+            self.method_lease_claimed = False
+
     async def cancel(self) -> None:
         self.finished = True
         state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
@@ -201,6 +239,7 @@ class LoginWizard:
             and hasattr(self.manager, "mark_paused")
         ):
             self.manager.mark_paused(self.site, reason="relearn_cancelled", owner_id=self.requester_id)
+        self._release_method_lease("user_cancelled")
         if self.session is not None:
             await self.session.close()
 
@@ -244,13 +283,33 @@ class LoginWizard:
             )
         except Exception:  # noqa: BLE001
             pass
+        if result.status != "ok":
+            self._release_method_lease(
+                result.reason or result.status,
+                status="paused" if getattr(self.session, "selected_version", None) is not None else None,
+            )
         if self.session is not None:
             await self.session.close()
         return result
 
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
-        self.manager.record(self.site, self.version, self.session, outcome, owner_id=self.requester_id)
+        if getattr(self.session, "catalog_mode", False):
+            if outcome.catalog is not None:
+                self._release_method_lease("catalogue_refreshed")
+                if self.session.selected_method_id:
+                    self.session.selected_method_id = ""
+                self.manager.save_catalog(self.site, outcome.catalog, owner_id=self.requester_id)
+            elif outcome.status == "structural" and self.session.selected_method_id:
+                self.manager.record_method(
+                    self.site,
+                    self.session.selected_method_id,
+                    getattr(self.session, "selected_version", None),
+                    self.session,
+                    outcome,
+                )
+        else:
+            self.manager.record(self.site, self.version, self.session, outcome, owner_id=self.requester_id)
         try:
             from .. import obs
 
@@ -292,6 +351,39 @@ class LoginWizard:
                         "بعداً دوباره از /market تلاش کن."
                     )
                     return await self._finish(WizardResult("paused", reason="pending_save_failed"))
+        if (
+            outcome.status == "structural"
+            and outcome.path is not None
+            and getattr(self.session, "catalog_mode", False)
+            and self.session.selected_method_id
+        ):
+            if not self.method_lease_claimed:
+                claimed = self.manager.claim_method_learning(
+                    self.site,
+                    self.session.selected_method_id,
+                    owner_id=self.requester_id,
+                    reason="verified_route_structure_changed",
+                )
+                if not claimed:
+                    await self.send(
+                        "⏳ مسیر این روش اکنون توسط کاربر دیگری به‌روزرسانی می‌شود؛ "
+                        "سایر روش‌های این سایت تحت تأثیر نیستند."
+                    )
+                    return await self._finish(WizardResult("paused", reason="method_relearning_by_other"))
+                self.method_lease_claimed = True
+            if self.send_hourglass is not None:
+                await self.send_hourglass()
+            await self.send(
+                f"⏳ مسیر روش «{escape(self.session.selected_method_id)}» تغییر کرده است؛ "
+                "فقط همین روش را دوباره تحلیل می‌کنم."
+            )
+            fresh = await self.session.select_catalog_method(
+                self.session.selected_method_id, force_learn=True
+            )
+            if fresh.status == "need_input":
+                self.version = None
+                return await self._handle(fresh)
+            return await self._finish(WizardResult("fallback", reason=fresh.status))
         if outcome.status == "structural" and outcome.path is not None:
             if self.send_hourglass is not None:
                 await self.send_hourglass()
@@ -350,25 +442,36 @@ class LoginWizard:
             self.method_options = list(outcome.options)
             lines = [
                 f"🔐 <b>روش‌های ورود شناسایی‌شده برای «{escape(self.label)}»</b>",
-                "یکی از روش‌های زیر را انتخاب کن:",
+                "روش‌ها در فهرست سراسری همین سایت ثبت شده‌اند. یکی را انتخاب کن:",
             ]
+            recommended_id = (
+                self.session.catalog.recommended_method_id
+                if getattr(self.session, "catalog_mode", False) and self.session.catalog is not None
+                else ""
+            )
             for index, option in enumerate(self.method_options, 1):
                 description = f" — {escape(option.description)}" if option.description else ""
-                lines.append(f"{index}) <b>{escape(option.label)}</b>{description}")
-                kinds = {item.kind for phase in option.phases for item in phase.inputs}
-                if "password" in kinds and "otp" in kinds:
-                    security = "نیازمند گذرواژه و کد یک‌بارمصرف؛ هر دو فقط برای همین ورود مصرف می‌شوند."
-                elif "password" in kinds:
-                    security = "گذرواژه فقط در مرورگر ایزوله برای همین ورود مصرف می‌شود."
-                elif "otp" in kinds:
-                    security = "این روش به کد یک‌بارمصرف وابسته است؛ کد فقط برای همین نشست مصرف می‌شود."
-                else:
-                    security = "این روش فقط شناسه یا اطلاعات غیررمزیِ نمایش‌داده‌شده را می‌خواهد."
-                lines.append(f"   🔒 {security}")
+                recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
+                availability = ""
+                if getattr(self.session, "catalog_mode", False):
+                    method_state = self.manager.method_state(self.site, option.id)
+                    if method_state == "manual_only":
+                        availability = " — <i>ورود خودکار موقتاً غیرفعال</i>"
+                    elif self.manager.stored_method(self.site, option.id) is not None:
+                        availability = " — <i>مسیر ورود تأییدشده</i>"
+                    elif method_state == "paused":
+                        availability = " — <i>نیازمند تحلیل مجدد</i>"
+                    elif method_state == "relearning":
+                        availability = " — <i>در حال به‌روزرسانی</i>"
+                lines.append(
+                    f"{index}) <b>{escape(option.label)}</b>{recommended}{description}{availability}"
+                )
+            if recommended_id and self.session.catalog and self.session.catalog.recommendation_reason:
+                lines.append(f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}")
             lines.append("شمارهٔ روش را بفرست؛ برای لغو /cancel.")
             lines.append(
-                "🔒 امنیت: رمز و کد یک‌بارمصرف فقط در مرورگر ایزوله وارد می‌شوند و در مسیر مشترک ذخیره نمی‌شوند؛ "
-                "مسیر مشترک فقط مراحل و انتخابگرهای بدون اطلاعات حساب را نگه می‌دارد."
+                "پس از انتخاب، جزئیات همان روش تحلیل می‌شود؛ مسیر آن فقط بعد از ورود موفق و تأییدشده "
+                "برای همهٔ کاربران ذخیره خواهد شد."
             )
             await self.send("\n".join(lines))
             return None
@@ -385,8 +488,8 @@ class LoginWizard:
             return None
         if outcome.status == "ok":
             await self.send(
-                f"✅ وارد حساب «{escape(self.label)}» شدی.\n"
-                "<i>فقط نشست ورود ذخیره شد؛ رمز و کد پیامکی جایی ذخیره نمی‌شود.</i>"
+                f"✅ مرورگر ورود به حساب «{escape(self.label)}» را تشخیص داد.\n"
+                "<i>اکنون نشست شخصی در خود سایت بررسی می‌شود؛ مسیر مشترک فقط پس از تأیید نهایی ثبت خواهد شد.</i>"
             )
             return await self._finish(WizardResult("ok", cookie_header=outcome.cookie_header))
         if outcome.status == "bad_login":

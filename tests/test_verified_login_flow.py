@@ -224,3 +224,140 @@ async def test_manual_only_marketplace_rechecks_live_login_before_cookie_fallbac
     assert started == [("777", "ponisha")]
     assert get_user(store, "777", "credentials.ponisha.method") is None
     assert not any("کوکی نشست" in text for text in api.texts)
+
+
+async def test_new_shared_method_route_waits_for_site_adapter_confirmation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import credentials as credentials_module
+    from bidpilot.sitepath.login_catalog import LoginMethodCatalog, LoginMethodSummary
+    from bidpilot.sitepath.login_manager import LoginPathManager
+    from bidpilot.sitepath.login_schema import (
+        LoginInput,
+        LoginMethodOption,
+        LoginPath,
+        LoginPhase,
+        parse_login_path,
+    )
+    from bidpilot.sitepath.store import PlaybookStore
+
+    service, _api, _store = make_service(tmp_path, monkeypatch)
+    manager = LoginPathManager(
+        PlaybookStore(tmp_path / "sitepaths", suffix=".login", parser=parse_login_path)
+    )
+    manager.save_catalog(
+        "ponisha",
+        LoginMethodCatalog(
+            site="ponisha",
+            login_path="/users/login",
+            methods=[LoginMethodSummary(id="password", label="ورود با رمز")],
+            recommended_method_id="password",
+        ),
+    )
+    phase = LoginPhase(
+        inputs=[LoginInput(kind="identifier", label="ایمیل", selector="#email")],
+        submit_selector="#submit",
+    )
+    option = LoginMethodOption(id="password", label="ورود با رمز", phases=[phase])
+    path = LoginPath(
+        site="ponisha",
+        login_path="/users/login",
+        phases=[phase],
+        methods=[option],
+        active_method_id="password",
+    )
+    assert manager.claim_method_learning("ponisha", "password", owner_id="777")
+    session = SimpleNamespace(
+        catalog_mode=True,
+        selected_method_id="password",
+        selected_version=None,
+        learned_live=True,
+        path=path,
+    )
+    wizard = SimpleNamespace(session=session, method_lease_claimed=True)
+
+    monkeypatch.setattr(
+        credentials_module,
+        "site_credentials",
+        lambda *_args, **_kwargs: SimpleNamespace(ready=True),
+    )
+    from bidpilot.sitepath import login_manager as login_manager_module
+
+    monkeypatch.setattr(login_manager_module, "get_login_manager", lambda: manager)
+
+    async def confirmed_check(*_args, **_kwargs):
+        return SiteCheck("ponisha", "پونیشا", True, "نشست تأیید شد", method="cookie")
+
+    monkeypatch.setattr(bot_module, "check_site", confirmed_check)
+    assert await service._post_setup("777", site="ponisha", login_wizard=wizard)
+    assert manager.stored_method("ponisha", "password") is not None
+    assert wizard.method_lease_claimed is False
+
+
+async def test_failed_site_adapter_check_discards_new_method_route(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import credentials as credentials_module
+    from bidpilot.sitepath.login_catalog import LoginMethodCatalog, LoginMethodSummary
+    from bidpilot.sitepath.login_manager import LoginPathManager
+    from bidpilot.sitepath.login_schema import (
+        LoginInput,
+        LoginMethodOption,
+        LoginPath,
+        LoginPhase,
+        parse_login_path,
+    )
+    from bidpilot.sitepath.store import PlaybookStore
+
+    service, _api, _store = make_service(tmp_path, monkeypatch)
+    manager = LoginPathManager(
+        PlaybookStore(tmp_path / "sitepaths", suffix=".login", parser=parse_login_path)
+    )
+    manager.save_catalog(
+        "ponisha",
+        LoginMethodCatalog(
+            site="ponisha",
+            login_path="/users/login",
+            methods=[LoginMethodSummary(id="password", label="ورود با رمز")],
+            recommended_method_id="password",
+        ),
+    )
+    phase = LoginPhase(
+        inputs=[LoginInput(kind="identifier", label="ایمیل", selector="#email")],
+        submit_selector="#submit",
+    )
+    option = LoginMethodOption(id="password", label="ورود با رمز", phases=[phase])
+    path = LoginPath(
+        site="ponisha",
+        login_path="/users/login",
+        phases=[phase],
+        methods=[option],
+        active_method_id="password",
+    )
+    assert manager.claim_method_learning("ponisha", "password", owner_id="777")
+    session = SimpleNamespace(
+        catalog_mode=True,
+        selected_method_id="password",
+        selected_version=None,
+        learned_live=True,
+        path=path,
+    )
+    wizard = SimpleNamespace(session=session, method_lease_claimed=True)
+
+    monkeypatch.setattr(
+        credentials_module,
+        "site_credentials",
+        lambda *_args, **_kwargs: SimpleNamespace(ready=True),
+    )
+    from bidpilot.sitepath import login_manager as login_manager_module
+
+    monkeypatch.setattr(login_manager_module, "get_login_manager", lambda: manager)
+
+    async def failed_check(*_args, **_kwargs):
+        return SiteCheck("ponisha", "پونیشا", False, "نشست معتبر نیست", method="cookie")
+
+    monkeypatch.setattr(bot_module, "check_site", failed_check)
+    assert not await service._post_setup("777", site="ponisha", login_wizard=wizard)
+    assert manager.stored_method("ponisha", "password") is None
+    assert manager.method_state("ponisha", "password") == "unlearned"
+    assert wizard.method_lease_claimed is False

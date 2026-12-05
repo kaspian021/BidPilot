@@ -64,7 +64,7 @@ async def test_manual_site_cookie_is_deleted_from_telegram_before_persistence(tm
     store.set("telegram.chat_ids", ["777"])
     set_user(store, "777", "marketplace.login_site", "ponisha")
 
-    async def fake_post_setup(chat_id, *, site=None):
+    async def fake_post_setup(chat_id, *, site=None, login_wizard=None):
         assert site == "ponisha"
         return True
 
@@ -660,7 +660,7 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
 
     called = []
 
-    async def fake_post_setup(chat_id, *, site=None):
+    async def fake_post_setup(chat_id, *, site=None, login_wizard=None):
         called.append(chat_id)
         assert site == "ponisha"
         return True

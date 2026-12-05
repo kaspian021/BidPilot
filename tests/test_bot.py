@@ -772,3 +772,28 @@ def test_cleanup_upload_file_cannot_escape_uploads_or_follow_symlinks(tmp_path, 
 
     assert outside.exists()
     assert not symlink.exists()
+
+
+async def test_cancel_during_login_wizard_cancels_both_active_states_once(tmp_path, monkeypatch):
+    service, api, store = make_service(tmp_path, monkeypatch)
+    store.set("telegram.chat_ids", ["777"])
+    _seed_per_user_llm(store, "777")
+    service._flows["777"] = object()
+
+    class ActiveWizard:
+        cancelled = False
+
+        async def cancel(self):
+            self.cancelled = True
+
+    wizard = ActiveWizard()
+    service._login_wizards["777"] = wizard
+
+    await service.handle_update(message(777, "/cancel"))
+
+    assert wizard.cancelled is True
+    assert "777" not in service._login_wizards
+    assert "777" not in service._flows
+    assert len(api.sent) == 1
+    assert "ورود لغو شد" in api.last_text
+    assert "گزینه نامعتبر" not in api.last_text

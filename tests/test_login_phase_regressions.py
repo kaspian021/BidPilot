@@ -56,7 +56,7 @@ def test_snapshot_exposes_exact_selectors_and_form_ownership_without_values():
     assert ".value" not in source
     # The script is embedded in an ordinary Python triple-quoted string. Keep
     # its only regular-expression escapes correctly doubled for JavaScript.
-    assert r"split(/\\s+/)" in source
+    assert r"split(/\s+/)" in source
     assert r"replace(/\n/g" not in source
     assert r"name.replace(/\\/g" not in source
 

@@ -38,9 +38,7 @@ def _otp_path():
             "expects_more": True,
             "phases": [
                 {
-                    "inputs": [
-                        {"kind": "identifier", "label": "شناسه", "selector": "#identity"}
-                    ],
+                    "inputs": [{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
                     "submit_selector": "#continue",
                 }
             ],
@@ -62,18 +60,14 @@ def test_next_phase_retries_after_missing_or_ambiguous_selector(monkeypatch):
         [
             {
                 "phase": {
-                    "inputs": [
-                        {"kind": "otp", "label": "کد تایید", "selector": "#stale"}
-                    ],
+                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": "#stale"}],
                     "submit_selector": "#continue",
                 },
                 "expects_more": False,
             },
             {
                 "phase": {
-                    "inputs": [
-                        {"kind": "otp", "label": "کد تایید", "selector": "#code"}
-                    ],
+                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": "#code"}],
                     "submit_selector": "#verify",
                 },
                 "expects_more": False,
@@ -107,9 +101,7 @@ def test_next_phase_rejects_non_unique_selector_and_retries(monkeypatch):
         [
             {
                 "phase": {
-                    "inputs": [
-                        {"kind": "otp", "label": "کد تایید", "selector": ".code"}
-                    ],
+                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": ".code"}],
                     "submit_selector": "#verify",
                 }
             },

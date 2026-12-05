@@ -292,10 +292,11 @@ async def _page_facts(page: Any) -> dict[str, Any]:
 
 def _snapshot_stats(snapshot_text: str) -> dict[str, int]:
     try:
-        _, separator, body = snapshot_text.partition("\n")
+        _, separator, body = snapshot_text.rpartition("\n")
         items = json.loads(body) if separator else []
         if not isinstance(items, list):
             items = []
+        items = [item for item in items if isinstance(item, dict)]
     except (TypeError, ValueError):
         items = []
     return {
@@ -385,9 +386,16 @@ async def snapshot(page: Any, site: str = "") -> str:
         )
 
     head = f"path={ctx.get('path', parsed_url.path or '')} title={ctx.get('title', '')} notices={ctx.get('notices', [])}\n"
+    total_controls = len(items)
     body = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
-    result = scrub_sensitive(head + body)[:_SNAPSHOT_CHARS]
+    while items and len(head) + len(body) > _SNAPSHOT_CHARS:
+        items.pop()
+        body = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    if len(head) + len(body) > _SNAPSHOT_CHARS:
+        head = head[: max(0, _SNAPSHOT_CHARS - len(body))]
+    result = scrub_sensitive(head + body)
     stats = _snapshot_stats(result)
+    truncated = len(items) < total_controls
     if not items:
         if not facts:
             facts = await _page_facts(page)
@@ -408,7 +416,9 @@ async def snapshot(page: Any, site: str = "") -> str:
         host=parsed_url.hostname or "",
         path=parsed_url.path or "",
         **stats,
+        controls_total=total_controls,
         controls_without_form=sum(1 for item in items if "f" in item and item.get("f") == -1),
+        snapshot_truncated=truncated,
         snapshot_chars=len(result),
         elapsed_ms=int((time.monotonic() - started) * 1000),
         collector="fallback" if primary_error else "primary",

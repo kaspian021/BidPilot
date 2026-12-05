@@ -4406,8 +4406,6 @@ class BotService:
         selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
         set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
         existing = site_credentials(site, self.store, chat_id=chat_id)
-        from .onboarding import site_cookie_questions
-        from .per_user import set_user
         from .sitepath.login_manager import get_login_manager
 
         login_manager = get_login_manager()

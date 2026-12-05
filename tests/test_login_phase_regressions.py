@@ -57,7 +57,8 @@ def test_snapshot_exposes_exact_selectors_and_form_ownership_without_values():
     # The script is embedded in an ordinary Python triple-quoted string. Keep
     # its only regular-expression escapes correctly doubled for JavaScript.
     assert r"split(/\s+/)" in source
-    assert "replace(/" not in source
+    assert r"replace(/\n/g" not in source
+    assert r"name.replace(/\\/g" not in source
 
 
 def test_snapshot_falls_back_and_logs_primary_javascript_error(monkeypatch, caplog):

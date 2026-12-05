@@ -798,3 +798,35 @@ async def test_cancel_during_login_wizard_cancels_both_active_states_once(tmp_pa
     assert len(api.sent) == 1
     assert "ورود لغو شد" in api.last_text
     assert "گزینه نامعتبر" not in api.last_text
+
+
+async def test_login_wizard_input_is_redacted_from_incoming_update_logs(tmp_path, monkeypatch):
+    service, _api, store = make_service(tmp_path, monkeypatch)
+    store.set("telegram.chat_ids", ["777"])
+    _seed_per_user_llm(store, "777")
+    secret_text = "private-login-identifier-987654"
+    logged = []
+
+    class ActiveWizard:
+        async def on_text(self, text, message_id):
+            assert text == secret_text
+            assert message_id == 4242
+            return None
+
+    service._login_wizards["777"] = ActiveWizard()
+    monkeypatch.setattr(
+        service,
+        "_log_event",
+        lambda level, category, message_text, **fields: logged.append(
+            (level, category, message_text, fields)
+        ),
+    )
+
+    await service.handle_update(message(777, secret_text, 4242))
+
+    update_logs = [item for item in logged if item[1] == "update"]
+    assert update_logs
+    preview = update_logs[0][3]["preview"]
+    assert preview == "<redacted-user-secret>"
+    assert update_logs[0][3]["preview_redacted"] is True
+    assert secret_text not in repr(logged)

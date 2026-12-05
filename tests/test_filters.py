@@ -165,6 +165,7 @@ def test_pre_enrichment_filter_defers_detail_rules_but_keeps_exclusions():
         .allowed
     )
 
+
 def test_empty_profile_blocks_everything_until_it_is_filled():
     dec = ProjectFilter(FiltersConfig()).evaluate(make_project("ساخت اپ", budget=Budget(min=2_000_000)))
 

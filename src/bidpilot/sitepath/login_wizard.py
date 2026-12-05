@@ -220,11 +220,7 @@ class LoginWizard:
         return await self._handle(outcome)
 
     def _release_method_lease(self, reason: str, *, status: str | None = None) -> None:
-        if (
-            self.method_lease_claimed
-            and self.session is not None
-            and self.session.selected_method_id
-        ):
+        if self.method_lease_claimed and self.session is not None and self.session.selected_method_id:
             self.manager.release_method_learning(
                 self.site,
                 self.session.selected_method_id,
@@ -303,9 +299,7 @@ class LoginWizard:
                 self._release_method_lease("catalogue_refreshed")
                 if self.session.selected_method_id:
                     self.session.selected_method_id = ""
-                self.manager.save_catalog(
-                    self.site, outcome.catalog, owner_id=self.requester_id
-                )
+                self.manager.save_catalog(self.site, outcome.catalog, owner_id=self.requester_id)
             elif outcome.status == "structural" and self.session.selected_method_id:
                 self.manager.record_method(
                     self.site,
@@ -473,9 +467,7 @@ class LoginWizard:
                     f"{index}) <b>{escape(option.label)}</b>{recommended}{description}{availability}"
                 )
             if recommended_id and self.session.catalog and self.session.catalog.recommendation_reason:
-                lines.append(
-                    f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}"
-                )
+                lines.append(f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}")
             lines.append("شمارهٔ روش را بفرست؛ برای لغو /cancel.")
             lines.append(
                 "پس از انتخاب، جزئیات همان روش تحلیل می‌شود؛ مسیر آن فقط بعد از ورود موفق و تأییدشده "

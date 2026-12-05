@@ -422,3 +422,15 @@ def test_expected_next_phase_without_llm_is_transient_not_bad_login():
         assert outcome.status == "transient"
 
     run(go())
+
+
+def test_browser_diagnostic_locations_drop_query_and_token_like_path_segments():
+    host, path = LoginSession._url_location(
+        "https://cdn.example.test/assets/"
+        + ("a" * 48)
+        + "/login.js?token=private-query-token#fragment"
+    )
+    assert host == "cdn.example.test"
+    assert path == "/assets/<redacted>/login.js"
+    assert "private-query-token" not in path
+    assert "fragment" not in path

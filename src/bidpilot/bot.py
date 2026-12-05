@@ -4970,8 +4970,8 @@ class BotService:
 
             state = readiness(self.store)
             if not state["setup_completed"] or missing_steps(
-            self.store, chat_id=chat_id, include_recommended=False
-        ):
+                self.store, chat_id=chat_id, include_recommended=False
+            ):
                 # If per-user done but global missing, skip legacy setup and show dashboard
                 if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
                     self.store, chat_id

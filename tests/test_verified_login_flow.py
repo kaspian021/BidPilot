@@ -187,6 +187,7 @@ async def test_saved_cookie_is_not_preflighted_before_the_shared_login_route_is_
     assert started == [("777", "parscoders")]
     assert not any("ورود به حساب انجام نشد" in text for text in api.texts)
 
+
 async def test_manual_only_marketplace_rechecks_live_login_before_cookie_fallback(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

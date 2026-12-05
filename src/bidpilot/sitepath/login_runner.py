@@ -760,7 +760,19 @@ class LoginSession:
             except Exception:  # noqa: BLE001
                 return None
             return None
-        if self.path.expects_more and self.llm is not None and elapsed > 1.5 and len(self.path.phases) < 3:
+        if self.path.expects_more and elapsed > 1.5:
+            if len(self.path.phases) >= 3:
+                return LoginOutcome(
+                    "structural",
+                    "مسیر ورود بیش از سقف سه مرحلهٔ پشتیبانی‌شده ادامه دارد؛ مسیر باید دوباره تحلیل شود.",
+                    path=self.path,
+                )
+            if self.llm is None:
+                return LoginOutcome(
+                    "transient",
+                    "سرویس تحلیل مرحلهٔ بعدی در دسترس نیست؛ وضعیت ورود قطعی نیست.",
+                    path=self.path,
+                )
             phase, more, reason = await ll.describe_next_phase(page, self.llm, site=self.site)
             if phase is None:
                 if reason.startswith("blocked:rejected"):

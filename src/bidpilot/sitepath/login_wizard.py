@@ -464,7 +464,7 @@ class LoginWizard:
                 else ""
             )
             keyboard: list[list[dict[str, str]]] = []
-            for index, option in enumerate(self.method_options, 1):
+            for option in self.method_options:
                 description = f" — {escape(option.description)}" if option.description else ""
                 recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
                 availability = ""

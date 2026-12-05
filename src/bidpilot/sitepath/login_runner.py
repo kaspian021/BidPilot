@@ -172,12 +172,24 @@ class LoginSession:
         def on_request_failed(request: Any) -> None:
             try:
                 resource_type = str(getattr(request, "resource_type", "") or "")
-                if resource_type not in {"document", "script", "xhr", "fetch"}:
+                if resource_type not in {"document", "script", "stylesheet", "xhr", "fetch"}:
                     return
                 request_url = str(getattr(request, "url", "") or "")
-                if not same_site(request_url, self.base_url) and not self._monitor_external_auth:
-                    return  # third-party assets are intentionally blocked during discovery
                 host, path = self._url_location(request_url)
+                is_same_site = same_site(request_url, self.base_url)
+                parsed = urlsplit(request_url)
+                external_auth_candidate = bool(
+                    re.search(
+                        r"(?:^|[.-])(?:accounts?|identity|auth|sso|login)(?:[.-]|$)",
+                        parsed.hostname or "",
+                        re.IGNORECASE,
+                    )
+                    or re.search(
+                        r"/(?:auth|oauth2?|sso|login|log-in|signin|sign-in|token|session|identity|verify|verification|otp)(?:/|$)",
+                        parsed.path,
+                        re.IGNORECASE,
+                    )
+                )
                 obs.event(
                     "login_browser_request_failed",
                     logging.WARNING,
@@ -186,6 +198,9 @@ class LoginSession:
                     path=path,
                     method=str(getattr(request, "method", "") or ""),
                     resource_type=resource_type,
+                    same_site=is_same_site,
+                    external_auth_candidate=external_auth_candidate,
+                    monitor_external_auth=self._monitor_external_auth,
                 )
             except Exception:  # noqa: BLE001
                 pass

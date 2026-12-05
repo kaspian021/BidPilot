@@ -1337,53 +1337,72 @@ def mark_setup_complete(store: SettingsStore, *, complete: bool = True) -> None:
 PROOF_KEY = "run.proof"
 
 
-def preview_proof(store: SettingsStore) -> dict[str, Any]:
-    """The stored proof that a proposal was already built without sending it."""
-    raw = store.get(PROOF_KEY)
+def _preview_proof_key(chat_id: str | int | None = None) -> str:
+    return f"users.{str(chat_id).strip()}.run.proof" if chat_id is not None else PROOF_KEY
+
+
+def _preview_site(store: SettingsStore, chat_id: str | int | None = None) -> str:
+    if chat_id is not None:
+        from .per_user import get_user
+
+        site = get_user(store, chat_id, "marketplace.name")
+        names = get_user(store, chat_id, "marketplace.names")
+        if not site and isinstance(names, (list, tuple)) and names:
+            site = names[0]
+        if site:
+            return str(site)
+    return _current_marketplace(store)
+
+
+def preview_proof(store: SettingsStore, chat_id: str | int | None = None) -> dict[str, Any]:
+    """The stored proof that this user generated a proposal without sending it."""
+    raw = store.get(_preview_proof_key(chat_id))
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
-def preview_is_fresh(store: SettingsStore) -> bool:
-    """True when a preview/dry-run succeeded *for the site that is active now*."""
-    proof = preview_proof(store)
+def preview_is_fresh(store: SettingsStore, chat_id: str | int | None = None) -> bool:
+    """True only when this user's proof matches their currently selected site."""
+    proof = preview_proof(store, chat_id)
     if not proof.get("ok"):
         return False
     site = str(proof.get("site") or "")
-    return not site or site == _current_marketplace(store)
+    return not site or site == _preview_site(store, chat_id)
 
 
-def invalidate_preview_proof(store: SettingsStore) -> None:
-    """Invalidate any old live-mode proof after a failed preview attempt."""
+def invalidate_preview_proof(store: SettingsStore, chat_id: str | int | None = None) -> None:
+    """Invalidate this user's previous proof after a preview that generated no proposal."""
     store.set(
-        PROOF_KEY,
+        _preview_proof_key(chat_id),
         {
             "ok": False,
             "kind": "failed",
-            "site": _current_marketplace(store),
+            "site": _preview_site(store, chat_id),
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "note": "preview_did_not_generate_a_proposal",
         },
     )
 
-def mark_preview_ok(store: SettingsStore, kind: str = "preview", *, note: str = "") -> None:
-    """Remember that a real proposal was generated (``preview`` or ``dry_run``)."""
+
+def mark_preview_ok(
+    store: SettingsStore, kind: str = "preview", *, note: str = "", chat_id: str | int | None = None
+) -> None:
+    """Remember that a proposal was generated for this user and site."""
     store.set(
-        PROOF_KEY,
+        _preview_proof_key(chat_id),
         {
             "ok": True,
             "kind": kind,
-            "site": _current_marketplace(store),
+            "site": _preview_site(store, chat_id),
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "note": note[:300],
         },
     )
 
-
-def preview_proof_text(store: SettingsStore) -> str:
+def preview_proof_text(store: SettingsStore, chat_id: str | int | None = None) -> str:
     """Short Persian line for /status — empty when nothing proved yet."""
-    if not preview_is_fresh(store):
+    if not preview_is_fresh(store, chat_id):
         return ""
-    proof = preview_proof(store)
+    proof = preview_proof(store, chat_id)
     kind = "پیش‌نمایش" if proof.get("kind") != "dry_run" else "دور آزمایشی"
     return f"🎯 یک {kind} موفق ثبت شده — حالت واقعی باز است"
 
@@ -1472,7 +1491,7 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
             get_user(store, chat_id, "profile.import_error") or store.get("profile.import_error") or ""
         ),
         "bid_percent": bid_percent(store),  # TODO per-user
-        "preview": preview_is_fresh(store),
+        "preview": preview_is_fresh(store, chat_id=chat_id),
         "setup_completed": bool(store.get("setup.completed")),
         "full_name": full_name,
     }

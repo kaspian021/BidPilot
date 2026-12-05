@@ -728,10 +728,28 @@ class LoginSession:
         self.selected_version = None
         try:
             if method.trigger_selector:
-                if await self._page.locator(method.trigger_selector).count() != 1:
+                try:
+                    trigger_count = await self._page.locator(method.trigger_selector).count()
+                except Exception:
+                    trigger_count = 0
+                if trigger_count != 1:
+                    refreshed = (
+                        await ll.discover_login_methods(self._page, self.llm, self.site)
+                        if self.llm is not None
+                        else None
+                    )
+                    if refreshed is None:
+                        return LoginOutcome(
+                            "transient",
+                            "گزینهٔ انتخاب این روش تغییر کرده و فهرست جدید هنوز قابل تأیید نیست.",
+                        )
+                    self.catalog = refreshed
+                    self.selected_method_id = ""
                     return LoginOutcome(
-                        "structural",
-                        "گزینهٔ انتخاب روش ورود در صفحه پیدا نشد؛ فهرست روش‌ها باید دوباره تحلیل شود.",
+                        "choose_method",
+                        "فهرست روش‌های ورود سایت به‌روز شد.",
+                        options=list(refreshed.methods),
+                        catalog=refreshed,
                     )
                 await self._page.locator(method.trigger_selector).click(timeout=bs._STEP_TIMEOUT_MS)
                 await asyncio.sleep(0.5)
@@ -776,6 +794,12 @@ class LoginSession:
                         site=self.site,
                         method_id=method.id,
                         missing_count=len(missing),
+                    )
+                    self.selected_version = version
+                    return LoginOutcome(
+                        "structural",
+                        "ساختار مسیر همین روش تغییر کرده است و باید دوباره تحلیل شود.",
+                        path=path,
                     )
             if self.llm is None:
                 return LoginOutcome("failed", "برای تحلیل جزئیات این روش، سرویس هوش مصنوعی لازم است.")

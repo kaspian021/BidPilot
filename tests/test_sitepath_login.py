@@ -41,7 +41,12 @@ def serve(kind):
                     if "sess=ok" in (self.headers.get("Cookie") or "")
                     else self._send("", 302, {"Location": "/login"})
                 )
-            page = {"password": LOGIN_HTML, "otp": OTP_PHONE, "captcha": CAPTCHA}[kind]
+            page = {
+                "password": LOGIN_HTML,
+                "otp": OTP_PHONE,
+                "otp_unpredicted": LOGIN_HTML,
+                "captcha": CAPTCHA,
+            }[kind]
             self._send(page.format(notice="") if "{notice}" in page else page)
 
         def do_POST(self):
@@ -49,7 +54,7 @@ def serve(kind):
             ok = {
                 "/login": lambda: (
                     data.get("u") == ["09121234567"] and data.get("p") == ["secret"]
-                    if kind == "password"
+                    if kind in {"password", "otp_unpredicted"}
                     else data.get("phone") == ["09121234567"]
                 ),
                 "/verify": lambda: data.get("code") == ["1234"],
@@ -60,9 +65,17 @@ def serve(kind):
                     if ok
                     else self._send(OTP_PHONE.format(notice="<div class='alert'>شماره نامعتبر است</div>"))
                 )
+            if self.path == "/login" and kind == "otp_unpredicted":
+                return (
+                    self._send(OTP_CODE.format(notice=""))
+                    if ok
+                    else self._send(
+                        LOGIN_HTML.format(notice="<div class='alert'>نام کاربری یا رمز اشتباه است</div>")
+                    )
+                )
             if ok:
                 return self._send("", 302, {"Location": "/dashboard", "Set-Cookie": "sess=ok; Path=/"})
-            page = LOGIN_HTML if kind == "password" else OTP_CODE
+            page = LOGIN_HTML if kind in {"password", "otp_unpredicted"} else OTP_CODE
             self._send(page.format(notice="<div class='alert'>رمز عبور یا کد اشتباه است</div>"))
 
         def log_message(self, *a):
@@ -273,6 +286,33 @@ def test_learn_password_login_then_reuse_without_llm():
         done = await s2.submit(["09121234567", "secret"])
         await s2.close()
         assert done.status == "ok" and llm.calls == 0
+
+    try:
+        run(go())
+    finally:
+        srv.shutdown()
+
+
+def test_unpredicted_dynamic_otp_phase_is_discovered_from_the_changed_form():
+    srv, base = serve("otp_unpredicted")
+
+    async def go():
+        llm = LLM(PASSWORD_ANSWER, OTP_NEXT)
+        session = LoginSession(site="fake", base_url=base, login_url=base + "/login", llm=llm)
+        first = await session.open()
+        assert first.status == "need_input"
+        assert not session.path.expects_more
+
+        second = await session.submit(["09121234567", "secret"])
+        assert second.status == "need_input"
+        assert second.inputs[0].kind == "otp" and second.inputs[0].secret
+        assert llm.calls == 2
+
+        done = await session.submit(["1234"])
+        await session.close()
+        assert done.status == "ok"
+        assert len(done.path.phases) == 2
+        assert done.path.phases[1].inputs[0].kind == "otp"
 
     try:
         run(go())

@@ -434,3 +434,43 @@ def test_browser_diagnostic_locations_drop_query_and_token_like_path_segments():
     assert path == "/assets/<redacted>/login.js"
     assert "private-query-token" not in path
     assert "fragment" not in path
+
+
+def test_browser_diagnostics_log_blocked_external_scripts_without_url_secrets(monkeypatch):
+    captured = []
+    handlers = {}
+
+    class FakePage:
+        url = "https://market.example.test/login"
+
+        def on(self, event_name, callback):
+            handlers[event_name] = callback
+
+    monkeypatch.setattr(
+        login_runner.obs,
+        "event",
+        lambda name, level, **fields: captured.append((name, level, fields)),
+    )
+    session = LoginSession(site="market", base_url="https://market.example.test", path=None)
+    session._page = FakePage()
+    session._attach_browser_diagnostics()
+
+    class FailedRequest:
+        resource_type = "script"
+        method = "GET"
+        url = (
+            "https://cdn.example.test/assets/"
+            + ("a" * 48)
+            + ".js?token=private-query-token"
+        )
+
+    handlers["requestfailed"](FailedRequest())
+    matches = [item for item in captured if item[0] == "login_browser_request_failed"]
+    assert matches
+    fields = matches[0][2]
+    assert fields["host"] == "cdn.example.test"
+    assert fields["same_site"] is False
+    assert fields["resource_type"] == "script"
+    assert "<redacted>" in fields["path"]
+    assert "private-query-token" not in repr(captured)
+    assert ("login_browser_diagnostics_attached", logging.INFO, {"site": "market"}) in captured

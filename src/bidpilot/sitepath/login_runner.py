@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from .. import obs
+from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
 from . import login_learner as ll
 from .login_schema import LoginInput, LoginMethodOption, LoginPath
@@ -555,7 +556,7 @@ class LoginSession:
                 return None
             return None
         if self.path.expects_more and self.llm is not None and elapsed > 1.5 and len(self.path.phases) < 3:
-            phase, more, reason = await ll.describe_next_phase(page, self.llm)
+            phase, more, reason = await ll.describe_next_phase(page, self.llm, site=self.site)
             if phase is None:
                 return (
                     None

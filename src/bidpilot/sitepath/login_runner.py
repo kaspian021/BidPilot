@@ -219,29 +219,55 @@ class LoginSession:
                 {"selectors": selectors, "submitSelector": phase.submit_selector},
             )
             if not isinstance(details, dict):
-                return "structural", "ساختار فرم ورود قابل‌خواندن نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود."
+                return (
+                    "structural",
+                    "ساختار فرم ورود قابل‌خواندن نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
+                )
             if details.get("submitUnique") is False or details.get("selectorsUnique") is False:
-                return "structural", "انتخابگر فیلد یا دکمهٔ ورود یکتا نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود."
+                return (
+                    "structural",
+                    "انتخابگر فیلد یا دکمهٔ ورود یکتا نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
+                )
             if details.get("noForm"):
                 # JavaScript-driven login (no <form>): same-site-only routing + the no-secret-in-URL guard apply.
                 if details.get("missing"):
-                    return "structural", "یکی از فیلدهای ورود در صفحه پیدا نشد؛ مسیر باید دوباره تحلیل شود."
+                    return (
+                    "structural",
+                    "یکی از فیلدهای ورود در صفحه پیدا نشد؛ مسیر باید دوباره تحلیل شود.",
+                )
                 scheme_error = self._scheme_error()
                 return ("unsafe_form", scheme_error) if scheme_error else ("", "")
             # HTML forms default to GET when the method is omitted. Never infer that
             # JavaScript will prevent native submission; require an explicit POST form.
             if str(details.get("method") or "").strip() != "post":
-                return "unsafe_form", "فرم ورود با روش POST صریح تنظیم نشده است (روش پیش‌فرض فرم GET است)؛ ورود خودکار متوقف شد."
+                return (
+                    "unsafe_form",
+                    "فرم ورود با روش POST صریح تنظیم نشده است (روش پیش‌فرض فرم GET است)؛ "
+                    "ورود خودکار متوقف شد.",
+                )
             if not same_site(str(details.get("action") or ""), self.base_url):
-                return "unsafe_form", "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود."
+                return (
+                    "unsafe_form",
+                    "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود.",
+                )
             if str(details.get("target") or "") not in {"", "_self"}:
-                return "unsafe_form", "فرم ورود در پنجره یا مقصد دیگری باز می‌شود؛ ورود خودکار متوقف شد."
+                return (
+                    "unsafe_form",
+                    "فرم ورود در پنجره یا مقصد دیگری باز می‌شود؛ ورود خودکار متوقف شد.",
+                )
             if not bool(details.get("inputsSameForm")):
-                return "structural", "فیلدهای ورود و دکمهٔ ارسال متعلق به یک فرم نیستند؛ ارسال مسدود شد و مسیر باید دوباره تحلیل شود."
+                return (
+                    "structural",
+                    "فیلدهای ورود و دکمهٔ ارسال متعلق به یک فرم نیستند؛ "
+                    "ارسال مسدود شد و مسیر باید دوباره تحلیل شود.",
+                )
             scheme_error = self._scheme_error()
             return ("unsafe_form", scheme_error) if scheme_error else ("", "")
         except Exception as exc:  # noqa: BLE001 - unknown form semantics fail closed
-            return "structural", f"ساختار فرم ورود قابل‌اعتبارسنجی نیست ({type(exc).__name__})؛ ارسال متوقف شد."
+            return (
+                "structural",
+                f"ساختار فرم ورود قابل‌اعتبارسنجی نیست ({type(exc).__name__})؛ ارسال متوقف شد.",
+            )
 
     async def _phase_safety_error(self, phase: Any) -> str:
         """Backward-compatible message-only wrapper used by callers and focused tests."""

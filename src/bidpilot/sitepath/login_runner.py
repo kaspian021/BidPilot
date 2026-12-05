@@ -246,9 +246,9 @@ class LoginSession:
                 # JavaScript-driven login (no <form>): same-site-only routing + the no-secret-in-URL guard apply.
                 if details.get("missing"):
                     return (
-                    "structural",
-                    "یکی از فیلدهای ورود در صفحه پیدا نشد؛ مسیر باید دوباره تحلیل شود.",
-                )
+                        "structural",
+                        "یکی از فیلدهای ورود در صفحه پیدا نشد؛ مسیر باید دوباره تحلیل شود.",
+                    )
                 scheme_error = self._scheme_error()
                 return ("unsafe_form", scheme_error) if scheme_error else ("", "")
             # HTML forms default to GET when the method is omitted. Never infer that

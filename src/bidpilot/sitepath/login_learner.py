@@ -161,8 +161,10 @@ Choose input and submit controls from the visible snapshot only. Their exact sel
 For an HTML form, choose inputs and the submit control with the same non-negative "f" form index. Do not mix controls from separate forms.
 For a JavaScript-driven screen without a form, all chosen controls may have "f": -1.
 Answer: {{"phase":{{"pre_clicks":[],"inputs":[...],"submit_selector":"<exact s value>"}},"expects_more":false}}
-If the page now shows an error (wrong number/password) or no further input, answer {{"blocked":"<short reason>"}}.
-Never invent selectors, field names, steps, or URLs. If the correct next step is not visible in the snapshot, answer {{"blocked":"next step is not safely identifiable"}}."""
+If a visible site notice explicitly rejects the submitted identifier/code, answer {{"blocked":"rejected"}}.
+If there is no further input and no explicit rejection notice, answer {{"blocked":"no_next_phase"}}.
+If the next step cannot be identified safely from the visible controls, answer {{"blocked":"unrecognized"}}.
+Never use "rejected" unless the page visibly says the submitted value was rejected. Never invent selectors, field names, steps, or URLs."""
 
 
 @dataclass

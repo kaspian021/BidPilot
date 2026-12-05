@@ -4547,7 +4547,13 @@ class BotService:
                 pass
         site = wizard.site
         if result.status == "paused":
-            # The shared login path is globally unavailable until a successful re-learn.
+            # The wizard already sent the short user-facing paused notice.
+            return
+        if result.status != "ok" and result.reason == "bad_login":
+            await self.send(
+                chat_id,
+                "❌ سایت اطلاعات ورود را نپذیرفت. مشخصات حساب را بررسی کن و بعداً دوباره /market را اجرا کن.",
+            )
             return
         if result.status != "ok":
             try:
@@ -4565,12 +4571,9 @@ class BotService:
                     manager.mark_paused(site, reason=f"login_not_proven:{result.status}", owner_id=chat_id)
                 state = manager.state(site)
                 if state.get("login_state") not in {"ready", "manual_only"}:
-                    await self.send(
-                        chat_id,
-                        f"⏸ مسیر ورود «{escape(site_label(site))}» هنوز با ورود موفق تأیید نشده است؛ "
-                        "سایت برای همه غیرفعال می‌ماند. اطلاعات ورود یا کوکی دستی، جایگزین تأیید مسیر نیست. "
-                        "برای ادامه بعداً /market را بزن.",
-                    )
+                    from .sitepath.login_wizard import _user_facing_failure
+
+                    await self.send(chat_id, "⏸ " + _user_facing_failure(result.reason or "failed"))
                     return
             except Exception:  # noqa: BLE001
                 await self.send(chat_id, "⏸ وضعیت مسیر ورود قابل تأیید نیست؛ سایت برای امنیت متوقف می‌ماند.")
@@ -4588,8 +4591,8 @@ class BotService:
         set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
         await self.send(
             chat_id,
-            f"⚠️ ورود هوشمند «{escape(site_label(site))}» کامل نشد. "
-            "در صورت وجود کپچا یا ورود خارج از دامنه، می‌توانی نشست همین سایت را به‌صورت دستی متصل کنی.",
+            f"⚠️ ورود خودکار «{escape(site_label(site))}» در دسترس نیست. "
+            "پس از ورود مستقیم به همین سایت، نشست شخصی را می‌توانی از این مرحله متصل کنی.",
         )
         await self._start_flow(
             chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)

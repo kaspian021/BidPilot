@@ -228,10 +228,10 @@ class LoginSession:
                     return "structural", "یکی از فیلدهای ورود در صفحه پیدا نشد؛ مسیر باید دوباره تحلیل شود."
                 scheme_error = self._scheme_error()
                 return ("unsafe_form", scheme_error) if scheme_error else ("", "")
-            # An explicit GET would put the password in the address; an implicit method means the
-            # page handles the submit with JavaScript, which the guards above keep same-site.
-            if str(details.get("method") or "") not in {"", "post"}:
-                return "unsafe_form", "فرم ورود صراحتاً با روش GET کار می‌کند و رمز در آدرس می‌آید؛ فقط روش POST امن است و ورود خودکار متوقف شد."
+            # HTML forms default to GET when the method is omitted. Never infer that
+            # JavaScript will prevent native submission; require an explicit POST form.
+            if str(details.get("method") or "").strip() != "post":
+                return "unsafe_form", "فرم ورود با روش POST صریح تنظیم نشده است (روش پیش‌فرض فرم GET است)؛ ورود خودکار متوقف شد."
             if not same_site(str(details.get("action") or ""), self.base_url):
                 return "unsafe_form", "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود."
             if str(details.get("target") or "") not in {"", "_self"}:

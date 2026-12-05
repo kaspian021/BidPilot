@@ -81,7 +81,8 @@ def test_password_login_with_one_wrong_attempt_and_secret_deletion():
         assert "شماره موبایل" in sent[-1]
         assert await wiz.on_text("0912", 10) is None and deleted == [10]  # identifier is private too
         assert await wiz.on_text("bad", 11) is None and deleted == [10, 11]  # password is wiped
-        assert "رمز اشتباه" in " ".join(sent)
+        assert "اطلاعات ورود را نپذیرفت" in " ".join(sent)
+        assert "رمز اشتباه است" not in " ".join(sent)
         await wiz.on_text("0912", 12)
         res = await wiz.on_text("good", 13)
         return res
@@ -222,7 +223,8 @@ def test_stale_shared_route_sends_hourglass_and_reanalyzes_before_requesting_sec
     result = asyncio.run(wizard.start())
     assert result is None
     assert stickers == ["sent"]
-    assert "ساختار صفحهٔ ورود" in " ".join(sent)
+    assert "ورود خودکار" in " ".join(sent)
+    assert "selector missing" not in " ".join(sent)
     assert "شماره موبایل" in sent[-1]
 
 
@@ -239,4 +241,5 @@ def test_three_failures_and_captcha_fall_back_to_cookie():
     assert run(go()).status == "fallback"
     wiz2, s2, sent2, _ = make([LoginOutcome("captcha", message="c")])
     res2 = run(wiz2.start())
-    assert res2.status == "fallback" and res2.reason == "captcha" and "کپچا" in sent2[-1] and s2.closed
+    assert res2.status == "fallback" and res2.reason == "captcha" and s2.closed
+    assert not any("captcha" in item.lower() or "Error" in item for item in sent2)

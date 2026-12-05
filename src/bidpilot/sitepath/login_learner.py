@@ -37,22 +37,25 @@ _CAPTCHA_JS = """
 """
 _SNAPSHOT_JS = """
 () => {
-  const vis = (el) => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-  const forms = Array.from(document.forms);
+  const vis = (el) => {
+    try {
+      const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    } catch (_) { return false; }
+  };
+  const forms = Array.from(document.forms || []);
   const selectorFor = (el) => {
     const unique = (selector) => {
       try { return document.querySelectorAll(selector).length === 1; } catch (_) { return false; }
     };
+    const escapeIdent = (value) => {
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(value);
+      return '';
+    };
     const id = el.getAttribute('id') || '';
-    if (id) {
-      const candidate = '#' + CSS.escape(id);
-      if (unique(candidate)) return candidate;
-    }
-    const name = el.getAttribute('name') || '';
-    if (name) {
-      const escaped = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\a ');
-      const candidate = el.tagName.toLowerCase() + '[name="' + escaped + '"]';
+    const escapedId = id ? escapeIdent(id) : '';
+    if (escapedId) {
+      const candidate = '#' + escapedId;
       if (unique(candidate)) return candidate;
     }
     const parts = [];
@@ -60,8 +63,9 @@ _SNAPSHOT_JS = """
     while (node && node.nodeType === 1) {
       let part = node.tagName.toLowerCase();
       const nodeId = node.getAttribute('id') || '';
-      if (nodeId) {
-        const candidate = '#' + CSS.escape(nodeId);
+      const safeNodeId = nodeId ? escapeIdent(nodeId) : '';
+      if (safeNodeId) {
+        const candidate = '#' + safeNodeId;
         if (unique(candidate)) { parts.unshift(candidate); break; }
       }
       const parent = node.parentElement;
@@ -76,30 +80,119 @@ _SNAPSHOT_JS = """
     return unique(candidate) && document.querySelector(candidate) === el ? candidate : '';
   };
   const out = [];
-  for (const el of document.querySelectorAll('input,textarea,select,button,a,[role=tab],[role=button],label,form')) {
-    const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
-    if (tag === 'input' && type === 'hidden') continue;
-    if (tag !== 'form' && !vis(el)) continue;
-    const item = {t: tag};
-    for (const a of ['id', 'name', 'type', 'placeholder', 'autocomplete', 'inputmode', 'for', 'role', 'aria-label', 'href', 'action']) {
-      const v = el.getAttribute(a); if (v) item[a] = v.slice(0, 70);
+  const nodes = document.querySelectorAll('input,textarea,select,button,a,[role=tab],[role=button],label,form');
+  for (const el of nodes) {
+    try {
+      const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'input' && type === 'hidden') continue;
+      if (tag !== 'form' && !vis(el)) continue;
+      const item = {t: tag};
+      for (const a of ['id', 'name', 'type', 'placeholder', 'autocomplete', 'inputmode', 'for', 'role', 'aria-label', 'href', 'action']) {
+        const v = el.getAttribute(a); if (v) item[a] = v.slice(0, 70);
+      }
+      const cls = (el.getAttribute('class') || '').split(/\\s+/).filter(Boolean).slice(0, 3).join('.');
+      if (cls) item.c = cls.slice(0, 50);
+      if (tag === 'label' || tag === 'button' || tag === 'a' || el.getAttribute('role')) {
+        const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim(); if (txt) item.x = txt.slice(0, 50);
+      }
+      if (tag === 'form') {
+        item.f = forms.indexOf(el);
+      } else if (['input', 'textarea', 'select', 'button', 'a'].includes(tag) || el.getAttribute('role')) {
+        const form = el.form || el.closest('form');
+        item.f = form ? forms.indexOf(form) : -1;
+        try { item.s = selectorFor(el); } catch (_) { item.s = ''; }
+      }
+      out.push(item);
+      if (out.length >= 60) break;
+    } catch (_) {
+      // Ignore one unusual control; a single malformed widget must not abort the page snapshot.
     }
-    const cls = (el.getAttribute('class') || '').split(/\\s+/).filter(Boolean).slice(0, 3).join('.');
-    if (cls) item.c = cls.slice(0, 50);
-    if (tag === 'label' || tag === 'button' || tag === 'a' || el.getAttribute('role')) {
-      const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim(); if (txt) item.x = txt.slice(0, 50);
-    }
-    if (tag === 'form') {
-      item.f = forms.indexOf(el);
-    } else if (['input', 'textarea', 'select', 'button', 'a'].includes(tag) || el.getAttribute('role')) {
-      const form = el.form || el.closest('form');
-      item.f = form ? forms.indexOf(form) : -1;
-      item.s = selectorFor(el);
-    }
-    out.push(item);
-    if (out.length >= 60) break;
   }
   return out;
+}
+"""
+_SNAPSHOT_FALLBACK_JS = """
+() => {
+  const forms = Array.from(document.forms || []);
+  const isVisible = (el) => {
+    try {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    } catch (_) { return false; }
+  };
+  const selectorFor = (el) => {
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1) {
+      let part = node.tagName.toLowerCase();
+      const parent = node.parentElement;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter(child => child.tagName === node.tagName);
+        if (siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')';
+      }
+      parts.unshift(part);
+      const candidate = parts.join(' > ');
+      try {
+        if (document.querySelectorAll(candidate).length === 1 && document.querySelector(candidate) === el) {
+          return candidate;
+        }
+      } catch (_) {}
+      node = parent;
+    }
+    return '';
+  };
+  const out = [];
+  const nodes = document.querySelectorAll('input,textarea,select,button,a,[role=tab],[role=button],label,form');
+  for (const el of nodes) {
+    try {
+      const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'input' && type === 'hidden') continue;
+      if (tag !== 'form' && !isVisible(el)) continue;
+      const item = {t: tag};
+      for (const attr of ['id', 'name', 'type', 'placeholder', 'autocomplete', 'inputmode', 'for', 'role', 'aria-label', 'href', 'action']) {
+        const value = el.getAttribute(attr);
+        if (value) item[attr] = value.slice(0, 70);
+      }
+      if (tag === 'label' || tag === 'button' || tag === 'a' || el.getAttribute('role')) {
+        item.x = String(el.innerText || '').trim().slice(0, 50);
+      }
+      if (tag === 'form') {
+        item.f = forms.indexOf(el);
+      } else {
+        const form = el.form || el.closest('form');
+        item.f = form ? forms.indexOf(form) : -1;
+        item.s = selectorFor(el);
+      }
+      out.push(item);
+      if (out.length >= 60) break;
+    } catch (_) {}
+  }
+  return out;
+}
+"""
+_SNAPSHOT_FACTS_JS = """
+() => {
+  const selectors = 'input,textarea,select,button,a,[role=tab],[role=button],label,form';
+  const visible = (el) => {
+    try {
+      const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+    } catch (_) { return false; }
+  };
+  const nodes = Array.from(document.querySelectorAll(selectors));
+  return {
+    ready_state: document.readyState || '',
+    body_present: Boolean(document.body),
+    title_chars: String(document.title || '').length,
+    forms: document.forms ? document.forms.length : 0,
+    inputs: document.querySelectorAll('input:not([type=hidden]),textarea,select').length,
+    buttons: document.querySelectorAll('button,[role=button]').length,
+    links: document.querySelectorAll('a,[role=tab]').length,
+    visible_controls: nodes.filter(visible).length,
+    scripts: document.scripts ? document.scripts.length : 0,
+    frames: document.querySelectorAll('iframe').length
+  };
 }
 """
 
@@ -183,37 +276,166 @@ async def has_captcha(page: Any) -> bool:
         return False
 
 
+def _safe_error_text(exc: Exception, limit: int = 220) -> str:
+    """A short exception summary safe for terminal diagnostics (never a traceback or page data)."""
+    text = " ".join(str(exc).split())
+    return scrub_sensitive(text)[:limit]
+
+
+async def _page_facts(page: Any) -> dict[str, Any]:
+    try:
+        result = await page.evaluate(_SNAPSHOT_FACTS_JS)
+        return result if isinstance(result, dict) else {}
+    except Exception:
+        return {}
+
+
+def _snapshot_stats(snapshot_text: str) -> dict[str, int]:
+    try:
+        _, separator, body = snapshot_text.partition("\n")
+        items = json.loads(body) if separator else []
+        if not isinstance(items, list):
+            items = []
+    except (TypeError, ValueError):
+        items = []
+    return {
+        "controls": len(items),
+        "forms": sum(1 for item in items if item.get("t") == "form"),
+        "inputs": sum(1 for item in items if item.get("t") in {"input", "textarea", "select"}),
+        "buttons": sum(1 for item in items if item.get("t") in {"button", "a"}),
+        "selector_candidates": sum(1 for item in items if item.get("s")),
+    }
+
+
 async def snapshot(page: Any, site: str = "") -> str:
+    """Build a privacy-safe DOM inventory; fall back to a simpler collector on JS errors."""
+    started = time.monotonic()
+    page_url = str(getattr(page, "url", "") or "")
+    parsed_url = urlsplit(page_url)
+    facts: dict[str, Any] = {}
+    items: list[dict[str, Any]] = []
+    primary_error: Exception | None = None
+
     try:
         items = await page.evaluate(_SNAPSHOT_JS)
-    except Exception as exc:  # noqa: BLE001
-        items = []
-        obs.event("login_snapshot_dom_error", logging.WARNING, site=site, error_type=type(exc).__name__)
-    ctx = await bs._page_context(page)
-    head = f"path={ctx.get('path', '')} title={ctx.get('title', '')} notices={ctx.get('notices', [])}\n"
+        if not isinstance(items, list):
+            raise TypeError("snapshot script returned a non-list result")
+    except Exception as exc:  # noqa: BLE001 - record the exact safe failure then try a simpler script
+        primary_error = exc
+        facts = await _page_facts(page)
+        is_closed = False
+        try:
+            is_closed = bool(page.is_closed())
+        except Exception:
+            pass
+        try:
+            frame_count = len(page.frames)
+        except Exception:
+            frame_count = 0
+        obs.event(
+            "login_snapshot_dom_error",
+            logging.WARNING,
+            site=site,
+            stage="primary_collector",
+            error_type=type(exc).__name__,
+            error_message=_safe_error_text(exc),
+            host=parsed_url.hostname or "",
+            path=parsed_url.path or "",
+            page_closed=is_closed,
+            frame_count=frame_count,
+            **facts,
+        )
+        try:
+            items = await page.evaluate(_SNAPSHOT_FALLBACK_JS)
+            if not isinstance(items, list):
+                raise TypeError("fallback snapshot returned a non-list result")
+            obs.event(
+                "login_snapshot_fallback_succeeded",
+                logging.INFO,
+                site=site,
+                controls=len(items),
+                selector_candidates=sum(1 for item in items if item.get("s")),
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        except Exception as fallback_exc:  # noqa: BLE001 - fail closed if neither collector works
+            items = []
+            obs.event(
+                "login_snapshot_fallback_failed",
+                logging.ERROR,
+                site=site,
+                error_type=type(fallback_exc).__name__,
+                error_message=_safe_error_text(fallback_exc),
+                host=parsed_url.hostname or "",
+                path=parsed_url.path or "",
+                **facts,
+            )
+
+    try:
+        ctx = await bs._page_context(page)
+    except Exception as exc:  # noqa: BLE001 - page context is supplemental, not required for the DOM inventory
+        ctx = {}
+        obs.event(
+            "login_snapshot_context_error",
+            logging.WARNING,
+            site=site,
+            error_type=type(exc).__name__,
+            error_message=_safe_error_text(exc),
+            host=parsed_url.hostname or "",
+            path=parsed_url.path or "",
+        )
+
+    head = f"path={ctx.get('path', parsed_url.path or '')} title={ctx.get('title', '')} notices={ctx.get('notices', [])}\n"
     body = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
     result = scrub_sensitive(head + body)[:_SNAPSHOT_CHARS]
-    parsed_url = urlsplit(str(getattr(page, "url", "")))
+    stats = _snapshot_stats(result)
+    if not items:
+        if not facts:
+            facts = await _page_facts(page)
+        obs.event(
+            "login_snapshot_empty",
+            logging.WARNING,
+            site=site,
+            host=parsed_url.hostname or "",
+            path=parsed_url.path or "",
+            reason="collector_returned_no_controls",
+            primary_error=type(primary_error).__name__ if primary_error else "",
+            **facts,
+        )
     obs.event(
         "login_page_snapshot",
-        logging.DEBUG,
+        logging.INFO,
         site=site,
         host=parsed_url.hostname or "",
         path=parsed_url.path or "",
-        controls=len(items),
-        forms=sum(1 for item in items if item.get("t") == "form"),
-        inputs=sum(1 for item in items if item.get("t") in {"input", "textarea", "select"}),
-        buttons=sum(1 for item in items if item.get("t") in {"button", "a"}),
-        selector_candidates=sum(1 for item in items if item.get("s")),
+        **stats,
         controls_without_form=sum(1 for item in items if "f" in item and item.get("f") == -1),
         snapshot_chars=len(result),
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        collector="fallback" if primary_error else "primary",
     )
     return result
 
 
-async def _ask(llm: Any, prompt: str, page: Any, *, site: str = "") -> dict[str, Any] | None:
+async def _ask(
+    llm: Any,
+    prompt: str,
+    page: Any,
+    *,
+    site: str = "",
+    page_snapshot: str | None = None,
+) -> dict[str, Any] | None:
     started = time.monotonic()
-    page_snapshot = await snapshot(page, site=site)
+    if page_snapshot is None:
+        page_snapshot = await snapshot(page, site=site)
+    stats = _snapshot_stats(page_snapshot)
+    obs.event(
+        "login_llm_context_ready",
+        logging.INFO,
+        site=site,
+        **stats,
+        snapshot_chars=len(page_snapshot),
+        prompt_chars=len(prompt),
+    )
     try:
         resp = await llm.complete(_SYSTEM, f"{prompt}\n\nPage snapshot:\n{page_snapshot}", max_tokens=900)
     except Exception as exc:  # noqa: BLE001
@@ -269,11 +491,31 @@ async def describe_login_page(
         out.captcha, out.reason = True, "captcha"
         obs.event("login_learn_blocked", logging.WARNING, site=site, reason="captcha")
         return out
+    page_snapshot = await snapshot(page, site=site)
+    stats = _snapshot_stats(page_snapshot)
+    obs.event("login_learn_snapshot_ready", logging.INFO, site=site, **stats)
+    if stats["selector_candidates"] == 0:
+        out.reason, out.transient = "snapshot_empty", True
+        obs.event(
+            "login_learn_failed",
+            logging.WARNING,
+            site=site,
+            stage="snapshot",
+            reason="no_unique_visible_control_selectors",
+            **stats,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+        return out
+
     feedback = ""
     for attempt in (1, 2):
         try:
             answer = await _ask(
-                llm, f"{_PAGE_PROMPT}\n{('Site note: ' + hint) if hint else ''}\n{feedback}", page, site=site
+                llm,
+                f"{_PAGE_PROMPT}\n{('Site note: ' + hint) if hint else ''}\n{feedback}",
+                page,
+                site=site,
+                page_snapshot=page_snapshot if attempt == 1 else None,
             )
         except Exception as exc:  # noqa: BLE001
             out.reason, out.transient = f"llm_error:{type(exc).__name__}", True

@@ -897,6 +897,53 @@ class LoginSession:
                 return nxt
         return LoginOutcome("bad_login", "سایت بعد از ارسال، وارد‌شدن را تأیید نکرد.", path=self.path)
 
+    async def _unexpected_login_input_screen(self) -> bool:
+        """Detect a newly-rendered login step even when the first AI pass missed it."""
+        assert self.path is not None and self._page is not None
+        selectors = [item.selector for item in self.path.phases[self.phase].inputs]
+        try:
+            return bool(
+                await self._page.evaluate(
+                    """(previousSelectors) => {
+                        const visible = (el) => {
+                            if (!el) return false;
+                            const rect = el.getBoundingClientRect();
+                            const style = getComputedStyle(el);
+                            return rect.width > 0 && rect.height > 0
+                                && style.display !== 'none' && style.visibility !== 'hidden';
+                        };
+                        const previous = new Set();
+                        for (const selector of (previousSelectors || [])) {
+                            try {
+                                const element = document.querySelector(selector);
+                                if (element) previous.add(element);
+                            } catch (_) {}
+                        }
+                        if ([...previous].some(visible)) return false;
+                        const currentInputs = [...document.querySelectorAll(
+                            'input:not([type="hidden"]),textarea,select'
+                        )].filter(visible);
+                        const newInputs = currentInputs.filter(element => !previous.has(element));
+                        if (!newInputs.length) return false;
+                        const path = location.pathname || '';
+                        const authPath = /login|log-in|signin|sign-in|auth|verify|verification|otp|challenge/i.test(path);
+                        const pageText = (document.title || '') + ' '
+                            + (document.body ? document.body.innerText.slice(0, 1200) : '');
+                        const authNotice = /کد.{0,18}(?:تایید|تأیید)|(?:تایید|تأیید).{0,18}کد|verification code|one.?time code|security code|enter code/i.test(pageText);
+                        return authPath || authNotice;
+                    }""",
+                    selectors,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - optional detection must not interrupt login
+            obs.event(
+                "login_next_phase_probe_error",
+                logging.INFO,
+                site=self.site,
+                error_type=type(exc).__name__,
+            )
+            return False
+
     async def _next_screen(self, elapsed: float) -> LoginOutcome | None:
         assert self.path is not None and self._page is not None
         page = self._page
@@ -909,7 +956,10 @@ class LoginSession:
             except Exception:  # noqa: BLE001
                 return None
             return None
-        if self.path.expects_more and elapsed > 1.5:
+        discover_unpredicted_phase = (
+            not self.path.expects_more and await self._unexpected_login_input_screen()
+        )
+        if (self.path.expects_more or discover_unpredicted_phase) and elapsed > 1.5:
             if len(self.path.phases) >= 3:
                 return LoginOutcome(
                     "structural",

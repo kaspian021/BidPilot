@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 from bidpilot.sitepath import login_learner, login_runner
 from bidpilot.sitepath.login_runner import LoginSession
@@ -53,6 +54,98 @@ def test_snapshot_exposes_exact_selectors_and_form_ownership_without_values():
     assert "item.f = forms.indexOf(el)" in source
     assert "const form = el.form || el.closest('form')" in source
     assert ".value" not in source
+    # The script is embedded in an ordinary Python triple-quoted string. Keep
+    # its only regular-expression escapes correctly doubled for JavaScript.
+    assert r"split(/\s+/)" in source
+    assert "replace(/" not in source
+
+
+def test_snapshot_falls_back_and_logs_primary_javascript_error(monkeypatch, caplog):
+    class SnapshotPage:
+        url = "https://example.test/login"
+        frames = [object()]
+
+        def is_closed(self):
+            return False
+
+        async def evaluate(self, script):
+            if script == login_learner._SNAPSHOT_JS:
+                raise RuntimeError("SyntaxError: broken primary collector")
+            if script == login_learner._SNAPSHOT_FACTS_JS:
+                return {
+                    "ready_state": "complete",
+                    "body_present": True,
+                    "title_chars": 5,
+                    "forms": 1,
+                    "inputs": 1,
+                    "buttons": 1,
+                    "links": 0,
+                    "visible_controls": 3,
+                    "scripts": 2,
+                    "frames": 0,
+                }
+            if script == login_learner._SNAPSHOT_FALLBACK_JS:
+                return [
+                    {"t": "input", "s": "html > body > form > input", "f": 0},
+                    {"t": "button", "s": "html > body > form > button", "f": 0},
+                ]
+            raise AssertionError("unexpected page.evaluate script")
+
+    async def page_context(_page):
+        return {"path": "/login", "title": "Login", "notices": []}
+
+    monkeypatch.setattr(login_learner.bs, "_page_context", page_context)
+    caplog.set_level(logging.INFO, logger="bidpilot.event")
+
+    async def go():
+        result = await login_learner.snapshot(SnapshotPage(), site="example")
+        assert '"s":"html > body > form > input"' in result
+        assert '"s":"html > body > form > button"' in result
+        assert "primary collector" not in result
+
+    run(go())
+    assert "LOGIN_SNAPSHOT_DOM_ERROR" in caplog.text
+    assert "LOGIN_SNAPSHOT_FALLBACK_SUCCEEDED" in caplog.text
+    assert "controls=2" in caplog.text
+
+
+def test_empty_snapshot_stops_before_spending_an_llm_call(monkeypatch):
+    async def no_captcha(_page):
+        return False
+
+    async def empty_snapshot(_page, *, site=""):
+        return 'path=/login title=Login notices=[]\n[]'
+
+    class UnusedLLM:
+        calls = 0
+
+        async def complete(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("LLM must not be called for an empty DOM snapshot")
+
+    monkeypatch.setattr(login_learner, "has_captcha", no_captcha)
+    monkeypatch.setattr(login_learner, "snapshot", empty_snapshot)
+    llm = UnusedLLM()
+
+    async def go():
+        outcome = await login_learner.describe_login_page(object(), llm, "example")
+        assert outcome.path is None
+        assert outcome.transient is True
+        assert outcome.reason == "snapshot_empty"
+        assert llm.calls == 0
+
+    run(go())
+
+
+def test_telegram_failure_notice_never_contains_internal_diagnostic_text():
+    from bidpilot.sitepath.login_wizard import _user_facing_failure
+
+    internal = "blocked:No visible login inputs or controls are present in the snapshot."
+    for status in ("captcha", "external_auth", "unsafe_form", "structural", "transient", "failed"):
+        notice = _user_facing_failure(status)
+        assert internal not in notice
+        assert "SyntaxError" not in notice
+        assert "selector" not in notice.lower()
 
 
 def test_next_phase_retries_after_missing_or_ambiguous_selector(monkeypatch):

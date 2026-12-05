@@ -43,8 +43,8 @@ class LoginPathManager:
             parser=parse_login_path,
         )
 
-    def catalog(self, site: str) -> LoginMethodCatalog | None:
-        """Load the shared method inventory, migrating any previously verified legacy path."""
+    def catalog(self, site: str, *, migrate_legacy: bool = False) -> LoginMethodCatalog | None:
+        """Load the shared method inventory; migrate legacy paths only for the new wizard."""
         metadata = self.store.metadata(site)
         raw = metadata.get("login_method_catalog")
         if isinstance(raw, dict):
@@ -52,6 +52,8 @@ class LoginPathManager:
                 return parse_login_catalog(raw, site=site)
             except Exception:
                 log.warning("[LOGIN_CATALOG] invalid stored catalogue site=%s", site)
+        if not migrate_legacy:
+            return None
         legacy = self.store.active(site)
         if legacy is None:
             return None
@@ -431,7 +433,7 @@ class LoginPathManager:
     ) -> tuple[LoginSession, int | None]:
         """Create either the new catalogue-first flow or the legacy single-route session."""
         if catalog_mode:
-            catalog = self.catalog(site)
+            catalog = self.catalog(site, migrate_legacy=True)
             routes = {
                 method.id: route
                 for method in (catalog.methods if catalog is not None else [])

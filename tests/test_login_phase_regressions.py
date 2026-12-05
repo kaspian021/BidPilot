@@ -115,7 +115,7 @@ def test_empty_snapshot_stops_before_spending_an_llm_call(monkeypatch):
         return False
 
     async def empty_snapshot(_page, *, site=""):
-        return 'path=/login title=Login notices=[]\n[]'
+        return "path=/login title=Login notices=[]\n[]"
 
     class UnusedLLM:
         calls = 0
@@ -426,9 +426,7 @@ def test_expected_next_phase_without_llm_is_transient_not_bad_login():
 
 def test_browser_diagnostic_locations_drop_query_and_token_like_path_segments():
     host, path = LoginSession._url_location(
-        "https://cdn.example.test/assets/"
-        + ("a" * 48)
-        + "/login.js?token=private-query-token#fragment"
+        "https://cdn.example.test/assets/" + ("a" * 48) + "/login.js?token=private-query-token#fragment"
     )
     assert host == "cdn.example.test"
     assert path == "/assets/<redacted>/login.js"
@@ -458,11 +456,7 @@ def test_browser_diagnostics_log_blocked_external_scripts_without_url_secrets(mo
     class FailedRequest:
         resource_type = "script"
         method = "GET"
-        url = (
-            "https://cdn.example.test/assets/"
-            + ("a" * 48)
-            + ".js?token=private-query-token"
-        )
+        url = "https://cdn.example.test/assets/" + ("a" * 48) + ".js?token=private-query-token"
 
     handlers["requestfailed"](FailedRequest())
     matches = [item for item in captured if item[0] == "login_browser_request_failed"]

@@ -366,10 +366,7 @@ class LoginSession:
             if self.path is None:
                 if self.llm is None:
                     obs.event(
-                        "login_learn_unavailable",
-                        logging.ERROR,
-                        site=self.site,
-                        reason="llm_not_configured",
+                        "login_learn_unavailable", logging.ERROR, site=self.site, reason="llm_not_configured"
                     )
                     return LoginOutcome("failed", "برای تحلیل صفحهٔ ورود کلید هوش مصنوعی لازم است.")
                 learned = await ll.describe_login_page(self._page, self.llm, self.site, hint=self.hint)
@@ -390,11 +387,9 @@ class LoginSession:
                     logging.INFO,
                     site=self.site,
                     methods=len(self.path.methods) if self.path.methods else 1,
-                    phases=(
-                        sum(len(method.phases) for method in self.path.methods)
-                        if self.path.methods
-                        else len(self.path.phases)
-                    ),
+                    phases=sum(len(method.phases) for method in self.path.methods)
+                    if self.path.methods
+                    else len(self.path.phases),
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                 )
             phases_to_check = (
@@ -417,10 +412,7 @@ class LoginSession:
                 if len(self.path.methods) == 1:
                     return self.select_method(self.path.methods[0].id)
                 obs.event(
-                    "login_methods_offered",
-                    logging.INFO,
-                    site=self.site,
-                    method_count=len(self.path.methods),
+                    "login_methods_offered", logging.INFO, site=self.site, method_count=len(self.path.methods)
                 )
                 return LoginOutcome(
                     "choose_method",

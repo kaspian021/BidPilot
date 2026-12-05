@@ -3593,11 +3593,30 @@ class BotService:
                         if notes:
                             messages.append(notes)
                         rejected: dict[str, int] = {}
+                        pre_filter_preview = application.filter_preview(defer_budget=True)
                         filter_preview = application.filter_preview()
+                        enrich_project = getattr(source, "enrich_project", None)
                         proposals = 0
                         for project in projects:
                             if proposals >= limit:
                                 break
+                            decision = pre_filter_preview.evaluate(project)
+                            if not decision:
+                                key = decision.reason.split("—")[0].strip()[:90]
+                                rejected[key] = rejected.get(key, 0) + 1
+                                continue
+                            if enrich_project is not None:
+                                try:
+                                    enriched = await enrich_project(project)
+                                    if enriched is not None:
+                                        project = enriched
+                                except Exception as exc:  # detail is best-effort; strict filters still apply
+                                    import logging
+
+                                    logging.getLogger(__name__).warning(
+                                        "[PREVIEW][ENRICH-FAILED] source=%s id=%s error_type=%s",
+                                        name, project.external_id, type(exc).__name__
+                                    )
                             decision = filter_preview.evaluate(project)
                             if not decision:
                                 key = decision.reason.split("—")[0].strip()[:90]
@@ -3690,11 +3709,30 @@ class BotService:
                 messages.append(notes)
 
             rejected: dict[str, int] = {}
+            pre_filter_preview = application.filter_preview(defer_budget=True)
             filter_preview = application.filter_preview()
+            enrich_project = getattr(source, "enrich_project", None)
             proposals = 0
             for project in projects:
                 if proposals >= limit:
                     break
+                decision = pre_filter_preview.evaluate(project)
+                if not decision:
+                    key = decision.reason.split("—")[0].strip()[:90]
+                    rejected[key] = rejected.get(key, 0) + 1
+                    continue
+                if enrich_project is not None:
+                    try:
+                        enriched = await enrich_project(project)
+                        if enriched is not None:
+                            project = enriched
+                    except Exception as exc:  # detail is best-effort; strict filters still apply
+                        import logging
+
+                        logging.getLogger(__name__).warning(
+                            "[PREVIEW][ENRICH-FAILED] source=%s id=%s error_type=%s",
+                            name, project.external_id, type(exc).__name__
+                        )
                 decision = filter_preview.evaluate(project)
                 if not decision:
                     key = decision.reason.split("—")[0].strip()[:90]

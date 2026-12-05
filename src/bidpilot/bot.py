@@ -4419,16 +4419,19 @@ class BotService:
                 return True
         login_state = login_manager.state(site).get("login_state")
         if login_state == "manual_only":
-            set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
-            await self.send(
-                chat_id,
-                f"🔐 روش ورود «{escape(site_label(site))}» به کپچا یا سرویس هویت بیرونی وابسته است. "
-                "ربات آن را دور نمی‌زند؛ فقط نشست شخصی‌ای را می‌پذیرد که خودت در همان سایت ایجاد کرده‌ای. "
-                "این نشست رمزنگاری و توسط خود سایت بررسی می‌شود.",
+            # A previous CAPTCHA/external-auth verdict must not permanently skip
+            # discovery. Re-open the site's real login page; the wizard claims the
+            # relearning lease and only falls back to a user-owned cookie if the
+            # current page still proves that automatic login is unsafe.
+            from . import obs
+
+            obs.event(
+                "login_manual_only_recheck_requested",
+                logging.INFO,
+                site=site,
+                reason_code="previous_manual_only_verdict",
             )
-            await self._start_flow(
-                chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
-            )
+            await self._start_smart_login(chat_id, site)
             return True
         await self._start_smart_login(chat_id, site)
         return True

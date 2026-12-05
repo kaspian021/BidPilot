@@ -109,7 +109,12 @@ class LoginPathManager:
         """Save the first AI analysis provisionally; keep it inactive until a real login succeeds."""
         version = self.store.save_provisional(site, path, owner_id=owner_id)
         if version is None:
-            obs.event("login_path_pending_rejected", logging.WARNING, site=site, reason="another_owner_holds_lease")
+            obs.event(
+                "login_path_pending_rejected",
+                logging.WARNING,
+                site=site,
+                reason="another_owner_holds_lease",
+            )
             raise RuntimeError("another user owns this marketplace login validation")
         obs.event("login_path_saved_pending", logging.INFO, site=site, version=version)
         return version
@@ -146,7 +151,13 @@ class LoginPathManager:
             pending_owner="",
             login_state_reason=str(reason)[:160],
         )
-        obs.event("login_path_state_changed", logging.WARNING, site=site, state="manual_only", reason=str(reason)[:120])
+        obs.event(
+            "login_path_state_changed",
+            logging.WARNING,
+            site=site,
+            state="manual_only",
+            reason=str(reason)[:120],
+        )
 
     def mark_paused(self, site: str, *, reason: str, owner_id: str | None = None) -> None:
         metadata = self.store.metadata(site)
@@ -160,7 +171,13 @@ class LoginPathManager:
             relogin_started_at="",
             login_state_reason=str(reason)[:160],
         )
-        obs.event("login_path_state_changed", logging.WARNING, site=site, state="paused", reason=str(reason)[:120])
+        obs.event(
+            "login_path_state_changed",
+            logging.WARNING,
+            site=site,
+            state="paused",
+            reason=str(reason)[:120],
+        )
 
     def mark_ready(self, site: str, *, version: int | None = None) -> None:
         self.store.update_metadata(
@@ -220,13 +237,21 @@ class LoginPathManager:
         path = selected[1] if selected else None
         if path is not None:
             login_url = urljoin(base_url, path.login_path)
+        if pending is not None and selected is pending:
+            route_source = "pending"
+        elif selected and selected[0] is None:
+            route_source = "registered_seed"
+        elif selected:
+            route_source = "shared_verified"
+        else:
+            route_source = "live_ai_discovery"
         obs.event(
             "login_session_route_selected",
             logging.INFO,
             site=site,
             force_learn=force_learn,
             login_state=state.get("login_state"),
-            route_source=("pending" if pending is not None and selected is pending else "registered_seed" if selected and selected[0] is None else "shared_verified" if selected else "live_ai_discovery"),
+            route_source=route_source,
             route_version=selected[0] if selected else None,
             has_path=path is not None,
         )

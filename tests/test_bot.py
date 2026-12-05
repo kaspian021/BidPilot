@@ -778,6 +778,7 @@ async def test_cancel_during_login_wizard_cancels_both_active_states_once(tmp_pa
     service, api, store = make_service(tmp_path, monkeypatch)
     store.set("telegram.chat_ids", ["777"])
     _seed_per_user_llm(store, "777")
+    monkeypatch.setattr("bidpilot.bot.is_onboarding_blocked", lambda *_args: True)
     service._flows["777"] = object()
 
     class ActiveWizard:

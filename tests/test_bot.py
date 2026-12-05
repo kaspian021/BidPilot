@@ -429,7 +429,7 @@ async def test_failed_preview_does_not_unlock_live_mode(tmp_path, monkeypatch):
 
     assert not preview_is_fresh(store, chat_id="777")
     assert not preview_is_fresh(store, chat_id="888")
-    assert "هنوز آزمایش موفقی ثبت نشده" in api.last_text or "پیش‌نمایش واقعی تولید نشد" in api.last_text
+    assert "متن پیشنهاد واقعی تولید نشد" in api.last_text
     assert not any("آزمایش انجام شد" in message for _, message, _ in api.sent)
 
 

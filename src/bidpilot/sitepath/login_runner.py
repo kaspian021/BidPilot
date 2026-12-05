@@ -21,7 +21,7 @@ from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
 from . import login_learner as ll
 from .login_schema import LoginInput, LoginMethodOption, LoginPath
-from .login_catalog import LoginMethodCatalog, LoginMethodSummary
+from .login_catalog import LoginMethodCatalog
 
 log = logging.getLogger(__name__)
 

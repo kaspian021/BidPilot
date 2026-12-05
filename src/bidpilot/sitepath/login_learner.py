@@ -18,7 +18,8 @@ from .. import obs
 from ..jsonparse import parse_json_object
 from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
-from .login_schema import LoginPath, LoginPhase, parse_login_path
+from .login_schema import LoginMethodOption, LoginPath, LoginPhase, parse_login_path
+from .login_catalog import LoginMethodCatalog, LoginMethodSummary, parse_login_catalog
 from .schema import PlaybookError
 
 log = logging.getLogger(__name__)
@@ -757,3 +758,236 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
         reason="not_understood",
     )
     return None, False, "not_understood"
+
+
+
+_METHOD_CATALOG_PROMPT = """Inspect this marketplace login page and identify every distinct login method that is visibly offered.
+This is a DISCOVERY ONLY step: do not analyze input fields, password fields, OTP phases, or submit controls.
+Use only visible tabs/buttons/links and visible text in the supplied page snapshot. Do not infer hidden or undocumented methods.
+Return at most four methods. Each method must have:
+- id: short stable ASCII id (password, sms, email, etc.)
+- label: concise natural Persian option label
+- description: short Persian explanation based only on visible evidence
+- trigger_selector: exact selector copied from an observed snapshot item's s field when a visible tab/button/link must be clicked to activate the method; use an empty string only for the login form already displayed when this page opened.
+Choose the simplest supported same-site method as recommended_method_id. Do not recommend external OAuth/identity-provider flows, CAPTCHA-dependent flows, or any method that would require bypassing access controls. Omit methods that cannot be safely selected from visible same-site controls.
+Put the recommended method first in the methods array. Give a short Persian recommendation_reason based on observed steps only.
+Answer with one JSON object:
+{"login_path":"/same-host/path","methods":[{"id":"password","label":"ورود با رمز عبور","description":"...","trigger_selector":""},{"id":"sms","label":"ورود با کد پیامکی","description":"...","trigger_selector":"<exact snapshot s>"}],"recommended_method_id":"password","recommendation_reason":"..."}
+If no safe login method can be identified, answer {"blocked":"short reason"}.
+Never invent selectors, methods, fields, or claims about security."""
+
+
+_SELECTED_METHOD_PROMPT = """The user selected one specific login method from the site's previously discovered method catalogue.
+Now analyze ONLY the currently selected method in detail and describe its complete visible login form.
+Use exact controls from the current snapshot. Every selected input and submit control must use an exact non-empty snapshot item s selector.
+For a normal HTML form, all inputs and the submit control must share the same non-negative f form index. A JavaScript-driven screen may use f=-1 controls.
+Each input must use kind identifier|password|otp|extra and a natural Persian label. Never copy or infer any field value.
+Return one JSON object:
+{"phases":[{"pre_clicks":[],"inputs":[{"kind":"identifier","label":"ایمیل یا شماره موبایل","selector":"<exact s>"}],"submit_selector":"<exact s>"}],"expects_more":false,"logged_in_markers":["<site-specific text visible only after successful login>"],"user_note":"<short Persian instruction>"}
+Each phase needs at least one real input and one visible submit control. Use at most three phases and four inputs per phase.
+If a later phase is not visible yet, return only the current phase and set expects_more=true when appropriate; it will be analyzed after the user submits the current screen.
+Do not describe alternative login methods in this response. Never bypass CAPTCHA, MFA, OAuth, rate limits, or external identity providers.
+If this selected method is not present or cannot be described safely, answer {"blocked":"short reason"}."""
+
+
+async def discover_login_methods(
+    page: Any, llm: Any, site: str
+) -> LoginMethodCatalog | None:
+    """Discover and rank the visible site-wide login choices without learning form paths."""
+    page_url = urlsplit(str(getattr(page, "url", "") or ""))
+    if await has_captcha(page):
+        obs.event("login_method_catalog_blocked", logging.WARNING, site=site, reason="captcha")
+        return None
+    page_snapshot = await snapshot(page, site=site)
+    stats = _snapshot_stats(page_snapshot)
+    if stats["selector_candidates"] == 0:
+        obs.event("login_method_catalog_failed", logging.WARNING, site=site, reason="snapshot_empty")
+        return None
+    feedback = ""
+    for attempt in (1, 2):
+        try:
+            answer = await _ask(
+                llm,
+                f"{_METHOD_CATALOG_PROMPT}\n{feedback}".rstrip(),
+                page,
+                site=site,
+                page_snapshot=page_snapshot if attempt == 1 else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_method_catalog_failed",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+            )
+            return None
+        if not answer:
+            feedback = "Return one valid JSON object only, with a methods array and recommended_method_id."
+            continue
+        if answer.get("blocked"):
+            obs.event(
+                "login_method_catalog_blocked",
+                logging.WARNING,
+                site=site,
+                reason="model_blocked",
+            )
+            return None
+        try:
+            answer.setdefault("login_path", page_url.path or "/login")
+            methods = answer.get("methods")
+            if isinstance(methods, list) and len(methods) > 4:
+                obs.event(
+                    "login_method_catalog_capped",
+                    logging.WARNING,
+                    site=site,
+                    returned_count=len(methods),
+                    accepted_count=4,
+                )
+                answer["methods"] = methods[:4]
+            catalog = parse_login_catalog({**answer, "site": site}, site=site)
+            valid = []
+            for method in catalog.methods:
+                if method.trigger_selector:
+                    missing = await _selectors_exist(page, [method.trigger_selector])
+                    if missing:
+                        obs.event(
+                            "login_method_catalog_selector_missing",
+                            logging.WARNING,
+                            site=site,
+                            method_id=method.id,
+                        )
+                        continue
+                valid.append(method)
+            if not valid:
+                raise ValueError("no methods have safe visible selection controls")
+            recommended = catalog.recommended_method_id
+            if recommended not in {item.id for item in valid}:
+                recommended = valid[0].id
+            catalog = catalog.model_copy(
+                update={"methods": valid, "recommended_method_id": recommended}
+            )
+            obs.event(
+                "login_method_catalog_succeeded",
+                logging.INFO,
+                site=site,
+                method_count=len(catalog.methods),
+                recommended_method_id=catalog.recommended_method_id,
+            )
+            return catalog
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_method_catalog_validation_failed",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+            )
+            feedback = (
+                "Your prior catalogue was invalid. Return one to four methods, unique ids, a "
+                "recommended_method_id that exactly matches one id, and only exact visible s selectors. "
+                "Do not include phases or input fields."
+            )
+    obs.event("login_method_catalog_failed", logging.ERROR, site=site, reason="not_understood")
+    return None
+
+
+async def describe_selected_login_method(
+    page: Any,
+    llm: Any,
+    site: str,
+    method: LoginMethodSummary,
+) -> LoginLearnOutcome:
+    """Learn the selected method's detailed path only; the caller saves it after proven login."""
+    out = LoginLearnOutcome()
+    page_url = urlsplit(str(getattr(page, "url", "") or ""))
+    if await has_captcha(page):
+        out.captcha, out.reason = True, "captcha"
+        return out
+    feedback = ""
+    for attempt in (1, 2):
+        prompt = (
+            f"{_SELECTED_METHOD_PROMPT}\n"
+            f"Selected method id: {method.id}\n"
+            f"Selected method label: {method.label}\n"
+            f"Observed description: {method.description}\n"
+            f"{feedback}"
+        )
+        try:
+            answer = await _ask(llm, prompt, page, site=site)
+        except Exception as exc:  # noqa: BLE001
+            out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
+            return out
+        if not answer:
+            feedback = "Return one valid JSON object only. Include a non-empty phases array."
+            continue
+        if answer.get("blocked"):
+            out.reason = f"blocked:{str(answer['blocked'])[:100]}"
+            return out
+        try:
+            raw_phases = answer.get("phases")
+            if not isinstance(raw_phases, list) or not raw_phases:
+                raise ValueError("selected method has no phases")
+            if len(raw_phases) > 3:
+                raw_phases = raw_phases[:3]
+            phases = [LoginPhase.model_validate(item) for item in raw_phases]
+            selectors = [
+                selector
+                for phase in phases
+                for selector in (
+                    *phase.pre_clicks,
+                    *(item.selector for item in phase.inputs),
+                    phase.submit_selector,
+                )
+            ]
+            missing = await _selectors_exist(page, selectors)
+            if missing:
+                raise ValueError("a selected method selector is missing or ambiguous")
+            option = LoginMethodOption(
+                id=method.id,
+                label=method.label,
+                description=method.description,
+                phases=phases,
+                logged_in_markers=answer.get("logged_in_markers") or [],
+                user_note=str(answer.get("user_note") or ""),
+                expects_more=bool(answer.get("expects_more", False)),
+            )
+            path = parse_login_path(
+                {
+                    "site": site,
+                    "login_path": page_url.path or "/login",
+                    "phases": [phase.model_dump(mode="json") for phase in phases],
+                    "methods": [option.model_dump(mode="json")],
+                    "active_method_id": method.id,
+                    "logged_in_markers": option.logged_in_markers,
+                    "user_note": option.user_note,
+                    "expects_more": option.expects_more,
+                    "origin": "learned",
+                },
+                site=site,
+            )
+            out.path, out.reason = path, "selected_method_learned"
+            obs.event(
+                "login_selected_method_learned",
+                logging.INFO,
+                site=site,
+                method_id=method.id,
+                phase_count=len(phases),
+                attempt=attempt,
+            )
+            return out
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_selected_method_validation_failed",
+                logging.WARNING,
+                site=site,
+                method_id=method.id,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+            )
+            feedback = (
+                "The previous path failed validation. Return one to three phases, each with at least "
+                "one input and an exact visible submit_selector. Copy only selectors from snapshot s fields."
+            )
+    out.reason = "not_understood"
+    return out

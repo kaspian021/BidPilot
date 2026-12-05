@@ -3725,9 +3725,7 @@ class BotService:
 
             user_scope = _user_scope
             config_name = str(
-                get_user(self.store, chat_id, "marketplace.name")
-                or self.store.get("marketplace.name")
-                or ""
+                get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or ""
             )
         else:
             config_name = str(self.store.get("marketplace.name") or "")

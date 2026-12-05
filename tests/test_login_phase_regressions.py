@@ -204,6 +204,20 @@ def test_form_ownership_mismatch_is_structural_but_external_action_is_unsafe():
 
         session._page = _Page(
             details={
+                "action": "https://example.test/login",
+                "method": "post",
+                "target": "_self",
+                "inputsSameForm": True,
+                "submitUnique": False,
+                "selectorsUnique": True,
+            }
+        )
+        status, message = await session._phase_safety_check(phase)
+        assert status == "structural"
+        assert "یکتا" in message
+
+        session._page = _Page(
+            details={
                 "action": "https://identity-provider.test/collect",
                 "method": "post",
                 "target": "_self",

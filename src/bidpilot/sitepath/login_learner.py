@@ -760,7 +760,6 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
     return None, False, "not_understood"
 
 
-
 _METHOD_CATALOG_PROMPT = """Inspect this marketplace login page and identify every distinct login method that is visibly offered.
 This is a DISCOVERY ONLY step: do not analyze input fields, password fields, OTP phases, or submit controls.
 Use only visible tabs/buttons/links and visible text in the supplied page snapshot. Do not infer hidden or undocumented methods.

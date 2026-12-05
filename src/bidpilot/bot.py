@@ -515,17 +515,29 @@ class BotService:
                 if update.get("callback_query")
                 else ("document" if (update.get("message") or {}).get("document") else "message")
             )
-            txt_preview = str(
-                (update.get("message") or {}).get("text")
-                or update.get("callback_query", {}).get("data")
-                or ""
-            )[:200]
+            incoming_text = str((update.get("message") or {}).get("text") or "")
+            chat_key = str(chat_id)
+            active_flow = self._flows.get(chat_key)
+            active_question = getattr(active_flow, "current", None) if active_flow is not None else None
+            is_secret_flow = getattr(active_question, "kind", "") == "secret"
+            is_login_input = chat_key in self._login_wizards and bool(incoming_text) and not incoming_text.startswith("/")
+            is_sensitive_input = is_secret_flow or is_login_input
+            txt_preview = (
+                "<redacted-user-secret>"
+                if is_sensitive_input
+                else str(
+                    incoming_text
+                    or update.get("callback_query", {}).get("data")
+                    or ""
+                )[:200]
+            )
             self._log_event(
                 "DEBUG",
                 "update",
                 f"incoming {update_type}",
                 chat_id=str(chat_id),
                 preview=txt_preview,
+                preview_redacted=is_sensitive_input,
                 raw_type=update_type,
             )
         except Exception:

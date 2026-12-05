@@ -95,6 +95,10 @@ class LoginMethodCatalog(BaseModel):
             raise ValueError("login method ids must be unique")
         if self.recommended_method_id not in ids:
             raise ValueError("recommended method must be in the catalogue")
+        # Exactly one method may be the form already shown on initial page load.
+        # All other alternatives need a real, visible selector to activate them.
+        if len(self.methods) > 1 and sum(not item.trigger_selector for item in self.methods) > 1:
+            raise ValueError("each additional login method needs its own visible trigger selector")
         # Keep the recommended choice first so every client has a consistent order.
         if ids[0] != self.recommended_method_id:
             self.methods = [

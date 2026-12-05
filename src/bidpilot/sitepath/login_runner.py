@@ -272,6 +272,7 @@ class LoginSession:
             current = urlsplit(str(self._page.url))
             obs.event("login_navigation_completed", logging.DEBUG, site=self.site, http_status=getattr(nav, "status", None), host=current.hostname or "", path=current.path or "", elapsed_ms=int((time.monotonic() - started) * 1000))
             if nav is not None and nav.status >= 400:
+                obs.event("login_navigation_http_error", logging.WARNING, site=self.site, http_status=nav.status, route_source="stored" if self.path is not None else "ai_discovery")
                 if self.path is not None and nav.status in (404, 410):
                     return LoginOutcome(
                         "structural",
@@ -280,6 +281,7 @@ class LoginSession:
                     )
                 return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
             if not same_site(str(self._page.url), self.base_url) or self._external_request_blocked:
+                obs.event("login_open_blocked", logging.WARNING, site=self.site, reason="external_auth", current_host=urlsplit(str(self._page.url)).hostname or "", external_request_blocked=self._external_request_blocked)
                 return LoginOutcome(
                     "external_auth",
                     "صفحهٔ ورود به دامنه یا سرویس بیرونی وابسته است؛ اطلاعات حساب به آن مقصد ارسال نمی‌شود.",
@@ -309,6 +311,7 @@ class LoginSession:
                         selector for selector in selectors if await self._page.locator(selector).count() == 0
                     ]
                 except Exception as exc:  # noqa: BLE001
+                    obs.event("login_stored_route_check_error", logging.ERROR, site=self.site, error_type=type(exc).__name__)
                     return LoginOutcome(
                         "structural",
                         f"بررسی ساختار فرم ورود با خطا روبه‌رو شد ({type(exc).__name__}).",
@@ -340,10 +343,12 @@ class LoginSession:
             for phase in phases_to_check:
                 safety_error = await self._phase_safety_error(phase)
                 if safety_error:
+                    obs.event("login_open_blocked", logging.WARNING, site=self.site, reason="unsafe_form", detail=scrub_sensitive(safety_error)[:160])
                     return LoginOutcome("unsafe_form", safety_error, path=self.path)
             if self.path.methods:
                 if len(self.path.methods) == 1:
                     return self.select_method(self.path.methods[0].id)
+                obs.event("login_methods_offered", logging.INFO, site=self.site, method_count=len(self.path.methods))
                 return LoginOutcome(
                     "choose_method",
                     "چند روش ورود در این سایت شناسایی شد.",
@@ -358,6 +363,7 @@ class LoginSession:
 
     def select_method(self, method_id: str) -> LoginOutcome:
         """Select one AI-verified method without changing other saved alternatives."""
+        obs.event("login_method_selected", logging.INFO, site=self.site, method_id=method_id)
         assert self.path is not None
         method = next((item for item in self.path.methods if item.id == method_id), None)
         if method is None:
@@ -402,6 +408,7 @@ class LoginSession:
                 await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
                 await asyncio.sleep(0.3)
                 if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                    obs.event("login_submit_blocked", logging.WARNING, site=self.site, reason="external_auth_after_method_switch", current_host=urlsplit(str(page.url)).hostname or "", external_request_blocked=self._external_request_blocked)
                     return LoginOutcome(
                         "external_auth",
                         "انتخاب روش ورود صفحه را به مقصد بیرونی هدایت کرد؛ اطلاعات حساب ارسال نمی‌شود.",
@@ -410,6 +417,7 @@ class LoginSession:
             # A tab or method switch may replace the form after the first check.
             safety_error = await self._phase_safety_error(phase)
             if safety_error:
+                obs.event("login_submit_blocked", logging.WARNING, site=self.site, reason="unsafe_form_after_method_switch", detail=scrub_sensitive(safety_error)[:160])
                 return LoginOutcome("unsafe_form", safety_error, path=self.path)
             self._secrets = [v for v in values if len(v) >= 4]
             self._secret_in_url = False
@@ -422,8 +430,10 @@ class LoginSession:
             # Re-check the form after all values are filled but before any submit event.
             safety_error = await self._phase_safety_error(phase)
             if safety_error:
+                obs.event("login_submit_blocked", logging.WARNING, site=self.site, reason="unsafe_form_after_fill", detail=scrub_sensitive(safety_error)[:160])
                 return LoginOutcome("unsafe_form", safety_error, path=self.path)
             if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                obs.event("login_submit_blocked", logging.WARNING, site=self.site, reason="external_auth_before_submit", current_host=urlsplit(str(page.url)).hostname or "", external_request_blocked=self._external_request_blocked)
                 return LoginOutcome(
                     "external_auth",
                     "مقصد ورود پس از تکمیل فرم تغییر کرد؛ اطلاعات حساب ارسال نمی‌شود.",

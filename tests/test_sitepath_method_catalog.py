@@ -125,8 +125,6 @@ def test_unconfirmed_method_path_is_not_persisted(tmp_path):
 
     assert manager.stored_method("sample", "password") is None
 
-
-
 def test_method_learning_leases_are_exclusive_per_method_not_per_site(tmp_path):
     manager = LoginPathManager(PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path))
 

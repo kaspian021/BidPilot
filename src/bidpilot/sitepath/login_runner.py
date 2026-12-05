@@ -1280,8 +1280,7 @@ class LoginSession:
                 logging.WARNING,
                 site=self.site,
                 same_site_cookie_count=sum(
-                    bool(c.get("name")) and _cookie_matches(str(c.get("domain", "")), host)
-                    for c in cookies
+                    bool(c.get("name")) and _cookie_matches(str(c.get("domain", "")), host) for c in cookies
                 ),
             )
             return LoginOutcome(

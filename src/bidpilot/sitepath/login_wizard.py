@@ -16,6 +16,7 @@ from typing import Any
 from .login_manager import LoginPathManager
 from .login_runner import LoginOutcome, LoginSession
 from .login_schema import LoginInput, LoginMethodOption
+from .login_catalog import LoginMethodSummary
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ class LoginWizard:
     session: LoginSession | None = None
     version: int | None = None
     inputs: list[LoginInput] = field(default_factory=list)
-    method_options: list[LoginMethodOption] = field(default_factory=list)
+    method_options: list[Any] = field(default_factory=list)
     values: list[str] = field(default_factory=list)
     bad_attempts: int = 0
     finished: bool = False
@@ -138,6 +139,7 @@ class LoginWizard:
             llm=self.llm,
             user_agent=self.user_agent,
             force_learn=force_learn,
+            catalog_mode=True,
         )
         outcome = await self.session.open()
         return await self._handle(outcome)
@@ -171,7 +173,11 @@ class LoginWizard:
                 return None
             self.method_options = []
             await self.send(f"✅ روش «{escape(selected.label)}» انتخاب شد.")
-            outcome = self.session.select_method(selected.id)
+            if getattr(self.session, "catalog_mode", False):
+                outcome = await self.session.select_catalog_method(selected.id)
+                self.version = getattr(self.session, "selected_version", None)
+            else:
+                outcome = self.session.select_method(selected.id)
             return await self._handle(outcome)
         current = self.inputs[len(self.values)]
         if current.secret and message_id is not None:
@@ -250,7 +256,21 @@ class LoginWizard:
 
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
-        self.manager.record(self.site, self.version, self.session, outcome, owner_id=self.requester_id)
+        if getattr(self.session, "catalog_mode", False):
+            if outcome.catalog is not None:
+                self.manager.save_catalog(
+                    self.site, outcome.catalog, owner_id=self.requester_id
+                )
+            elif outcome.status in {"ok", "structural"} and self.session.selected_method_id:
+                self.manager.record_method(
+                    self.site,
+                    self.session.selected_method_id,
+                    getattr(self.session, "selected_version", None),
+                    self.session,
+                    outcome,
+                )
+        else:
+            self.manager.record(self.site, self.version, self.session, outcome, owner_id=self.requester_id)
         try:
             from .. import obs
 
@@ -292,6 +312,25 @@ class LoginWizard:
                         "بعداً دوباره از /market تلاش کن."
                     )
                     return await self._finish(WizardResult("paused", reason="pending_save_failed"))
+        if (
+            outcome.status == "structural"
+            and outcome.path is not None
+            and getattr(self.session, "catalog_mode", False)
+            and self.session.selected_method_id
+        ):
+            if self.send_hourglass is not None:
+                await self.send_hourglass()
+            await self.send(
+                f"⏳ مسیر روش «{escape(self.session.selected_method_id)}» تغییر کرده است؛ "
+                "فقط همین روش را دوباره تحلیل می‌کنم."
+            )
+            fresh = await self.session.select_catalog_method(
+                self.session.selected_method_id, force_learn=True
+            )
+            if fresh.status == "need_input":
+                self.version = None
+                return await self._handle(fresh)
+            return await self._finish(WizardResult("fallback", reason=fresh.status))
         if outcome.status == "structural" and outcome.path is not None:
             if self.send_hourglass is not None:
                 await self.send_hourglass()
@@ -350,25 +389,25 @@ class LoginWizard:
             self.method_options = list(outcome.options)
             lines = [
                 f"🔐 <b>روش‌های ورود شناسایی‌شده برای «{escape(self.label)}»</b>",
-                "یکی از روش‌های زیر را انتخاب کن:",
+                "روش‌ها در فهرست سراسری همین سایت ثبت شده‌اند. یکی را انتخاب کن:",
             ]
+            recommended_id = (
+                self.session.catalog.recommended_method_id
+                if getattr(self.session, "catalog_mode", False) and self.session.catalog is not None
+                else ""
+            )
             for index, option in enumerate(self.method_options, 1):
                 description = f" — {escape(option.description)}" if option.description else ""
-                lines.append(f"{index}) <b>{escape(option.label)}</b>{description}")
-                kinds = {item.kind for phase in option.phases for item in phase.inputs}
-                if "password" in kinds and "otp" in kinds:
-                    security = "نیازمند گذرواژه و کد یک‌بارمصرف؛ هر دو فقط برای همین ورود مصرف می‌شوند."
-                elif "password" in kinds:
-                    security = "گذرواژه فقط در مرورگر ایزوله برای همین ورود مصرف می‌شود."
-                elif "otp" in kinds:
-                    security = "این روش به کد یک‌بارمصرف وابسته است؛ کد فقط برای همین نشست مصرف می‌شود."
-                else:
-                    security = "این روش فقط شناسه یا اطلاعات غیررمزیِ نمایش‌داده‌شده را می‌خواهد."
-                lines.append(f"   🔒 {security}")
+                recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
+                lines.append(f"{index}) <b>{escape(option.label)}</b>{recommended}{description}")
+            if recommended_id and self.session.catalog and self.session.catalog.recommendation_reason:
+                lines.append(
+                    f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}"
+                )
             lines.append("شمارهٔ روش را بفرست؛ برای لغو /cancel.")
             lines.append(
-                "🔒 امنیت: رمز و کد یک‌بارمصرف فقط در مرورگر ایزوله وارد می‌شوند و در مسیر مشترک ذخیره نمی‌شوند؛ "
-                "مسیر مشترک فقط مراحل و انتخابگرهای بدون اطلاعات حساب را نگه می‌دارد."
+                "پس از انتخاب، جزئیات همان روش تحلیل می‌شود؛ مسیر آن فقط بعد از ورود موفق و تأییدشده "
+                "برای همهٔ کاربران ذخیره خواهد شد."
             )
             await self.send("\n".join(lines))
             return None

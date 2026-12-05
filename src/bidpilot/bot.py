@@ -4590,14 +4590,22 @@ class BotService:
 
                 manager = get_login_manager()
                 state = manager.state(site)
+                method_id = str(getattr(wizard.session, "selected_method_id", "") or "")
                 if result.reason in {"captcha", "external_auth", "unsafe_form"}:
-                    manager.mark_manual_only(
-                        site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
-                    )
+                    if method_id and manager.catalog(site) is not None:
+                        manager.mark_method_manual_only(
+                            site, method_id, reason=f"manual_auth_required:{result.reason}"
+                        )
+                    else:
+                        manager.mark_manual_only(
+                            site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
+                        )
                 elif state.get("login_state") == "relearning" and str(
                     state.get("relogin_owner") or ""
                 ) == str(chat_id):
-                    manager.mark_paused(site, reason=f"login_not_proven:{result.status}", owner_id=chat_id)
+                    # This lease protects only first-time catalogue discovery. A failed
+                    # individual method must not pause other verified methods for the site.
+                    manager.mark_paused(site, reason=f"catalogue_not_proven:{result.status}", owner_id=chat_id)
                 state = manager.state(site)
                 if state.get("login_state") not in {"ready", "manual_only"}:
                     from .sitepath.login_wizard import _user_facing_failure

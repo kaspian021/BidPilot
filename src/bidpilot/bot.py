@@ -4670,7 +4670,10 @@ class BotService:
                         site, reason=f"catalogue_not_proven:{result.status}", owner_id=chat_id
                     )
                 state = manager.state(site)
-                if state.get("login_state") not in {"ready", "manual_only"}:
+                if state.get("login_state") not in {"ready", "manual_only"} and result.reason not in {
+                    "transient",
+                    "llm_error",
+                }:
                     from .sitepath.login_wizard import _user_facing_failure
 
                     await self.send(chat_id, "⏸ " + _user_facing_failure(result.reason or "failed"))

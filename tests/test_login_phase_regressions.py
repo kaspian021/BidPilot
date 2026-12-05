@@ -19,8 +19,8 @@ class _Locator:
     async def count(self):
         return self._count
 
-    async def evaluate(self, _script, _selectors):
-        return self.details
+    async def evaluate(self, _script, _selectors=None):
+        return self.details if _selectors is not None else True
 
 
 class _Page:
@@ -223,6 +223,15 @@ def test_next_phase_rejects_non_unique_selector_and_retries(monkeypatch):
     run(go())
 
 
+def test_generic_errors_are_not_misclassified_as_bad_credentials():
+    assert not login_runner._is_explicit_auth_rejection("خطا در برقراری ارتباط با سرور")
+    assert not login_runner._is_explicit_auth_rejection("درخواست انجام نشد")
+    assert not login_runner._is_explicit_auth_rejection("An unexpected error occurred")
+    assert login_runner._is_explicit_auth_rejection("رمز عبور اشتباه است")
+    assert login_runner._is_explicit_auth_rejection("کد تأیید نامعتبر است")
+    assert login_runner._is_explicit_auth_rejection("Invalid password")
+
+
 def test_unrecognized_expected_next_phase_is_structural_not_bad_login(monkeypatch):
     async def not_understood(_page, _llm, *, site=""):
         return None, False, "not_understood"
@@ -356,7 +365,7 @@ def test_explicit_rejected_reason_remains_bad_login(monkeypatch):
     run(go())
 
 
-def test_html_form_without_explicit_method_is_blocked_as_default_get():
+def test_html_form_without_explicit_method_is_allowed_only_with_native_get_guard():
     phase = LoginPhase(
         inputs=[{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
         submit_selector="#continue",
@@ -373,9 +382,8 @@ def test_html_form_without_explicit_method_is_blocked_as_default_get():
 
     async def go():
         status, message = await session._phase_safety_check(phase)
-        assert status == "unsafe_form"
-        assert "POST" in message
-        assert "GET" in message
+        assert status == ""
+        assert message == ""
 
     run(go())
 

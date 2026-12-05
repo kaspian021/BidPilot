@@ -1559,7 +1559,9 @@ def logs_cmd(
 
 @app.command("login-probe")
 def login_probe(
-    target: str = typer.Argument(..., help="site key (ponisha, parscoders, karlancer, ...) or a login-page URL"),
+    target: str = typer.Argument(
+        ..., help="site key (ponisha, parscoders, karlancer, ...) or a login-page URL"
+    ),
     save: str = typer.Option("", "--save", help="also write the report to this JSON file"),
 ) -> None:
     """Describe a site's login page (structure only: no cookies, no values) for diagnosis."""

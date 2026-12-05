@@ -326,7 +326,9 @@ class LoginWizard:
             try:
                 from .. import obs
 
-                obs.event("login_blocked", site=self.site, status=outcome.status, detail=str(outcome.message)[:240])
+                obs.event(
+                    "login_blocked", site=self.site, status=outcome.status, detail=str(outcome.message)[:240]
+                )
             except Exception:  # noqa: BLE001
                 pass
         reasons = {

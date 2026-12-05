@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from .. import obs
+from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
 from . import login_learner as ll
 from .login_schema import LoginInput, LoginMethodOption, LoginPath
@@ -240,9 +242,20 @@ class LoginSession:
 
     async def open(self) -> LoginOutcome:
         """Open the login page; learn the path when none is known. Returns need_input or a failure."""
+        started = time.monotonic()
+        target = urlsplit(self.login_url)
+        obs.event(
+            "login_open_started",
+            logging.INFO,
+            site=self.site,
+            route_source="stored" if self.path is not None else "ai_discovery",
+            host=target.hostname or "",
+            path=target.path or "",
+        )
         try:
             from playwright.async_api import async_playwright
         except ImportError:
+            obs.event("login_open_unavailable", logging.ERROR, site=self.site, reason="playwright_missing")
             return LoginOutcome(
                 "transient", "افزونهٔ مرورگر نصب نیست (python -m playwright install chromium)."
             )
@@ -263,7 +276,24 @@ class LoginSession:
             self._page.set_default_timeout(12_000)
             nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
             await bs._settle_page(self._page)
+            current = urlsplit(str(self._page.url))
+            obs.event(
+                "login_navigation_completed",
+                logging.DEBUG,
+                site=self.site,
+                http_status=getattr(nav, "status", None),
+                host=current.hostname or "",
+                path=current.path or "",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             if nav is not None and nav.status >= 400:
+                obs.event(
+                    "login_navigation_http_error",
+                    logging.WARNING,
+                    site=self.site,
+                    http_status=nav.status,
+                    route_source="stored" if self.path is not None else "ai_discovery",
+                )
                 if self.path is not None and nav.status in (404, 410):
                     return LoginOutcome(
                         "structural",
@@ -272,12 +302,21 @@ class LoginSession:
                     )
                 return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
             if not same_site(str(self._page.url), self.base_url) or self._external_request_blocked:
+                obs.event(
+                    "login_open_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason="external_auth",
+                    current_host=urlsplit(str(self._page.url)).hostname or "",
+                    external_request_blocked=self._external_request_blocked,
+                )
                 return LoginOutcome(
                     "external_auth",
                     "صفحهٔ ورود به دامنه یا سرویس بیرونی وابسته است؛ اطلاعات حساب به آن مقصد ارسال نمی‌شود.",
                     path=self.path,
                 )
             if await ll.has_captcha(self._page):
+                obs.event("login_open_blocked", logging.WARNING, site=self.site, reason="captcha")
                 return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
             if self.path is not None:
                 # Validate every offered method before asking for a password or OTP.
@@ -300,12 +339,25 @@ class LoginSession:
                         selector for selector in selectors if await self._page.locator(selector).count() == 0
                     ]
                 except Exception as exc:  # noqa: BLE001
+                    obs.event(
+                        "login_stored_route_check_error",
+                        logging.ERROR,
+                        site=self.site,
+                        error_type=type(exc).__name__,
+                    )
                     return LoginOutcome(
                         "structural",
                         f"بررسی ساختار فرم ورود با خطا روبه‌رو شد ({type(exc).__name__}).",
                         path=self.path,
                     )
                 if missing:
+                    obs.event(
+                        "login_stored_route_mismatch",
+                        logging.WARNING,
+                        site=self.site,
+                        missing_count=len(missing),
+                        selector_sample=scrub_sensitive(missing[0])[:100],
+                    )
                     return LoginOutcome(
                         "structural",
                         "ساختار یکی از روش‌های ورود تغییر کرده است؛ پیش از دریافت رمز باید مسیر دوباره تحلیل شود.",
@@ -313,12 +365,33 @@ class LoginSession:
                     )
             if self.path is None:
                 if self.llm is None:
+                    obs.event(
+                        "login_learn_unavailable", logging.ERROR, site=self.site, reason="llm_not_configured"
+                    )
                     return LoginOutcome("failed", "برای تحلیل صفحهٔ ورود کلید هوش مصنوعی لازم است.")
                 learned = await ll.describe_login_page(self._page, self.llm, self.site, hint=self.hint)
                 if learned.path is None:
                     status = "captcha" if learned.captcha else "transient" if learned.transient else "failed"
+                    obs.event(
+                        "login_open_learning_failed",
+                        logging.ERROR,
+                        site=self.site,
+                        status=status,
+                        reason=learned.reason,
+                        elapsed_ms=int((time.monotonic() - started) * 1000),
+                    )
                     return LoginOutcome(status, f"صفحهٔ ورود تحلیل نشد ({learned.reason}).")
                 self.path, self.learned_live = learned.path, True
+                obs.event(
+                    "login_open_learning_ready",
+                    logging.INFO,
+                    site=self.site,
+                    methods=len(self.path.methods) if self.path.methods else 1,
+                    phases=sum(len(method.phases) for method in self.path.methods)
+                    if self.path.methods
+                    else len(self.path.phases),
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
             phases_to_check = (
                 [method.phases[0] for method in self.path.methods]
                 if self.path.methods
@@ -327,10 +400,20 @@ class LoginSession:
             for phase in phases_to_check:
                 safety_error = await self._phase_safety_error(phase)
                 if safety_error:
+                    obs.event(
+                        "login_open_blocked",
+                        logging.WARNING,
+                        site=self.site,
+                        reason="unsafe_form",
+                        detail=scrub_sensitive(safety_error)[:160],
+                    )
                     return LoginOutcome("unsafe_form", safety_error, path=self.path)
             if self.path.methods:
                 if len(self.path.methods) == 1:
                     return self.select_method(self.path.methods[0].id)
+                obs.event(
+                    "login_methods_offered", logging.INFO, site=self.site, method_count=len(self.path.methods)
+                )
                 return LoginOutcome(
                     "choose_method",
                     "چند روش ورود در این سایت شناسایی شد.",
@@ -340,10 +423,18 @@ class LoginSession:
             return self._need_input()
         except Exception as exc:  # noqa: BLE001
             log.warning("[LOGIN] open failed site=%s error_type=%s", self.site, type(exc).__name__)
+            obs.event(
+                "login_open_exception",
+                logging.ERROR,
+                site=self.site,
+                error_type=type(exc).__name__,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             return LoginOutcome("transient", f"باز کردن صفحهٔ ورود با خطا متوقف شد ({type(exc).__name__}).")
 
     def select_method(self, method_id: str) -> LoginOutcome:
         """Select one AI-verified method without changing other saved alternatives."""
+        obs.event("login_method_selected", logging.INFO, site=self.site, method_id=method_id)
         assert self.path is not None
         method = next((item for item in self.path.methods if item.id == method_id), None)
         if method is None:
@@ -369,21 +460,53 @@ class LoginSession:
 
     # ---------------------------------------------------------------- submit
     async def submit(self, values: list[str]) -> LoginOutcome:
+        started = time.monotonic()
         if self._page is None or self.path is None:
             return LoginOutcome("failed", "نشست ورود بسته شده است؛ دوباره شروع کن.")
         if self.expired:
             return LoginOutcome("failed", "زمان این ورود تمام شد؛ دوباره شروع کن.")
         page, phase = self._page, self.path.phases[self.phase]
+        obs.event(
+            "login_submit_started",
+            logging.INFO,
+            site=self.site,
+            phase=self.phase,
+            input_count=len(phase.inputs),
+            pre_click_count=len(phase.pre_clicks),
+        )
         if len(values) != len(phase.inputs):
+            obs.event(
+                "login_submit_rejected",
+                logging.WARNING,
+                site=self.site,
+                reason="input_count_mismatch",
+                expected=len(phase.inputs),
+                received=len(values),
+            )
             return LoginOutcome("failed", "تعداد مقدارها با فرم ورود نمی‌خواند.")
         safety_error = await self._phase_safety_error(phase)
         if safety_error:
+            obs.event(
+                "login_submit_blocked",
+                logging.WARNING,
+                site=self.site,
+                reason="unsafe_form",
+                detail=scrub_sensitive(safety_error)[:160],
+            )
             return LoginOutcome("unsafe_form", safety_error, path=self.path)
         try:
             for selector in phase.pre_clicks:
                 await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
                 await asyncio.sleep(0.3)
                 if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                    obs.event(
+                        "login_submit_blocked",
+                        logging.WARNING,
+                        site=self.site,
+                        reason="external_auth_after_method_switch",
+                        current_host=urlsplit(str(page.url)).hostname or "",
+                        external_request_blocked=self._external_request_blocked,
+                    )
                     return LoginOutcome(
                         "external_auth",
                         "انتخاب روش ورود صفحه را به مقصد بیرونی هدایت کرد؛ اطلاعات حساب ارسال نمی‌شود.",
@@ -392,6 +515,13 @@ class LoginSession:
             # A tab or method switch may replace the form after the first check.
             safety_error = await self._phase_safety_error(phase)
             if safety_error:
+                obs.event(
+                    "login_submit_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason="unsafe_form_after_method_switch",
+                    detail=scrub_sensitive(safety_error)[:160],
+                )
                 return LoginOutcome("unsafe_form", safety_error, path=self.path)
             self._secrets = [v for v in values if len(v) >= 4]
             self._secret_in_url = False
@@ -404,8 +534,23 @@ class LoginSession:
             # Re-check the form after all values are filled but before any submit event.
             safety_error = await self._phase_safety_error(phase)
             if safety_error:
+                obs.event(
+                    "login_submit_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason="unsafe_form_after_fill",
+                    detail=scrub_sensitive(safety_error)[:160],
+                )
                 return LoginOutcome("unsafe_form", safety_error, path=self.path)
             if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                obs.event(
+                    "login_submit_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason="external_auth_before_submit",
+                    current_host=urlsplit(str(page.url)).hostname or "",
+                    external_request_blocked=self._external_request_blocked,
+                )
                 return LoginOutcome(
                     "external_auth",
                     "مقصد ورود پس از تکمیل فرم تغییر کرد؛ اطلاعات حساب ارسال نمی‌شود.",
@@ -418,12 +563,29 @@ class LoginSession:
             await page.locator(phase.submit_selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
         except Exception as exc:  # noqa: BLE001 - an element of the stored path is gone
             self._monitor_external_auth = False
+            obs.event(
+                "login_submit_exception",
+                logging.ERROR,
+                site=self.site,
+                error_type=type(exc).__name__,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             return LoginOutcome(
                 "structural", f"فرم ورود مطابق مسیر ذخیره‌شده پیدا نشد ({type(exc).__name__}).", path=self.path
             )
         try:
             outcome = await self._after_submit()
+            obs.event(
+                "login_submit_completed",
+                logging.INFO if outcome.status in {"ok", "need_input"} else logging.WARNING,
+                site=self.site,
+                status=outcome.status,
+                phase=self.phase,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                next_input_count=len(outcome.inputs),
+            )
             if self._secret_in_url:
+                obs.event("login_submit_blocked", logging.ERROR, site=self.site, reason="secret_in_url")
                 return LoginOutcome(
                     "unsafe_form",
                     "سایت می‌خواست رمز یا کد را در آدرس صفحه بفرستد؛ ربات مانع شد.",
@@ -535,7 +697,7 @@ class LoginSession:
                 return None
             return None
         if self.path.expects_more and self.llm is not None and elapsed > 1.5 and len(self.path.phases) < 3:
-            phase, more, reason = await ll.describe_next_phase(page, self.llm)
+            phase, more, reason = await ll.describe_next_phase(page, self.llm, site=self.site)
             if phase is None:
                 return (
                     None

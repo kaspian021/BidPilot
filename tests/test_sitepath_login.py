@@ -468,8 +468,10 @@ JS_NOFORM = """<html><body><div><input id="u"><input id="p" type="password"><but
   if (r.ok) { document.cookie = 'sess=ok; path=/'; document.body.innerHTML = '<a>خروج از حساب</a>'; }
   else { document.body.insertAdjacentHTML('beforeend', "<div class='alert'>رمز عبور اشتباه است</div>"); }
 };</script></body></html>"""
-JS_LEAKY = JS_NOFORM.replace("fetch('/api/login', {method:'POST', body: JSON.stringify({u: u.value, p: p.value})})",
-                             "fetch('/api/login?p=' + encodeURIComponent(p.value))")
+JS_LEAKY = JS_NOFORM.replace(
+    "fetch('/api/login', {method:'POST', body: JSON.stringify({u: u.value, p: p.value})})",
+    "fetch('/api/login?p=' + encodeURIComponent(p.value))",
+)
 JS_IMPLICIT_FORM = """<html><body><form onsubmit="event.preventDefault(); fetch('/api/login', {method:'POST', body: p.value}).then(r => {
   if (r.ok) { document.cookie='sess=ok; path=/'; document.body.innerHTML='<a>خروج از حساب</a>'; } });">
 <input id="u"><input id="p" type="password"><button id="go">ورود</button></form></body></html>"""
@@ -500,7 +502,7 @@ def test_javascript_logins_without_explicit_form_method_are_allowed():
     for page in (JS_NOFORM, JS_IMPLICIT_FORM):
         srv, base = serve_js(page)
 
-        async def go():
+        async def go(base: str = base):
             s = LoginSession(site="fake", base_url=base, login_url=base + "/login", llm=LLM(PASSWORD_ANSWER))
             first = await s.open()
             assert first.status == "need_input", first.message

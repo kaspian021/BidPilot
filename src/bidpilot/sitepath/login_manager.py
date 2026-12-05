@@ -109,15 +109,27 @@ class LoginPathManager:
         """Save the first AI analysis provisionally; keep it inactive until a real login succeeds."""
         version = self.store.save_provisional(site, path, owner_id=owner_id)
         if version is None:
+            obs.event(
+                "login_path_pending_rejected", logging.WARNING, site=site, reason="another_owner_holds_lease"
+            )
             raise RuntimeError("another user owns this marketplace login validation")
+        obs.event("login_path_saved_pending", logging.INFO, site=site, version=version)
         return version
 
     def mark_relearning(self, site: str, *, owner_id: str, reason: str = "path_mismatch") -> bool:
-        return self.store.claim_metadata(
+        claimed = self.store.claim_metadata(
             site,
             owner_id=owner_id,
             login_state_reason=str(reason)[:160],
         )
+        obs.event(
+            "login_path_relearning_claim",
+            logging.INFO if claimed else logging.WARNING,
+            site=site,
+            claimed=claimed,
+            reason=str(reason)[:120],
+        )
+        return claimed
 
     def mark_manual_only(self, site: str, *, reason: str, owner_id: str | None = None) -> None:
         """Disable shared automation and require each user to authenticate manually."""
@@ -136,6 +148,13 @@ class LoginPathManager:
             pending_owner="",
             login_state_reason=str(reason)[:160],
         )
+        obs.event(
+            "login_path_state_changed",
+            logging.WARNING,
+            site=site,
+            state="manual_only",
+            reason=str(reason)[:120],
+        )
 
     def mark_paused(self, site: str, *, reason: str, owner_id: str | None = None) -> None:
         metadata = self.store.metadata(site)
@@ -149,6 +168,9 @@ class LoginPathManager:
             relogin_started_at="",
             login_state_reason=str(reason)[:160],
         )
+        obs.event(
+            "login_path_state_changed", logging.WARNING, site=site, state="paused", reason=str(reason)[:120]
+        )
 
     def mark_ready(self, site: str, *, version: int | None = None) -> None:
         self.store.update_metadata(
@@ -161,6 +183,7 @@ class LoginPathManager:
             pending_owner="",
             validated_version=version,
         )
+        obs.event("login_path_state_changed", logging.INFO, site=site, state="ready", version=version)
 
     def stored(self, site: str) -> tuple[int, LoginPath] | None:
         """The shared path, unless it is globally paused or needs a refresh."""
@@ -207,6 +230,24 @@ class LoginPathManager:
         path = selected[1] if selected else None
         if path is not None:
             login_url = urljoin(base_url, path.login_path)
+        obs.event(
+            "login_session_route_selected",
+            logging.INFO,
+            site=site,
+            force_learn=force_learn,
+            login_state=state.get("login_state"),
+            route_source=(
+                "pending"
+                if pending is not None and selected is pending
+                else "registered_seed"
+                if selected and selected[0] is None
+                else "shared_verified"
+                if selected
+                else "live_ai_discovery"
+            ),
+            route_version=selected[0] if selected else None,
+            has_path=path is not None,
+        )
         return (
             LoginSession(
                 site=site,
@@ -230,6 +271,15 @@ class LoginPathManager:
         owner_id: str | None = None,
     ) -> None:
         """Remember what happened: save proven paths, count structural breakage of stored ones."""
+        obs.event(
+            "login_validation_outcome",
+            logging.INFO if outcome.status == "ok" else logging.WARNING,
+            site=site,
+            status=outcome.status,
+            route_version=version,
+            learned_live=session.learned_live,
+            has_path=outcome.path is not None,
+        )
         if outcome.status == "ok" and outcome.path is not None:
             metadata = self.store.metadata(site)
             pending_version = metadata.get("pending_version")

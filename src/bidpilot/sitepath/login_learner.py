@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from .. import obs
 from ..jsonparse import parse_json_object
 from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
@@ -131,20 +133,58 @@ async def has_captcha(page: Any) -> bool:
         return False
 
 
-async def snapshot(page: Any) -> str:
+async def snapshot(page: Any, site: str = "") -> str:
     try:
         items = await page.evaluate(_SNAPSHOT_JS)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         items = []
+        obs.event("login_snapshot_dom_error", logging.WARNING, site=site, error_type=type(exc).__name__)
     ctx = await bs._page_context(page)
     head = f"path={ctx.get('path', '')} title={ctx.get('title', '')} notices={ctx.get('notices', [])}\n"
     body = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
-    return scrub_sensitive(head + body)[:_SNAPSHOT_CHARS]
+    result = scrub_sensitive(head + body)[:_SNAPSHOT_CHARS]
+    parsed_url = urlsplit(str(getattr(page, "url", "")))
+    obs.event(
+        "login_page_snapshot",
+        logging.DEBUG,
+        site=site,
+        host=parsed_url.hostname or "",
+        path=parsed_url.path or "",
+        controls=len(items),
+        forms=sum(1 for item in items if item.get("t") == "form"),
+        inputs=sum(1 for item in items if item.get("t") in {"input", "textarea", "select"}),
+        buttons=sum(1 for item in items if item.get("t") in {"button", "a"}),
+        snapshot_chars=len(result),
+    )
+    return result
 
 
-async def _ask(llm: Any, prompt: str, page: Any) -> dict[str, Any] | None:
-    resp = await llm.complete(_SYSTEM, f"{prompt}\n\nPage snapshot:\n{await snapshot(page)}", max_tokens=900)
-    return parse_json_object(getattr(resp, "text", "") or "")
+async def _ask(llm: Any, prompt: str, page: Any, *, site: str = "") -> dict[str, Any] | None:
+    started = time.monotonic()
+    page_snapshot = await snapshot(page, site=site)
+    try:
+        resp = await llm.complete(_SYSTEM, f"{prompt}\n\nPage snapshot:\n{page_snapshot}", max_tokens=900)
+    except Exception as exc:  # noqa: BLE001
+        obs.event(
+            "login_llm_error",
+            logging.WARNING,
+            site=site,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            error_type=type(exc).__name__,
+        )
+        raise
+    raw = getattr(resp, "text", "") or ""
+    answer = parse_json_object(raw)
+    obs.event(
+        "login_llm_response",
+        logging.DEBUG if answer else logging.WARNING,
+        site=site,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        response_chars=len(raw),
+        json_valid=bool(answer),
+        response_keys=sorted(answer.keys()) if answer else [],
+    )
+    return answer
 
 
 async def _selectors_exist(page: Any, selectors: list[str]) -> str:
@@ -162,24 +202,54 @@ async def describe_login_page(
 ) -> LoginLearnOutcome:
     """Turn the *currently open* login page into a validated LoginPath (2 attempts)."""
     out = LoginLearnOutcome()
+    started = time.monotonic()
+    page_url = urlsplit(str(getattr(page, "url", "")))
+    obs.event(
+        "login_learn_started",
+        logging.INFO,
+        site=site,
+        host=page_url.hostname or "",
+        path=page_url.path or "",
+        origin=origin,
+        has_hint=bool(hint),
+    )
     if await has_captcha(page):
         out.captcha, out.reason = True, "captcha"
+        obs.event("login_learn_blocked", logging.WARNING, site=site, reason="captcha")
         return out
     feedback = ""
     for attempt in (1, 2):
         try:
             answer = await _ask(
-                llm, f"{_PAGE_PROMPT}\n{('Site note: ' + hint) if hint else ''}\n{feedback}", page
+                llm, f"{_PAGE_PROMPT}\n{('Site note: ' + hint) if hint else ''}\n{feedback}", page, site=site
             )
         except Exception as exc:  # noqa: BLE001
             out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
+            obs.event(
+                "login_learn_failed",
+                logging.ERROR,
+                site=site,
+                stage="llm",
+                attempt=attempt,
+                error_type=type(exc).__name__,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             return out
         out.log.append(f"attempt {attempt}: {sorted((answer or {}).keys())}")
         if not answer:
+            obs.event("login_learn_invalid_response", logging.WARNING, site=site, attempt=attempt)
             feedback = "Previous answer was not valid JSON. Answer with one JSON object only."
             continue
         if answer.get("blocked"):
             out.reason = f"blocked:{str(answer['blocked'])[:120]}"
+            obs.event(
+                "login_learn_blocked",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                reason=scrub_sensitive(out.reason)[:180],
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             return out
         try:
             answer.setdefault("login_path", urlsplit(str(page.url)).path or "/login")
@@ -209,6 +279,15 @@ async def describe_login_page(
             valid_methods = []
             for index, selectors in enumerate(candidates):
                 missing = await _selectors_exist(page, selectors)
+                if missing:
+                    obs.event(
+                        "login_learn_selector_missing",
+                        logging.WARNING,
+                        site=site,
+                        attempt=attempt,
+                        method_index=index,
+                        selector=scrub_sensitive(missing)[:120],
+                    )
                 if not missing:
                     if path.methods:
                         valid_methods.append(path.methods[index])
@@ -228,29 +307,98 @@ async def describe_login_page(
                 )
             out.path = path
             out.reason = "learned"
+            obs.event(
+                "login_learn_succeeded",
+                logging.INFO,
+                site=site,
+                attempt=attempt,
+                methods=len(path.methods) if path.methods else 1,
+                phases=sum(len(method.phases) for method in path.methods)
+                if path.methods
+                else len(path.phases),
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             return out
         except (PlaybookError, ValueError) as exc:
+            obs.event(
+                "login_learn_validation_failed",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+                reason=scrub_sensitive(str(exc))[:180],
+            )
             feedback = f"Your previous answer was rejected: {str(exc)[:200]}. Fix it using only the snapshot."
     out.reason = "not_understood"
+    obs.event(
+        "login_learn_failed",
+        logging.ERROR,
+        site=site,
+        stage="exhausted_attempts",
+        attempts=2,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        reason=out.reason,
+    )
     return out
 
 
-async def describe_next_phase(page: Any, llm: Any) -> tuple[LoginPhase | None, bool, str]:
+async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[LoginPhase | None, bool, str]:
     """(phase, expects_more, reason) for the screen the site shows after the previous submit."""
-    for _ in (1, 2):
+    for attempt in (1, 2):
         try:
-            answer = await _ask(llm, _NEXT_PHASE_PROMPT, page)
+            answer = await _ask(llm, _NEXT_PHASE_PROMPT, page, site=site)
         except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_next_phase_failed",
+                logging.ERROR,
+                site=site,
+                attempt=attempt,
+                stage="llm",
+                error_type=type(exc).__name__,
+            )
             return None, False, f"llm_error:{type(exc).__name__}"
         if not answer:
+            obs.event("login_next_phase_invalid_response", logging.WARNING, site=site, attempt=attempt)
             continue
         if answer.get("blocked") or not isinstance(answer.get("phase"), dict):
-            return None, False, f"blocked:{str(answer.get('blocked', 'no phase'))[:120]}"
+            reason = f"blocked:{str(answer.get('blocked', 'no phase'))[:120]}"
+            obs.event("login_next_phase_blocked", logging.WARNING, site=site, attempt=attempt, reason=reason)
+            return None, False, reason
         try:
             phase = LoginPhase.model_validate(answer["phase"])
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_next_phase_validation_failed",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+            )
             continue
-        if await _selectors_exist(page, [i.selector for i in phase.inputs] + [phase.submit_selector]):
+        missing = await _selectors_exist(page, [i.selector for i in phase.inputs] + [phase.submit_selector])
+        if missing:
+            obs.event(
+                "login_next_phase_selector_missing",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                selector=scrub_sensitive(missing)[:120],
+            )
             continue
+        obs.event(
+            "login_next_phase_succeeded",
+            logging.INFO,
+            site=site,
+            attempt=attempt,
+            input_count=len(phase.inputs),
+        )
         return phase, bool(answer.get("expects_more")), "ok"
+    obs.event(
+        "login_next_phase_failed",
+        logging.ERROR,
+        site=site,
+        stage="exhausted_attempts",
+        attempts=2,
+        reason="not_understood",
+    )
     return None, False, "not_understood"

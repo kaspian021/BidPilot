@@ -101,86 +101,160 @@ class SitePathManager:
         learn_kwargs: dict[str, Any],
     ) -> SubmissionResult:
         active = self.store.active(site)
-        if active is None:
+        pending = self.store.pending_candidate(site)
+
+        # A candidate may be replayed for later projects, but it remains
+        # private to this site's shared store until the marketplace confirms
+        # a real submission. A structural pre-submit failure is safe to drop.
+        if pending is not None:
+            result = await self._try_candidate(
+                site, pending, run_kwargs, expected_active=active[0] if active else None
+            )
+            if is_success(result) or not self._safe_to_fallback(result):
+                return result
+            active = self.store.active(site)
+            if active is not None:
+                return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+            return result
+
+        if active is not None:
+            return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+
+        # Serialize first-time discovery per site. Another user's successful
+        # first bid may have activated a route while this request was waiting.
+        async with self._lock(site):
+            active = self.store.active(site)
+            if active is not None:
+                return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+
+            pending = self.store.pending_candidate(site)
+            if pending is not None:
+                return await self._try_candidate(site, pending, run_kwargs, expected_active=None)
+
             result = await legacy()
             if not legacy_failure_is_structural(result):
                 return result
-            learned = await self._learn_and_store(site, llm_factory, learn_kwargs, origin="learned", hint="")
-            if learned is None:
-                return result  # keep the original, more specific diagnosis
-            return await self._play(site, learned, run_kwargs, llm_factory, learn_kwargs)
-        version, playbook = active
-        return await self._play(site, (version, playbook), run_kwargs, llm_factory, learn_kwargs)
+            candidate = await self._learn_and_store_locked(
+                site, llm_factory, learn_kwargs, origin="learned", hint=""
+            )
+            if candidate is None:
+                return result
+            return await self._try_candidate(site, candidate, run_kwargs, expected_active=None)
 
-    async def _play(
-        self, site, active, run_kwargs, llm_factory, learn_kwargs, *, healed: bool = False
+    @staticmethod
+    def _safe_to_fallback(result: SubmissionResult) -> bool:
+        """Fallback only when the candidate failed before the one-shot submit click."""
+        debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
+        return bool(debug.get("path_problem") and not debug.get("submitted_click"))
+
+    async def _try_candidate(
+        self, site: str, candidate: tuple[int, Any], run_kwargs: dict[str, Any], *, expected_active: int | None
+    ) -> SubmissionResult:
+        version, playbook = candidate
+        result = await self._run()(playbook, version=version, **run_kwargs)
+        debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
+        if result.status is SubmissionStatus.SUBMITTED:
+            if self.store.activate_candidate(site, version, expected_active=expected_active):
+                self.store.record(site, version, True)
+                obs.event("playbook_activated", site=site, version=version, confirmed=True)
+                log.info("[PLAYBOOK] activated site=%s version=%s after confirmed submission", site, version)
+            else:
+                # Another request may have changed the active version. Never
+                # overwrite newer shared knowledge without the pending lease.
+                log.warning("[PLAYBOOK] candidate activation lost race site=%s version=%s", site, version)
+        elif debug.get("path_problem") and not debug.get("submitted_click"):
+            self.store.discard_candidate(site, version)
+            obs.event("playbook_candidate_discarded", site=site, version=version, reason="structural")
+        else:
+            # Network/auth/limit/site notices and unconfirmed post-click outcomes
+            # are inconclusive; preserve the candidate but never promote it.
+            obs.event("playbook_candidate_pending", site=site, version=version, status=result.status.value)
+        return result
+
+    async def _play_active(
+        self, site: str, active: tuple[int, Any], run_kwargs: dict[str, Any],
+        llm_factory: Callable[[], Any | None], learn_kwargs: dict[str, Any]
     ) -> SubmissionResult:
         version, playbook = active
         result = await self._run()(playbook, version=version, **run_kwargs)
         debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
-        if is_success(result):
+        if result.status is SubmissionStatus.SUBMITTED:
             self.store.record(site, version, True)
             obs.event("playbook_run", site=site, version=version, ok=True)
             return result
-        if not debug.get("path_problem"):
-            return result  # limit / captcha / login / network / site message: the path is fine
+        if result.status is SubmissionStatus.DRY_RUN:
+            # A dry run proves selectors and field filling, not that the site
+            # accepted a bid. It must not validate a shared production route.
+            return result
+        if not debug.get("path_problem") or debug.get("submitted_click"):
+            return result
+
         streak = self.store.record(site, version, False)
         obs.event("playbook_run", site=site, version=version, ok=False, streak=streak)
-        if healed:
-            # A just-learned version that fails at once: go back to the last good one.
-            if streak >= ROLLBACK_AFTER or self.store.stats(site, version).get("ok", 0) == 0:
-                previous = self.store.rollback(site)
-                if previous is not None:
-                    obs.event("playbook_rollback", site=site, from_version=version, to_version=previous)
-            return result
         ok_before = int(self.store.stats(site, version).get("ok", 0))
         threshold = RELEARN_AFTER if ok_before else RELEARN_AFTER_UNVERIFIED
-        if streak >= threshold and self.store.can_relearn(site, DAILY_RELEARN_CAP):
-            hint = f"The stored path (version {version}) stopped working: {result.message[:160]}"
-            fresh = await self._learn_and_store(
-                site, llm_factory, learn_kwargs, origin="relearned", hint=hint
-            )
-            if fresh is not None:
-                result = await self._play(site, fresh, run_kwargs, llm_factory, learn_kwargs, healed=True)
-                result.payload_debug = {**(result.payload_debug or {}), "playbook_relearned": True}
-        return result
+        if streak < threshold or not self.store.can_relearn(site, DAILY_RELEARN_CAP):
+            return result
+        hint = f"The stored path (version {version}) stopped working: {result.message[:160]}"
+        candidate = await self._learn_and_store(
+            site, llm_factory, learn_kwargs, origin="relearned", hint=hint
+        )
+        if candidate is None:
+            return result
+        healed = await self._try_candidate(
+            site, candidate, run_kwargs, expected_active=version
+        )
+        if healed.status is SubmissionStatus.SUBMITTED:
+            healed.payload_debug = {**(healed.payload_debug or {}), "playbook_relearned": True}
+        elif self._safe_to_fallback(healed):
+            # The new route failed before any submit click; leave the known
+            # active version untouched and return its diagnosis this cycle.
+            pass
+        return healed
 
     async def _learn_and_store(self, site, llm_factory, learn_kwargs, *, origin: str, hint: str):
         async with self._lock(site):
-            # another user may have learned it while we waited for the lock
-            current = self.store.active(site)
-            if origin == "learned" and current is not None:
-                return current
-            if time.monotonic() < self._cooldown.get(site, 0.0):
-                return None
-            llm = llm_factory()
-            if llm is None:
-                return None
-            if origin == "relearned":
-                self.store.mark_relearn(site)
-            started = time.monotonic()
-            try:
-                outcome = await self._learn()(
-                    site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs
-                )
-            except Exception as exc:  # noqa: BLE001 - learning must never break a bid
-                log.warning("[PLAYBOOK] learn crashed site=%s error_type=%s", site, type(exc).__name__)
-                self._cooldown[site] = time.monotonic() + _LEARN_COOLDOWN_TRANSIENT
-                return None
-            obs.event(
-                "playbook_learn",
-                site=site,
-                origin=origin,
-                ok=outcome.playbook is not None,
-                reason=outcome.reason,
-                rounds=outcome.rounds,
-                ms=int((time.monotonic() - started) * 1000),
+            return await self._learn_and_store_locked(
+                site, llm_factory, learn_kwargs, origin=origin, hint=hint
             )
-            if outcome.playbook is None:
-                # site limit / quota is not a failure to learn; try again soon after reset
-                wait = _LEARN_COOLDOWN_TRANSIENT if (outcome.transient or outcome.limit) else _LEARN_COOLDOWN
-                self._cooldown[site] = time.monotonic() + wait
-                return None
-            version = self.store.save_new(site, outcome.playbook)
-            log.info("[PLAYBOOK] stored site=%s version=%s origin=%s", site, version, origin)
-            return version, outcome.playbook
+
+    async def _learn_and_store_locked(self, site, llm_factory, learn_kwargs, *, origin: str, hint: str):
+        # Reuse an outstanding candidate instead of spending another LLM call.
+        pending = self.store.pending_candidate(site)
+        if pending is not None:
+            return pending
+        current = self.store.active(site)
+        if origin == "learned" and current is not None:
+            return None
+        if time.monotonic() < self._cooldown.get(site, 0.0):
+            return None
+        llm = llm_factory()
+        if llm is None:
+            return None
+        if origin == "relearned":
+            self.store.mark_relearn(site)
+        started = time.monotonic()
+        try:
+            outcome = await self._learn()(
+                site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs
+            )
+        except Exception as exc:  # noqa: BLE001 - learning must never break a bid
+            log.warning("[PLAYBOOK] learn crashed site=%s error_type=%s", site, type(exc).__name__)
+            self._cooldown[site] = time.monotonic() + _LEARN_COOLDOWN_TRANSIENT
+            return None
+        obs.event(
+            "playbook_learn",
+            site=site,
+            origin=origin,
+            ok=outcome.playbook is not None,
+            reason=outcome.reason,
+            rounds=outcome.rounds,
+            ms=int((time.monotonic() - started) * 1000),
+        )
+        if outcome.playbook is None:
+            wait = _LEARN_COOLDOWN_TRANSIENT if (outcome.transient or outcome.limit) else _LEARN_COOLDOWN
+            self._cooldown[site] = time.monotonic() + wait
+            return None
+        version = self.store.save_candidate(site, outcome.playbook)
+        log.info("[PLAYBOOK] candidate stored site=%s version=%s origin=%s awaiting_real_submission", site, version, origin)
+        return self.store.get_version(site, version)

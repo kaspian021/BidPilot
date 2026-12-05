@@ -491,8 +491,8 @@ class LoginWizard:
             return None
         if outcome.status == "ok":
             await self.send(
-                f"✅ وارد حساب «{escape(self.label)}» شدی.\n"
-                "<i>فقط نشست ورود ذخیره شد؛ رمز و کد پیامکی جایی ذخیره نمی‌شود.</i>"
+                f"✅ مرورگر ورود به حساب «{escape(self.label)}» را تشخیص داد.\n"
+                "<i>اکنون نشست شخصی در خود سایت بررسی می‌شود؛ مسیر مشترک فقط پس از تأیید نهایی ثبت خواهد شد.</i>"
             )
             return await self._finish(WizardResult("ok", cookie_header=outcome.cookie_header))
         if outcome.status == "bad_login":

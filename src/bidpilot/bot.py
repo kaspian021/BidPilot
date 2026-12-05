@@ -2157,7 +2157,7 @@ class BotService:
             )
 
     async def _cmd_status(self, chat_id: str) -> None:
-        text = status_text(self.store)
+        text = status_text(self.store, chat_id=chat_id)
         rows = sites_overview(self.store, chat_id)
         sites = "\n".join(
             f"{'🟢' if row['active'] else ('✅' if row['ready'] else '⚪️')} "

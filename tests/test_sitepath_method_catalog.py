@@ -1,7 +1,13 @@
 from bidpilot.sitepath.login_catalog import LoginMethodCatalog, LoginMethodSummary
 from bidpilot.sitepath.login_manager import LoginPathManager
 from bidpilot.sitepath.login_runner import LoginOutcome
-from bidpilot.sitepath.login_schema import LoginInput, LoginMethodOption, LoginPath, LoginPhase, parse_login_path
+from bidpilot.sitepath.login_schema import (
+    LoginInput,
+    LoginMethodOption,
+    LoginPath,
+    LoginPhase,
+    parse_login_path,
+)
 from bidpilot.sitepath.store import PlaybookStore
 
 

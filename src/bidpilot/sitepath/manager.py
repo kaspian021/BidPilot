@@ -43,7 +43,8 @@ Learner = Callable[..., Awaitable[Any]]
 
 
 def is_success(result: SubmissionResult) -> bool:
-    return result.status in (SubmissionStatus.SUBMITTED, SubmissionStatus.DRY_RUN)
+    """Only a confirmed marketplace acceptance validates a shared route."""
+    return result.status is SubmissionStatus.SUBMITTED
 
 
 def legacy_failure_is_structural(result: SubmissionResult) -> bool:
@@ -107,15 +108,17 @@ class SitePathManager:
         # private to this site's shared store until the marketplace confirms
         # a real submission. A structural pre-submit failure is safe to drop.
         if pending is not None:
-            result = await self._try_candidate(
-                site, pending, run_kwargs, expected_active=active[0] if active else None
-            )
-            if is_success(result) or not self._safe_to_fallback(result):
-                return result
-            active = self.store.active(site)
+            # Wait for the site's one in-flight candidate validation. The first
+            # user may promote it while we wait; always re-read both records.
+            async with self._lock(site):
+                pending = self.store.pending_candidate(site)
+                active = self.store.active(site)
+                if pending is not None:
+                    return await self._try_candidate(
+                        site, pending, run_kwargs, expected_active=active[0] if active else None
+                    )
             if active is not None:
                 return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
-            return result
 
         if active is not None:
             return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)

@@ -97,6 +97,51 @@ async def test_full_cycle_submits_bids_and_skips_blacklisted(tmp_path):
     await application.close()
 
 
+async def test_budget_filter_runs_after_on_demand_detail_enrichment(tmp_path):
+    from bidpilot.models import Budget
+
+    config = make_config(tmp_path, submit_mode="dry_run")
+    config.filters.require_budget = True
+    config.filters.require_skill_match = True
+    config.profile.stack = ["Python"]
+    config.sources = [
+        SourceConfig(
+            type="mock",
+            settings={
+                "projects": [
+                    {
+                        "external_id": "detail-budget",
+                        "title": "پروژه عمومی",
+                        "description": "",
+                        "skills": [],
+                    }
+                ],
+                "latency": 0,
+            },
+        )
+    ]
+    application, _ = await build_app(config)
+    enriched_ids = []
+
+    async def enrich(project):
+        enriched_ids.append(project.external_id)
+        return project.model_copy(
+            update={
+                "budget": Budget(min=500_000, max=1_000_000),
+                "description": "توسعه سرویس با Python",
+                "skills": ["Python"],
+            }
+        )
+
+    application.sources["mock"].enrich_project = enrich
+    report = (await application.cycle())[0]
+
+    assert enriched_ids == ["detail-budget"]
+    assert report.dry_run == 1
+    assert report.skipped == 0
+    await application.close()
+
+
 async def test_second_cycle_does_not_rebid(tmp_path):
     application, _ = await build_app(make_config(tmp_path))
     first = (await application.cycle())[0]
@@ -128,7 +173,12 @@ async def test_rate_limit_caps_bids(tmp_path):
     report = (await application.cycle())[0]
 
     assert report.submitted == 1
-    assert report.skipped == 2  # second project hits the hourly cap, third is filtered
+    # the second project hits the hourly cap and the run stops there: the rest of
+    # the batch is not even inspected (no wasted requests while nothing can be sent)
+    assert report.skipped == 1
+    assert report.limit_code == "hour"
+    assert "سقف ساعتی" in report.limit_reason
+    assert report.limit_retry_after > 0
     await application.close()
 
 
@@ -468,3 +518,55 @@ async def test_pipeline_revisits_skipped_project_when_new_skills_are_found(tmp_p
     assert second.new == 1  # skipped projects are not remembered in the database
     assert second.duplicates == 0
     await application.close()
+
+
+@pytest.mark.asyncio
+async def test_bookkeeping_failure_after_live_submit_does_not_break_the_batch(tmp_path, monkeypatch):
+    """A successful marketplace bid must survive a DB error and not poison later projects."""
+    config = make_config(tmp_path)
+    application, _ = await build_app(config)
+    try:
+        real_save = Repository.save_bid
+        calls = {"n": 0}
+
+        async def flaky_save(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                from sqlalchemy.exc import OperationalError
+
+                raise OperationalError("INSERT", {}, Exception("table bids has no column named user_chat_id"))
+            return await real_save(self, *args, **kwargs)
+
+        monkeypatch.setattr(Repository, "save_bid", flaky_save)
+        reports = await application.cycle()
+        report = reports[0]
+        assert report.submitted == 2  # both counted, the first despite the DB error
+        assert report.failed == 0
+        assert any("ذخیره‌ی محلی" in error for error in report.errors)
+        assert calls["n"] == 2  # the second project could still be saved afterwards
+    finally:
+        await application.close()
+
+
+async def test_project_that_keeps_failing_is_put_on_cooldown(tmp_path, monkeypatch):
+    from bidpilot import pipeline as pipeline_module
+    from bidpilot.models import SubmissionResult, SubmissionStatus
+    from bidpilot.sources.mock.adapter import MockSource
+
+    pipeline_module._SUBMIT_FAILURES.clear()
+    attempts = {"n": 0}
+
+    async def always_fail(self, project, proposal, amount, delivery_days=None):
+        attempts["n"] += 1
+        return SubmissionResult(status=SubmissionStatus.FAILED, message="رد شد")
+
+    monkeypatch.setattr(MockSource, "submit_bid", always_fail)
+    application, _ = await build_app(make_config(tmp_path))
+    try:
+        for _ in range(4):
+            await application.cycle()
+        # 2 projects x 2 allowed failures, then the cooldown stops further attempts
+        assert attempts["n"] == 4
+    finally:
+        pipeline_module._SUBMIT_FAILURES.clear()
+        await application.close()

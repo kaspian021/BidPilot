@@ -12,18 +12,38 @@ Also tracks onboarding progress so the dashboard can be blocked until Steps
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
-
-# Context var for per-user credential lookup during source creation
-current_chat_id: ContextVar[str | None] = ContextVar("current_chat_id", default=None)
 
 from .llm_providers import DEFAULT_PROVIDER, PRESETS, get_preset
 from .settings_store import SettingsStore
 
+# Context var for per-user credential lookup during source creation
+current_chat_id: ContextVar[str | None] = ContextVar("current_chat_id", default=None)
+
+
+@contextmanager
+def user_scope(chat_id: str | int | None) -> Iterator[None]:
+    """Make ``chat_id`` the ambient user for the block, then restore the previous one.
+
+    The ambient chat decides whose marketplace account a source is built with. It
+    used to be *set and never reset*: the bot handles every Telegram update in one
+    long-lived task, so after user A pressed /run the next update from user B still
+    ran as A (and could have used A's cookie).
+    """
+    token = current_chat_id.set(str(chat_id) if chat_id is not None else None)
+    try:
+        yield
+    finally:
+        current_chat_id.reset(token)
+
+
 # ---------------------------------------------------------------------------
 # Key helpers
 # ---------------------------------------------------------------------------
+
 
 def user_key(chat_id: str | int, dotted: str) -> str:
     """Namespace a dotted key for a specific chat user.
@@ -54,6 +74,7 @@ def delete_user(store: SettingsStore, chat_id: str | int, dotted: str) -> bool:
 # ---------------------------------------------------------------------------
 # LLM per-user helpers
 # ---------------------------------------------------------------------------
+
 
 def get_user_llm_provider_id(store: SettingsStore, chat_id: str | int) -> str | None:
     v = get_user(store, chat_id, "llm.provider")
@@ -104,6 +125,7 @@ def set_user_llm_verified(store: SettingsStore, chat_id: str | int, verified: bo
     set_user(store, chat_id, "llm.verified", bool(verified))
     if verified:
         from datetime import datetime, timezone
+
         set_user(store, chat_id, "llm.verified_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 
@@ -137,6 +159,7 @@ def build_user_llm_provider(store: SettingsStore, chat_id: str | int):
 # ---------------------------------------------------------------------------
 # Onboarding state
 # ---------------------------------------------------------------------------
+
 
 def is_llm_onboarding_done(store: SettingsStore, chat_id: str | int) -> bool:
     """Step 1: provider + verified key + model selected."""
@@ -200,7 +223,9 @@ def is_onboarding_blocked(store: SettingsStore, chat_id: str | int) -> bool:
     if not store.get("telegram.bot_token"):
         return False
     # If chat_ids empty (first owner), also don't block — let ownership claim flow handle it
-    ids = store.get_list("telegram.chat_ids") if hasattr(store, "get_list") else store.get("telegram.chat_ids")
+    ids = (
+        store.get_list("telegram.chat_ids") if hasattr(store, "get_list") else store.get("telegram.chat_ids")
+    )
     if not ids:
         return False
     return not (is_llm_onboarding_done(store, chat_id) and is_profile_onboarding_done(store, chat_id))
@@ -215,6 +240,7 @@ def onboarding_progress(store: SettingsStore, chat_id: str | int) -> dict[str, A
         "model": get_user_llm_model(store, chat_id),
         "verified": is_user_llm_verified(store, chat_id),
     }
+
 
 __all__ = [
     "user_key",
@@ -232,6 +258,7 @@ __all__ = [
     "apply_per_user_config",
     "user_status_text",
     "current_chat_id",
+    "user_scope",
     "is_llm_onboarding_done",
     "is_profile_onboarding_done",
     "is_marketplace_onboarding_done",
@@ -239,15 +266,18 @@ __all__ = [
     "onboarding_progress",
 ]
 
-def apply_per_user_config(store: SettingsStore, chat_id: str | int, cfg, secrets=None):
-    """Inject per-user LLM, pricing, profile into cfg/secrets (mutates cfg, returns secrets)."""
-    from .llm_providers import DEFAULT_PROVIDER
+
+def apply_per_user_config(
+    store: SettingsStore, chat_id: str | int, cfg, secrets=None, *, sites: list[str] | None = None
+):
+    """Inject per-user LLM, pricing, profile into cfg/secrets (mutates cfg, returns secrets).
+
+    ``sites`` is the (already plan-limited) list of marketplaces to run; without it
+    the user's single ``marketplace.name`` is used like before. Callers that go on
+    to build sources must do so inside :func:`user_scope` — this function no longer
+    leaks the ambient chat to unrelated later work.
+    """
     from .config import Secrets, secrets_from_store
-    # Set context for per-user credential lookup during source creation
-    try:
-        current_chat_id.set(str(chat_id))
-    except Exception:
-        pass
 
     # LLM
     provider = build_user_llm_provider(store, chat_id)
@@ -270,17 +300,39 @@ def apply_per_user_config(store: SettingsStore, chat_id: str | int, cfg, secrets
                 pass
         # delivery days override?
         # profile
-        for field in ("stack", "full_name", "first_name", "role", "years_experience", "highlights", "portfolio_url", "signature"):
+        for field in (
+            "stack",
+            "full_name",
+            "first_name",
+            "role",
+            "years_experience",
+            "highlights",
+            "portfolio_url",
+            "signature",
+        ):
             v = get_user(store, chat_id, f"profile.{field}")
             if v is not None:
                 try:
-                    setattr(cfg.profile, field, v if field not in ("stack","highlights") else list(v))
+                    setattr(cfg.profile, field, v if field not in ("stack", "highlights") else list(v))
                 except Exception:
                     pass
         # marketplace per-user: override sources
         mname = get_user(store, chat_id, "marketplace.name")
-        if mname:
+        if sites:
             from .config import SourceConfig
+
+            # one source per selected marketplace; keep the YAML settings of each
+            cfg.sources = [
+                SourceConfig(
+                    type=str(name),
+                    enabled=True,
+                    settings=dict((cfg.source(str(name)).settings if cfg.source(str(name)) else {}) or {}),
+                )
+                for name in sites
+            ]
+        elif mname:
+            from .config import SourceConfig
+
             # replace sources with user's chosen site
             cfg.sources = [SourceConfig(type=str(mname), enabled=True, settings={})]
             # base_url per-user?
@@ -317,7 +369,6 @@ def apply_per_user_config(store: SettingsStore, chat_id: str | int, cfg, secrets
 
 def user_status_text(store: SettingsStore, chat_id: str | int) -> str:
     """Per-user dashboard status — no server globals."""
-    from .onboarding import bid_percent as _bid_percent_global
 
     parts = []
     # LLM per-user
@@ -326,6 +377,7 @@ def user_status_text(store: SettingsStore, chat_id: str | int) -> str:
     if provider and model:
         try:
             from .llm_providers import get_preset
+
             title = get_preset(provider).title
         except Exception:
             title = provider
@@ -336,6 +388,7 @@ def user_status_text(store: SettingsStore, chat_id: str | int) -> str:
     mname = get_user(store, chat_id, "marketplace.name")
     if mname:
         from .onboarding import site_label
+
         try:
             label = site_label(str(mname))
         except Exception:
@@ -378,4 +431,3 @@ def user_status_text(store: SettingsStore, chat_id: str | int) -> str:
     if hide:
         parts.append("🔒 قیمت در متن: مخفی (فقط فرم)")
     return "\n".join(parts)
-

@@ -145,6 +145,27 @@ def _matches(haystack: str, keyword: str) -> bool:
     return False
 
 
+def without_detail_constraints(config: FiltersConfig) -> FiltersConfig:
+    """Copy filters for a safe listing-card pass before detail enrichment.
+
+    Marketplace cards may omit budgets, skills, category and full descriptions
+    that are available on the project detail page. Defer filters that depend on
+    those fields until enrichment; retain explicit negative/exclusion rules.
+    The full original filter is always applied afterwards.
+    """
+    return config.model_copy(
+        update={
+            "require_budget": False,
+            "min_budget": None,
+            "max_budget": None,
+            "skip_negotiable": False,
+            "require_skill_match": False,
+            "include_keywords": [],
+            "categories_allow": [],
+        }
+    )
+
+
 class ProjectFilter:
     def __init__(
         self,

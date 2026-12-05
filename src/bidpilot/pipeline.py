@@ -6,12 +6,16 @@ one project never stops the batch and every decision can be explained later.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from . import obs
 from .config import AppConfig
+from .error_analyzer import analyze_error, analyze_with_llm
 from .filters import ProjectFilter
 from .models import (
     BidPlan,
@@ -38,6 +42,25 @@ from .text import parse_days
 
 log = logging.getLogger(__name__)
 
+_SYSTEMIC_STREAK = 3
+_SYSTEMIC_CATEGORIES = {
+    "form_not_opened",
+    "submit_button_missing",
+    "form_rejected",
+    "browser_closed",
+    "timeout",
+    "csrf_error",
+}
+
+#: (user, source, project) -> (consecutive failed submissions, monotonic time until which we skip).
+#: Without this a project whose form is rejected every time is re-generated (LLM) and
+#: re-submitted (browser) on every poll, burning minutes and quota for nothing.
+_SUBMIT_FAILURES: dict[tuple[str, str, str], tuple[int, float]] = {}
+_MAX_SUBMIT_FAILURES = 2
+#: signature of an unknown error -> AI explanation (one cheap LLM call per distinct error, not per project)
+_AI_ANALYSIS_CACHE: dict[str, dict[str, str]] = {}
+_FAILURE_COOLDOWN_SECONDS = 45 * 60
+
 
 @dataclass
 class RunReport:
@@ -59,12 +82,23 @@ class RunReport:
     subscription_required: bool = False
     #: the site's wording for the subscription problem (shown to the user)
     subscription_message: str = ""
+    #: the subscription stop is the *daily* bid quota (clears at the daily reset), not an expiry
+    daily_limit: bool = False
+    #: the same non-project-specific failure kept repeating (category); the batch was cut short
+    systemic_failure: str = ""
+    systemic_detail: str = ""
+    #: consecutive same-category failures so far (the next identical one is not announced again)
+    failure_streak: int = 0
     #: human-readable reason -> how many projects were skipped for it
     skip_reasons: dict[str, int] = field(default_factory=dict)
     #: titles of the projects that made it all the way to a proposal
     proposed: list[str] = field(default_factory=list)
     #: the real reason the LLM failed (shown to the user instead of "template")
     llm_error: str = ""
+    #: the plan cap that stopped this run ("hour" | "day" | "month" | "gap"), with the wording to show
+    limit_code: str = ""
+    limit_reason: str = ""
+    limit_retry_after: int = 0
     #: pages the AI read while discovering projects (0 = selector mode)
     ai_pages: int = 0
     ai_calls: int = 0
@@ -73,9 +107,20 @@ class RunReport:
     def has_news(self) -> bool:
         # Auth / subscription / JS failures are surfaced by the runner as a
         # dedicated, actionable message rather than a duplicate generic digest.
-        if self.authentication_failed or self.javascript_required or self.subscription_required:
+        if (
+            self.authentication_failed
+            or self.javascript_required
+            or self.subscription_required
+            or self.systemic_failure
+        ):
             return False
-        return bool(self.new or self.submitted or self.failed or self.errors)
+        return bool(
+            self.new
+            or self.submitted
+            or self.failed
+            or self.errors
+            or self.limit_code in ("hour", "day", "month")
+        )
 
     def digest_lines(self, *, limit: int = 4) -> list[str]:
         """Compact, group-by-reason report — one message per cycle instead of 50."""
@@ -136,6 +181,15 @@ class BidPipeline:
             profile_skills=list(config.profile.stack),
             profile_role=config.profile.role,
         )
+        from .filters import without_detail_constraints
+
+        # Listing cards frequently omit project budgets; keep relevance and
+        # safety filtering early, but defer all budget rules until detail fetch.
+        self.pre_enrich_filter = ProjectFilter(
+            without_detail_constraints(config.filters),
+            profile_skills=list(config.profile.stack),
+            profile_role=config.profile.role,
+        )
         self.live = config.runtime.live if live is None else live
         self.max_projects = max_projects or config.runtime.max_projects_per_poll
         self.delivery_days = int(config.pricing.get("delivery_days", 14))
@@ -160,12 +214,17 @@ class BidPipeline:
         return reports
 
     async def run_source(self, source: Source) -> RunReport:
+        with obs.bind(source=source.name), obs.span("source_run", slow=300, source=source.name):
+            return await self._run_source(source)
+
+    async def _run_source(self, source: Source) -> RunReport:
         report = RunReport(source=source.name)
         try:
             # Never enter live project polling/submission with an unverified session.
             if self.live:
                 try:
-                    session_ok, session_detail = await source.verify_session()
+                    with obs.span("verify_session", slow=15):
+                        session_ok, session_detail = await source.verify_session()
                 except Exception as exc:
                     session_ok = False
                     session_detail = f"بررسی نشست با خطای {type(exc).__name__} متوقف شد."
@@ -180,18 +239,65 @@ class BidPipeline:
                     detail = session_detail or "وضعیت ورود تأیید نشد."
                     raise SourceError(f"ارسال واقعی متوقف شد؛ احراز هویت «{source.name}» تأیید نشد: {detail}")
 
-            projects = await source.fetch_projects()
+            # A full hourly/daily/monthly cap means nothing can be sent until it frees
+            # up: do not even read the marketplace (saves requests, LLM calls and the
+            # anti-bot risk of scraping for nothing). Polling resumes by itself.
+            early = await self.rate_limiter.check(source.name)
+            if early.hard:
+                self._note_limit(report, early)
+                log.info(
+                    "[PIPELINE][LIMIT] source=%s code=%s retry_after=%ss (poll skipped)",
+                    source.name,
+                    early.code,
+                    early.retry_after,
+                )
+                return report
+
+            with obs.span("fetch_projects", slow=30) as fp:
+                projects = await source.fetch_projects()
+                fp["count"] = len(projects)
             report.fetched = len(projects)
             discovery = getattr(source, "last_discovery", None)
             if discovery is not None:
                 report.ai_pages = int(getattr(discovery, "pages_read", 0) or 0)
                 report.ai_calls = int(getattr(discovery, "llm_calls", 0) or 0)
+            streak_category, streak = "", 0
             for project in projects[: self.max_projects]:
                 try:
-                    await self.process_project(project, report)
+                    plan = await self.process_project(project, report)
+                    streak_category, streak = self._systemic_streak(plan, streak_category, streak)
+                    report.failure_streak = streak
+                    if streak >= _SYSTEMIC_STREAK and not report.subscription_required:
+                        analysis = analyze_error(plan.result.message if plan and plan.result else "")
+                        report.systemic_failure = streak_category
+                        report.systemic_detail = (
+                            (plan.result.message or "")[:300] if plan and plan.result else ""
+                        )
+                        report.errors.append(
+                            f"{streak} پیشنهاد پشت‌سرهم با یک علت شکست خورد ({analysis.get('title')}); "
+                            "ادامهٔ این دور متوقف شد تا وقت و سهمیه هدر نرود."
+                        )
+                        obs.event(
+                            "systemic_failure",
+                            logging.ERROR,
+                            category=streak_category,
+                            streak=streak,
+                            detail=report.systemic_detail,
+                        )
+                        break
                 except Exception as exc:  # never let one project kill the batch
                     log.exception("Project %s failed", project.uid)
+                    await self._rollback_quietly()
                     report.errors.append(f"{project.uid}: {str(exc).strip() or type(exc).__name__}")
+                if report.limit_code in ("hour", "day", "month", "gap"):
+                    # gap included: trying the rest of the list now would only
+                    # skip every project against the same safety interval
+                    log.info(
+                        "[PIPELINE][LIMIT] source=%s code=%s stopping the current project batch",
+                        source.name,
+                        report.limit_code,
+                    )
+                    break
                 if report.authentication_failed or report.javascript_required or report.subscription_required:
                     if report.subscription_required:
                         stop_reason = "STOP-SUBSCRIPTION"
@@ -214,7 +320,14 @@ class BidPipeline:
             )
             report.subscription_required = isinstance(exc, SubscriptionRequiredError) or any(
                 marker in detail.casefold()
-                for marker in ("اشتراک", "اعتبار کافی نیست", "سقف ارسال", "محدودیت روزانه", "subscription", "daily limit")
+                for marker in (
+                    "اشتراک",
+                    "اعتبار کافی نیست",
+                    "سقف ارسال",
+                    "محدودیت روزانه",
+                    "subscription",
+                    "daily limit",
+                )
             )
             # A JS interstitial on the *listing* page used to fall through as a
             # generic error and be retried (hammered) every poll interval.
@@ -225,7 +338,9 @@ class BidPipeline:
                 detail,
                 exc_info=log.isEnabledFor(logging.DEBUG),
             )
-            if not (report.authentication_failed or report.javascript_required or report.subscription_required):
+            if not (
+                report.authentication_failed or report.javascript_required or report.subscription_required
+            ):
                 await self._notify_error(source.name, f"اجرای منبع «{source.name}» ناموفق بود: {detail}")
             elif report.subscription_required:
                 report.subscription_message = detail
@@ -243,20 +358,24 @@ class BidPipeline:
         log.info(report.summary())
         return report
 
-    async def _filter_skip_plan(self, project: Project, report: RunReport) -> BidPlan | None:
-        """Evaluate the filters; return a SKIPPED plan when the project is out."""
-        decision = self.project_filter.evaluate(project)
+    async def _filter_skip_plan(
+        self, project: Project, report: RunReport, *, evaluator: ProjectFilter | None = None
+    ) -> BidPlan | None:
+        """Evaluate one filter stage; return a SKIPPED plan when the project is out."""
+        active_filter = evaluator or self.project_filter
+        decision = active_filter.evaluate(project)
         log.debug(
             "[PIPELINE][FILTER] source=%s id=%s title=%r allowed=%s reason=%r "
-            "require_budget=%s require_skill_match=%s profile_skills=%r",
+            "require_budget=%s require_skill_match=%s profile_skills=%r stage=%s",
             project.source,
             project.external_id,
             project.title,
             decision.allowed,
             decision.reason,
-            self.config.filters.require_budget,
-            self.config.filters.require_skill_match,
-            self.project_filter.skill_keywords,
+            active_filter.config.require_budget,
+            active_filter.config.require_skill_match,
+            active_filter.skill_keywords,
+            "pre_enrich" if evaluator is self.pre_enrich_filter else "final",
         )
         if decision.allowed:
             return None
@@ -277,6 +396,17 @@ class BidPipeline:
 
     # -------------------------------------------------------------- one item
     async def process_project(self, project: Project, report: RunReport) -> BidPlan | None:
+        with (
+            obs.bind(project=project.external_id),
+            obs.span("project", slow=120, title=str(project.title)[:60], url=project.url) as sp,
+        ):
+            plan = await self._process_project(project, report)
+            sp["outcome"] = (
+                getattr(getattr(getattr(plan, "result", None), "status", None), "value", None) or "none"
+            )
+            return plan
+
+    async def _process_project(self, project: Project, report: RunReport) -> BidPlan | None:
         # 1) Filter first; a rejected/observed project is never persisted.
         budget_debug = project.budget.model_dump() if project.budget else None
         raw = project.raw or {}
@@ -299,15 +429,16 @@ class BidPipeline:
             project.employer_deadline,
             len(project.description or ""),
         )
-        skipped_plan = await self._filter_skip_plan(project, report)
+        # 1) Reject irrelevant/unsafe listing cards cheaply, but do not reject
+        # a missing budget yet: Ponisha and other SPA cards often omit it even
+        # though the project detail page contains the employer's actual budget.
+        skipped_plan = await self._filter_skip_plan(project, report, evaluator=self.pre_enrich_filter)
         if skipped_plan is not None:
             return skipped_plan
 
-        # 2) Only now — for a project we might actually bid on — pay for the
-        # detail page (full description, exact budget range, deadline).
-        # Fetching details for every listing card used to mean ~25 extra
-        # requests per poll for projects that were mostly filtered out, which
-        # is what got the client throttled/disconnected by the marketplace.
+        # 2) Enrich only relevant candidates, then apply the full strict filter.
+        # This avoids detail requests for unrelated projects without losing
+        # projects whose budget is available only on their own detail page.
         enrich = getattr(self.sources.get(project.source), "enrich_project", None)
         if enrich is not None:
             try:
@@ -320,15 +451,16 @@ class BidPipeline:
                     type(exc).__name__,
                 )
                 enriched = project
-            if enriched is not project:
+            if enriched is not None:
                 project = enriched
                 budget_debug = project.budget.model_dump() if project.budget else None
                 raw = project.raw or {}
-                # The exact budget range/skills from the detail page can
-                # legitimately change the verdict (e.g. max-only -> range).
-                skipped_plan = await self._filter_skip_plan(project, report)
-                if skipped_plan is not None:
-                    return skipped_plan
+
+        # Budget/price constraints are authoritative only after the detail
+        # page had a chance to provide a project-scoped value. Never guess one.
+        skipped_plan = await self._filter_skip_plan(project, report)
+        if skipped_plan is not None:
+            return skipped_plan
 
         # The marketplace project page is the only authority for whether we
         # already bid. The database stores submission history for rate limits,
@@ -411,6 +543,26 @@ class BidPipeline:
             )
             return None
 
+        failure_key = (self.user_chat_id or "", project.source, str(project.external_id))
+        failures, retry_after = _SUBMIT_FAILURES.get(failure_key, (0, 0.0))
+        if failures >= _MAX_SUBMIT_FAILURES:
+            remaining = retry_after - time.monotonic()
+            if remaining > 0:
+                reason = (
+                    f"ارسال این پروژه {failures} بار پشت‌سرهم شکست خورد؛ "
+                    f"حدود {int(remaining // 60) + 1} دقیقهٔ دیگر دوباره امتحان می‌شود."
+                )
+                report.skipped += 1
+                await self._emit_skip(project, reason, report)
+                log.info(
+                    "[PIPELINE][FAILURE-COOLDOWN] source=%s id=%s failures=%s",
+                    project.source,
+                    project.external_id,
+                    failures,
+                )
+                return None
+            _SUBMIT_FAILURES.pop(failure_key, None)
+
         if bid_state is None and getattr(self.sources[project.source], "requires_bid_status_check", False):
             reason = "وضعیت پیشنهاد در صفحهٔ پروژه قابل تشخیص نبود؛ برای جلوگیری از ارسال تکراری رد شد."
             report.skipped += 1
@@ -468,18 +620,43 @@ class BidPipeline:
         if hint and hint < delivery:
             delivery = hint
 
-        # 4) rate limit / caps — check before paying for LLM
-        rate = await self.rate_limiter.check()
-        if not rate.allowed:
-            report.skipped += 1
-            plan = BidPlan(project=project, amount=amount, rationale=pricing.rationale)
-            plan.result = SubmissionResult(status=SubmissionStatus.SKIPPED, message=rate.reason)
-            await self._emit_skip(project, rate.reason, report)
-            return plan
+        # 4) rate limit / caps — reserve a slot before paying for the LLM. The slot is
+        # shared with the user's other marketplaces running at the same time, so two
+        # sites can never both take the last free bid of the hour.
+        async with self.rate_limiter.slot(project.source) as rate:
+            if not rate.allowed:
+                report.skipped += 1
+                plan = BidPlan(project=project, amount=amount, rationale=pricing.rationale)
+                plan.result = SubmissionResult(status=SubmissionStatus.SKIPPED, message=rate.reason)
+                self._note_limit(report, rate)
+                await self._emit_skip(project, rate.reason, report)
+                return plan
+            return await self._propose_and_submit(project, report, pricing, amount, delivery)
 
-        # 5) proposal
+    def _note_limit(self, report: RunReport, rate) -> None:
+        """Remember the cap that stopped this run (first one wins) for the digest."""
+        if not report.limit_code:
+            report.limit_code = rate.code
+            report.limit_reason = rate.reason
+            report.limit_retry_after = int(rate.retry_after or 0)
+
+    async def _propose_and_submit(
+        self, project: Project, report: RunReport, pricing, amount: int, delivery: int
+    ) -> BidPlan:
+        """Steps 5-6: write the proposal, then send it (or dry-run). Runs inside a rate slot."""
+        # 5) proposal — a text already paid for (user's LLM tokens) is reused when the *site* failed
+        # transiently last time (page too slow, form did not open) instead of being regenerated.
+        cache = self.__dict__.setdefault("_proposal_cache", {})
+        cached = cache.get(project.uid)
+        if cached and cached[1] == amount and cached[2] == delivery and time.monotonic() - cached[3] < 2700:
+            proposal = cached[0]
+            obs.event("proposal_reused", uid=project.uid, age_s=int(time.monotonic() - cached[3]))
+        else:
+            cached = None
         try:
-            proposal = await self.generator.generate(project, amount, delivery)
+            if cached is None:
+                with obs.span("generate_proposal", slow=60):
+                    proposal = await self.generator.generate(project, amount, delivery)
         except ProposalError as exc:
             report.skipped += 1
             plan = BidPlan(project=project, amount=amount, rationale=pricing.rationale)
@@ -516,11 +693,28 @@ class BidPipeline:
             return plan
 
         try:
-            result = await self.sources[project.source].submit_bid(project, proposal, amount, delivery)
+            with obs.span("submit_bid", slow=60):
+                result = await self.sources[project.source].submit_bid(project, proposal, amount, delivery)
         except Exception as exc:
             log.exception("Submit crashed for %s", project.uid)
             result = SubmissionResult(status=SubmissionStatus.FAILED, message=f"خطای غیرمنتظره: {exc}")
         plan.result = result
+        if result.status == SubmissionStatus.FAILED and (result.payload_debug or {}).get("transient"):
+            cache[project.uid] = (proposal, amount, delivery, time.monotonic())
+            if len(cache) > 50:
+                cache.pop(next(iter(cache)))
+        else:
+            cache.pop(project.uid, None)
+        obs.event(
+            "bid_result",
+            logging.INFO if result.status == SubmissionStatus.SUBMITTED else logging.WARNING,
+            status=getattr(result.status, "value", str(result.status)),
+            live=self.live,
+            amount=amount,
+            delivery_days=delivery,
+            proposal_chars=len(str(getattr(proposal, "text", proposal) or "")),
+            message=str(result.message or "")[:300],
+        )
         if self.live and any(
             marker in str(result.message or "").casefold()
             for marker in (
@@ -550,6 +744,7 @@ class BidPipeline:
                 )
         if getattr(result, "subscription_required", False):
             report.subscription_required = True
+            report.daily_limit = (result.payload_debug or {}).get("limit") == "daily"
             report.subscription_message = result.message or "اشتراک به پایان رسیده است."
             report.errors.append(result.message or "اشتراک حساب به پایان رسیده؛ ادامهٔ ارسال ممکن نیست.")
             log.error(
@@ -573,14 +768,40 @@ class BidPipeline:
         if result.status == SubmissionStatus.SUBMITTED:
             # Keep a minimal project identity only, so the bid row can reference
             # the marketplace item without storing the full scraped page data.
-            project_row = await self.repo.get_project_row_by_uid(project.source, project.external_id)
-            if project_row is None:
-                project_row = await self.repo.save_project(project)
-            await self.repo.save_bid(project_row.id, plan, user_chat_id=self.user_chat_id)
+            # The proposal is already live on the marketplace at this point. A
+            # local bookkeeping failure must never turn it into a "failed" bid or
+            # poison the DB session for every following project.
+            try:
+                project_row = await self.repo.get_project_row_by_uid(project.source, project.external_id)
+                if project_row is None:
+                    project_row = await self.repo.save_project(project)
+                await self.repo.save_bid(project_row.id, plan, user_chat_id=self.user_chat_id)
+                # visible to the user's other marketplaces (other DB sessions) right now,
+                # so their cap checks count this bid before it would be possible to overshoot
+                await self.repo.commit()
+            except Exception as exc:
+                await self._rollback_quietly()
+                detail = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160] if str(exc) else ''}"
+                log.error(
+                    "[PIPELINE][SAVE-BID-FAILED] source=%s id=%s پیشنهاد در سایت ثبت شد ولی در دیتابیس محلی ذخیره نشد: %s",
+                    project.source,
+                    project.external_id,
+                    detail,
+                )
+                report.errors.append(
+                    f"{project.uid}: پیشنهاد ثبت شد ولی ذخیره‌ی محلی ناموفق بود ({detail}). "
+                    "وضعیت از روی صفحهٔ سایت تشخیص داده می‌شود و ارسال تکراری انجام نمی‌شود."
+                )
             report.submitted += 1
+            _SUBMIT_FAILURES.pop((self.user_chat_id or "", project.source, str(project.external_id)), None)
         else:
             # Failed attempts stay in logs/reports only; persist accepted bids only.
             report.failed += 1
+            await self._attach_ai_analysis(result)
+            if self.live and not (report.subscription_required or report.authentication_failed):
+                key = (self.user_chat_id or "", project.source, str(project.external_id))
+                count = _SUBMIT_FAILURES.get(key, (0, 0.0))[0] + 1
+                _SUBMIT_FAILURES[key] = (count, time.monotonic() + _FAILURE_COOLDOWN_SECONDS)
             log.warning(
                 "Bid failed for %s: %s (%.0f ms)",
                 project.uid,
@@ -588,7 +809,24 @@ class BidPipeline:
                 (time.monotonic() - started) * 1000,
             )
 
-        is_timeout = "تایم‌اوت" in (result.message or "") or "پاسخ مسیر ثبت پیشنهاد دریافت نشد" in (result.message or "") or "پس از کلیک، پاسخ" in (result.message or "") or "پاسخی نفرستاد" in (result.message or "")
+        is_timeout = (
+            "تایم‌اوت" in (result.message or "")
+            or "پاسخ مسیر ثبت پیشنهاد دریافت نشد" in (result.message or "")
+            or "پس از کلیک، پاسخ" in (result.message or "")
+            or "پاسخی نفرستاد" in (result.message or "")
+        )
+        repeated = (
+            result.status == SubmissionStatus.FAILED
+            and report.failure_streak >= 1
+            and analyze_error(result.message or "", status_code=result.http_status)["category"]
+            in _SYSTEMIC_CATEGORIES
+        )
+        if report.subscription_required or repeated:
+            # one dedicated message per site problem (app._dispatch_digest) instead of one per project
+            obs.event(
+                "notice_suppressed", reason="subscription" if report.subscription_required else "repeat"
+            )
+            return plan
         await self.notifiers.dispatch(
             Event(
                 kind=EventKind.BID_SUBMITTED
@@ -602,6 +840,57 @@ class BidPipeline:
         return plan
 
     # ------------------------------------------------------------- helpers
+    async def _attach_ai_analysis(self, result: SubmissionResult) -> None:
+        """Explain an *unrecognised* failure in plain Persian with the bot's own LLM.
+
+        Known failures are explained instantly by the rule-based analyzer; the model is
+        only consulted for new kinds of errors, once per distinct message, within 15 s,
+        so a flaky provider can never slow the poll loop.
+        """
+        message = (result.message or "").strip()
+        context = (result.payload_debug or {}).get("page_context")
+        category = analyze_error(message, status_code=result.http_status)["category"] if message else ""
+        # a "button missing" failure with a page snapshot is exactly the case where the rules
+        # cannot say *why*; the page text usually can
+        if not message or not (category == "unknown" or (category == "submit_button_missing" and context)):
+            return
+        signature = re.sub(r"\d+", "#", message)[:120] + "|" + str((context or {}).get("path", ""))
+        analysis = _AI_ANALYSIS_CACHE.get(signature)
+        if analysis is None:
+            analysis = {}
+            try:
+                clients = self.generator._clients_ready()
+                if clients:
+                    found = await asyncio.wait_for(
+                        analyze_with_llm(message, clients[0][1], context=context), timeout=20
+                    )
+                    analysis = found or {}
+            except Exception as exc:  # noqa: BLE001 - analysis is a nicety, never a failure source
+                log.debug("AI failure analysis skipped: %s", type(exc).__name__)
+            _AI_ANALYSIS_CACHE[signature] = analysis
+        if analysis:
+            result.payload_debug["analysis"] = analysis
+
+    @staticmethod
+    def _systemic_streak(plan: BidPlan | None, category: str, streak: int) -> tuple[str, int]:
+        """Count consecutive failures that are about the site/browser, not about one project."""
+        result = getattr(plan, "result", None)
+        if result is None or result.status == SubmissionStatus.SUBMITTED:
+            return "", 0
+        if result.status != SubmissionStatus.FAILED:
+            return category, streak
+        found = analyze_error(result.message or "", status_code=result.http_status)["category"]
+        if found not in _SYSTEMIC_CATEGORIES:
+            return "", 0
+        return (found, streak + 1) if found == category else (found, 1)
+
+    async def _rollback_quietly(self) -> None:
+        """Reset a DB session left in 'rolled back' state by a failed flush."""
+        try:
+            await self.repo.session.rollback()
+        except Exception:  # pragma: no cover - rollback must never raise
+            log.debug("session rollback failed", exc_info=True)
+
     async def _session_really_dead(self, source_name: str) -> bool:
         """Confirm a suspected auth failure with the account page itself.
 
@@ -636,6 +925,7 @@ class BidPipeline:
     def _note_skip(self, report: RunReport, reason: str) -> None:
         key = (reason or "دلیل نامشخص").strip()
         report.skip_reasons[key] = report.skip_reasons.get(key, 0) + 1
+        obs.event("project_skipped", reason=key[:200])
 
     async def _emit_skip(self, project: Project, reason: str, report: RunReport | None = None) -> None:
         if report is not None:

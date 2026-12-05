@@ -1527,3 +1527,116 @@ def telegram_test(config: str = CONFIG_OPTION) -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     app()
+
+
+@app.command("logs")
+def logs_cmd(
+    mode: str = typer.Argument("digest", help="digest | errors | tail | write"),
+    lines: int = typer.Option(60, "--lines", "-n", help="tail: number of events"),
+    all_runs: bool = typer.Option(False, "--all", help="include earlier runs"),
+) -> None:
+    """Diagnosis report from data/logs/events.jsonl (give this to the developer)."""
+    from .digest import build_digest, read_events, write_digest
+
+    rows = read_events(last_run_only=not all_runs)
+    if mode == "write":
+        path = write_digest()
+        typer.echo(f"written: {path}")
+    elif mode == "errors":
+        bad = [r for r in rows if r.get("level") in ("ERROR", "CRITICAL", "WARNING")]
+        for r in bad[-lines:]:
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or r.get('error') or r.get('reason') or ''} {r.get('ctx') or ''}"
+            )
+    elif mode == "tail":
+        for r in rows[-lines:]:
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or ''} {r.get('ctx') or ''}"
+            )
+    else:
+        typer.echo(build_digest(rows))
+
+
+@app.command("login-probe")
+def login_probe(
+    target: str = typer.Argument(
+        ..., help="site key (ponisha, parscoders, karlancer, ...) or a login-page URL"
+    ),
+    save: str = typer.Option("", "--save", help="also write the report to this JSON file"),
+) -> None:
+    """Describe a site's login page (structure only: no cookies, no values) for diagnosis."""
+    import asyncio
+    import json as _json
+    from urllib.parse import urlsplit
+
+    from .sitepath.login_manager import site_login_target
+
+    if target.startswith(("http://", "https://")):
+        parts = urlsplit(target)
+        base_url, login_url = f"{parts.scheme}://{parts.netloc}", target
+    else:
+        base_url, login_url = site_login_target(target)
+
+    async def probe() -> dict:
+        from playwright.async_api import async_playwright
+
+        from .sitepath import login_learner as ll
+        from .sitepath.login_runner import same_site
+        from .sources import browser_submit as bs
+
+        report: dict = {"login_url": login_url, "external_hosts": [], "forms": []}
+        async with async_playwright() as pw:
+            browser = await bs.launch_browser(pw)
+            if browser is None:
+                report["error"] = "no browser (python -m playwright install chromium)"
+                return report
+            try:
+                context = await browser.new_context(locale="fa-IR")
+                await bs._block_page_noise(context)
+                seen: set[str] = set()
+
+                async def guard(route):
+                    host = urlsplit(route.request.url).hostname or ""
+                    if not same_site(route.request.url, base_url):
+                        seen.add(f"{host} ({route.request.resource_type})")
+                        await route.abort()
+                    else:
+                        await route.continue_()
+
+                await context.route("**/*", guard)
+                page = await context.new_page()
+                nav = await page.goto(login_url, wait_until="commit", timeout=30_000)
+                await bs._settle_page(page)
+                report.update(
+                    status=nav.status if nav else None,
+                    final_url=str(page.url),
+                    same_site=same_site(str(page.url), base_url),
+                    captcha_detected=await ll.has_captcha(page),
+                    title=(await page.title())[:80],
+                )
+                report["forms"] = await page.evaluate(
+                    """() => [...document.querySelectorAll('form')].map(f => ({
+                        action: f.getAttribute('action') || '', method: f.getAttribute('method') || '(none)',
+                        target: f.getAttribute('target') || '',
+                        inputs: [...f.querySelectorAll('input,textarea,select')].filter(e => e.type !== 'hidden').map(e =>
+                          ({type: e.type || e.tagName.toLowerCase(), name: e.name || '', id: e.id || '', ph: (e.placeholder || '').slice(0, 30)})),
+                        buttons: [...f.querySelectorAll('button,input[type=submit]')].map(b => (b.innerText || b.value || '').trim().slice(0, 30))
+                    }))"""
+                )
+                report["formless_inputs"] = await page.evaluate(
+                    "() => [...document.querySelectorAll('input')].filter(e => !e.form && e.type !== 'hidden').map(e => ({type: e.type, name: e.name, id: e.id}))"
+                )
+                report["captcha_iframes"] = await page.evaluate(
+                    "() => [...document.querySelectorAll('iframe')].map(i => (i.src || '').slice(0, 80)).filter(Boolean)"
+                )
+            finally:
+                await browser.close()
+            report["external_hosts"] = sorted(seen)
+        return report
+
+    result = asyncio.run(probe())
+    text = _json.dumps(result, ensure_ascii=False, indent=2)
+    typer.echo(text)
+    if save:
+        Path(save).write_text(text, encoding="utf-8")
+        typer.echo(f"saved: {save}")

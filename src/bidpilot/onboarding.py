@@ -238,8 +238,10 @@ def llm_questions(store: SettingsStore) -> list[Question]:
 def _user_provider_default(chat_id: str | int) -> Callable[[SettingsStore], Any]:
     def _fn(store: SettingsStore):
         from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(store, chat_id)
         return pid or DEFAULT_PROVIDER
+
     return _fn
 
 
@@ -249,8 +251,9 @@ def _user_provider_choices() -> list[Choice]:
 
 def _user_model_choices(chat_id: str | int) -> Callable[[SettingsStore], list[Choice]]:
     def _fn(store: SettingsStore) -> list[Choice]:
+        from .llm_providers import get_preset, models_for_provider
         from .per_user import get_user_llm_provider_id
-        from .llm_providers import models_for_provider, get_preset
+
         pid = get_user_llm_provider_id(store, chat_id) or DEFAULT_PROVIDER
         models = models_for_provider(pid)
         preset = None
@@ -263,36 +266,43 @@ def _user_model_choices(chat_id: str | int) -> Callable[[SettingsStore], list[Ch
             desc = "پیش‌فرض" if preset and m == preset.model else ""
             choices.append(Choice(m, m, desc))
         return choices
+
     return _fn
 
 
 def _user_model_default(chat_id: str | int) -> Callable[[SettingsStore], Any]:
     def _fn(store: SettingsStore):
         from .per_user import get_user_llm_model
+
         m = get_user_llm_model(store, chat_id)
         if m:
             return m
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(store, chat_id) or DEFAULT_PROVIDER
         try:
             return get_preset(pid).model
         except KeyError:
             return m
+
     return _fn
 
 
 def user_llm_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Step 1 — per-user provider + verified key + model choice."""
+
     # Note: keys are namespaced via per_user helpers, but for the Question
     # engine we use a key_fn that writes to the namespaced location.
     def _ukey(dotted: str) -> Callable[[SettingsStore], str]:
         from .per_user import user_key
+
         return lambda s: user_key(chat_id, dotted)
 
     def _provider_help(s: SettingsStore) -> str:
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(s, chat_id) or DEFAULT_PROVIDER
         try:
             preset = get_preset(pid)
@@ -307,8 +317,9 @@ def user_llm_questions(store: SettingsStore, chat_id: str | int) -> list[Questio
         return "\n".join(lines)
 
     def _key_prompt(s: SettingsStore) -> str:
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(s, chat_id) or DEFAULT_PROVIDER
         try:
             preset = get_preset(pid)
@@ -317,8 +328,9 @@ def user_llm_questions(store: SettingsStore, chat_id: str | int) -> list[Questio
             return "کلید API را بفرست"
 
     def _needs_key(s: SettingsStore) -> bool:
-        from .per_user import get_user_llm_provider_id
         from .llm_providers import get_preset
+        from .per_user import get_user_llm_provider_id
+
         pid = get_user_llm_provider_id(s, chat_id) or DEFAULT_PROVIDER
         try:
             return get_preset(pid).requires_key
@@ -426,7 +438,18 @@ DEFAULT_SITE = "parscoders"
 
 
 def site_label(site: str) -> str:
-    return SITE_LABELS.get(site, (site, ""))[0]
+    known = SITE_LABELS.get(site)
+    if known:
+        return known[0]
+    try:
+        from .site_registry import get_site_registry
+
+        record = get_site_registry().get(site)
+        if record and record.get("status") == "approved":
+            return str(record.get("name") or site)
+    except Exception:
+        pass
+    return site
 
 
 def _marketplace_choices() -> list[Choice]:
@@ -434,7 +457,9 @@ def _marketplace_choices() -> list[Choice]:
 
     choices: list[Choice] = []
     for name in available_sources():
-        label, description = SITE_LABELS.get(name, (name, "افزودن سایت جدید فقط با یک فایل YAML."))
+        label, description = SITE_LABELS.get(
+            name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot")
+        )
         choices.append(Choice(name, label, description))
     # the mock source is useful first, the real ones after
     choices.sort(key=lambda c: (c.value == "mock", c.value))
@@ -468,6 +493,7 @@ def site_method(store: SettingsStore, site: str | None = None) -> str:
 
 
 def marketplace_questions(store: SettingsStore) -> list[Question]:
+    """The general setup wizard chooses a marketplace only; login is site-specific."""
     return [
         Question(
             key="marketplace.name",
@@ -476,57 +502,11 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             stage="market",
             choices=_marketplace_choices(),
             dynamic_default=_market_default,
-        ),
-        Question(
-            key="credentials.method",
-            prompt="ورود به سایت چطور انجام شود؟",
-            kind="choice",
-            stage="market",
-            key_fn=_cred_key("method"),
-            choices=[
-                Choice(
-                    "credentials",
-                    "نام کاربری و رمز عبور",
-                    "ربات خودش لاگین می‌کند؛ اگر سایت کپچا داشت، از روش کوکی استفاده کن.",
-                ),
-                Choice(
-                    "cookie",
-                    "کوکی نشست (ساده‌تر و مطمئن‌تر)",
-                    "از مرورگر، بعد از لاگین، مقدار PHPSESSID را کپی کن.",
-                ),
-            ],
-            default="cookie",
-            when=_needs_account,
-        ),
-        Question(
-            key="credentials",
-            prompt="نام کاربری حساب",
-            stage="market",
-            key_fn=_cred_key("username"),
-            help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _needs_account(s) and site_method(s) != "cookie",
-        ),
-        Question(
-            key="credentials",
-            prompt="رمز عبور حساب",
-            kind="secret",
-            stage="market",
-            key_fn=_cred_key("password"),
-            when=lambda s: _needs_account(s) and site_method(s) != "cookie",
-        ),
-        Question(
-            key="credentials",
-            prompt="کوکی نشست سایت (PHPSESSID=…)",
-            kind="secret",
-            stage="market",
-            key_fn=_cred_key("cookie"),
             help=(
-                "در مرورگر لاگین کن → DevTools → Application → Cookies → کوکی نشست "
-                "(معمولاً PHPSESSID) را کپی و همین‌جا بفرست. "
-                "اگر منقضی شد، دوباره /market را بزن — برای هر سایت، حساب جداست."
+                "بعد از انتخاب، صفحهٔ ورود همین سایت به‌صورت اختصاصی تحلیل می‌شود؛ "
+                "روش ورود و فیلدهای لازم برای سایت‌های مختلف یکسان فرض نمی‌شوند."
             ),
-            when=lambda s: _needs_account(s) and site_method(s) == "cookie",
-        ),
+        )
     ]
 
 
@@ -775,7 +755,11 @@ def pricing_questions(store: SettingsStore) -> list[Question]:
             kind="confirm",
             stage="pricing",
             default=True,
-            dynamic_default=lambda s: s.get("pricing.hide_price_in_text") if s.get("pricing.hide_price_in_text") is not None else False,
+            dynamic_default=lambda s: (
+                s.get("pricing.hide_price_in_text")
+                if s.get("pricing.hide_price_in_text") is not None
+                else False
+            ),
             help="اگر «نه» بزنی، قیمت فقط در فرم سقف بودجه پر می‌شود و در متن پیشنهاد ذکر نمی‌گردد (نیازی نیست قیمت را در متن بنویسی). گزینه «بله» قیمت را در متن هم می‌آورد.",
         ),
     ]
@@ -783,12 +767,15 @@ def pricing_questions(store: SettingsStore) -> list[Question]:
 
 def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user pricing — same catalogue but stored under users.{chat_id}.*"""
+
     def _ukey(dotted: str) -> Callable[[SettingsStore], str]:
         from .per_user import user_key
+
         return lambda s: user_key(chat_id, dotted)
 
     def _bid_default(s: SettingsStore):
         from .per_user import get_user
+
         v = get_user(s, chat_id, "pricing.bid_percent")
         if v is not None:
             try:
@@ -799,11 +786,13 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
 
     def _strategy_default(s: SettingsStore):
         from .per_user import get_user
+
         v = get_user(s, chat_id, "pricing.strategy")
         return str(v) if v else "midpoint_round"
 
     def _hide_default(s: SettingsStore):
         from .per_user import get_user
+
         v = get_user(s, chat_id, "pricing.hide_price_in_text")
         if v is not None:
             return bool(v)
@@ -831,7 +820,11 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
             key_fn=_ukey("pricing.strategy"),
             choices=[
                 Choice("midpoint_round", "درصدی از بودجه کارفرما (سریع)", "سریع و قابل پیش‌بینی."),
-                Choice("ai_search", "هوش مصنوعی قیمت بازار را جستجو کند (کندتر — دقیق‌تر)", "⚠️ کندتر است اما قیمت بهینه پیشنهاد می‌دهد."),
+                Choice(
+                    "ai_search",
+                    "هوش مصنوعی قیمت بازار را جستجو کند (کندتر — دقیق‌تر)",
+                    "⚠️ کندتر است اما قیمت بهینه پیشنهاد می‌دهد.",
+                ),
             ],
             default="midpoint_round",
             dynamic_default=_strategy_default,
@@ -850,88 +843,65 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
     ]
 
 
-def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
-    """Per-user marketplace — each user picks their own site + credentials."""
-    from .per_user import user_key, get_user
+def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
+    """Choose one site to connect; the login method and fields are learned per site."""
+    from .per_user import get_user, user_key
 
-    def _ukey(dotted: str):
-        return lambda s: user_key(chat_id, dotted)
-
-    def _user_market_default(s: SettingsStore) -> str:
-        v = get_user(s, chat_id, "marketplace.name")
-        return str(v) if v else _current_marketplace(s)
-
-    def _user_needs_account(s: SettingsStore) -> bool:
-        v = get_user(s, chat_id, "marketplace.name")
-        cur = str(v) if v else _current_marketplace(s)
-        return cur != "mock"
-
-    def _user_cred_key(field_name: str):
-        def _fn(s: SettingsStore) -> str:
-            v = get_user(s, chat_id, "marketplace.name")
-            site = str(v) if v else _current_marketplace(s)
-            return user_key(chat_id, f"credentials.{site}.{field_name}")
-        return _fn
-
-    def _user_site_method(s: SettingsStore) -> str:
-        v = get_user(s, chat_id, "marketplace.name")
-        site = str(v) if v else _current_marketplace(s)
-        return str(get_user(s, chat_id, f"credentials.{site}.method") or store.get(f"credentials.{site}.method") or "cookie")
+    def _default(s: SettingsStore) -> str:
+        return str(
+            get_user(s, chat_id, "marketplace.login_site")
+            or get_user(s, chat_id, "marketplace.name")
+            or s.get("marketplace.name")
+            or DEFAULT_SITE
+        )
 
     return [
         Question(
-            key="marketplace.name",
-            prompt="روی کدام سایت فریلنسری پیشنهاد بدهیم؟",
+            key="marketplace.login_site",
+            prompt="برای اتصال یا به‌روزرسانی ورود، کدام سایت را انتخاب می‌کنی؟",
             kind="choice",
             stage="market",
-            key_fn=_ukey("marketplace.name"),
+            key_fn=lambda s: user_key(chat_id, "marketplace.login_site"),
             choices=_marketplace_choices(),
-            dynamic_default=_user_market_default,
-        ),
-        Question(
-            key="credentials.method",
-            prompt="ورود به سایت چطور انجام شود؟",
-            kind="choice",
-            stage="market",
-            key_fn=_user_cred_key("method"),
-            choices=[
-                Choice("credentials", "نام کاربری و رمز عبور", "ربات خودش لاگین می‌کند؛ اگر سایت کپچا داشت، از روش کوکی استفاده کن."),
-                Choice("cookie", "کوکی نشست (ساده‌تر و مطمئن‌تر)", "از مرورگر، بعد از لاگین، مقدار PHPSESSID را کپی کن."),
-            ],
-            default="cookie",
-            when=_user_needs_account,
-        ),
-        Question(
-            key="credentials",
-            prompt="نام کاربری حساب",
-            stage="market",
-            key_fn=_user_cred_key("username"),
-            help="فقط برای لاگین ربات استفاده می‌شود.",
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) != "cookie",
-        ),
-        Question(
-            key="credentials",
-            prompt="رمز عبور حساب",
-            kind="secret",
-            stage="market",
-            key_fn=_user_cred_key("password"),
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) != "cookie",
-        ),
-        Question(
-            key="credentials",
-            prompt="کوکی نشست سایت (PHPSESSID=…)",
-            kind="secret",
-            stage="market",
-            key_fn=_user_cred_key("cookie"),
-            help="در مرورگر لاگین کن → DevTools → Application → Cookies → کوکی نشست (معمولاً PHPSESSID) را کپی و همین‌جا بفرست. اگر منقضی شد، دوباره /market را بزن — برای هر سایت، حساب جداست.",
-            when=lambda s: _user_needs_account(s) and _user_site_method(s) == "cookie",
-        ),
+            dynamic_default=_default,
+            help=(
+                "روش ورود برای هر سایت جداگانه تحلیل و ذخیره می‌شود. "
+                "بعد از انتخاب، فقط فیلدهایی را می‌پرسم که همان سایت لازم دارد."
+            ),
+        )
     ]
+
+
+def site_cookie_questions(store: SettingsStore, chat_id: str | int, site: str) -> list[Question]:
+    """Manual session-cookie fallback scoped to the exact marketplace being connected."""
+    from .per_user import user_key
+
+    label = site_label(site)
+    return [
+        Question(
+            key=f"credentials.{site}.cookie",
+            prompt=f"کوکی نشست حساب «{label}» را بفرست",
+            kind="secret",
+            stage="market",
+            key_fn=lambda s: user_key(chat_id, f"credentials.{site}.cookie"),
+            help=(
+                f"فقط نشست همین دامنهٔ «{label}» را پس از ورود در مرورگر کپی کن. "
+                "در صورت پشتیبانی سایت، سرآیند کوکیِ همان دامنه را با قالب name=value; other=value بفرست؛ "
+                "کوکی یا توکن سایت دیگری را ارسال نکن."
+            ),
+            validator=lambda value: None if str(value or "").strip() else "کوکی خالی است؛ دوباره بفرست.",
+        )
+    ]
+
+
+def user_marketplace_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
+    """Per-user site selection only; credentials are collected by that site's login wizard."""
+    return marketplace_login_site_questions(store, chat_id)
 
 
 def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Question]:
     """Per-user tone/style — each user's proposals sound different."""
-    from .per_user import user_key, get_user
+    from .per_user import get_user, user_key
 
     def _ukey(dotted: str):
         return lambda s: user_key(chat_id, dotted)
@@ -946,7 +916,9 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             choices=list(TONE_CHOICES),
             allow_custom=True,
             help="می‌توانی شماره یکی از گزینه‌ها را بفرستی، یا لحن دلخواهت را با جمله‌ی خودت بنویسی.",
-            dynamic_default=lambda s: get_user(s, chat_id, "proposal.tone") or s.get("proposal.tone") or TONE_CHOICES[0].value,
+            dynamic_default=lambda s: (
+                get_user(s, chat_id, "proposal.tone") or s.get("proposal.tone") or TONE_CHOICES[0].value
+            ),
         ),
         Question(
             key="proposal.style_instructions",
@@ -955,7 +927,11 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             key_fn=_ukey("proposal.style_instructions"),
             optional=True,
             help="مثال: «همیشه اول یک سؤال درباره‌ی ددلاین بپرس، روی تحویل مرحله‌ای تأکید کن، از تعریف‌کردن از کارفرما پرهیز کن، جمله‌ها کوتاه باشند.» — با /skip رد می‌شوی.",
-            dynamic_default=lambda s: get_user(s, chat_id, "proposal.style_instructions") or s.get("proposal.style_instructions") or "",
+            dynamic_default=lambda s: (
+                get_user(s, chat_id, "proposal.style_instructions")
+                or s.get("proposal.style_instructions")
+                or ""
+            ),
         ),
         Question(
             key="proposal.max_chars",
@@ -966,7 +942,9 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             default=1500,
             help="بین ۴۰۰ تا ۳۰۰۰. کوتاه‌تر = خواناتر.",
             validator=lambda value: None if 400 <= int(value) <= 3000 else "عدد بین ۴۰۰ تا ۳۰۰۰ بنویس.",
-            dynamic_default=lambda s: get_user(s, chat_id, "proposal.max_chars") or s.get("proposal.max_chars") or 1500,
+            dynamic_default=lambda s: (
+                get_user(s, chat_id, "proposal.max_chars") or s.get("proposal.max_chars") or 1500
+            ),
         ),
     ]
 
@@ -1195,6 +1173,7 @@ def apply_answer(store: SettingsStore, question: Question, value: Any) -> None:
         return
     if key in {"llm.proxy", "network.proxy"} or key.endswith(".proxy"):
         from .network import set_proxy
+
         set_proxy(store, str(value or ""))
         return
     if key.endswith("pricing.bid_percent"):
@@ -1209,8 +1188,14 @@ def apply_answer(store: SettingsStore, question: Question, value: Any) -> None:
     if key.endswith("llm.api_key"):
         if key.startswith("users."):
             prefix = key[: -len("llm.api_key")].rstrip(".")
-            provider = str(store.get(f"{prefix}.llm.provider") or store.get("llm.provider") or DEFAULT_PROVIDER).strip().lower()
-            store.update({key: value, f"{prefix}.llm.keys.{provider}": value, f"{prefix}.llm.verified": False})
+            provider = (
+                str(store.get(f"{prefix}.llm.provider") or store.get("llm.provider") or DEFAULT_PROVIDER)
+                .strip()
+                .lower()
+            )
+            store.update(
+                {key: value, f"{prefix}.llm.keys.{provider}": value, f"{prefix}.llm.verified": False}
+            )
         else:
             provider = str(store.get("llm.provider") or DEFAULT_PROVIDER).strip().lower()
             store.update({"llm.api_key": value, f"llm.keys.{provider}": value})
@@ -1238,6 +1223,20 @@ def apply_answer(store: SettingsStore, question: Question, value: Any) -> None:
             store.set(f"{prefix}.llm.verified", False)
     else:
         store.set(key, value)
+    # changing any login material invalidates its previous live-login proof:
+    # the new password/cookie is only kept as *verified* after a fresh test
+    if ".credentials." in key and key.rsplit(".", 1)[-1] in {"method", "username", "password", "cookie"}:
+        prefix = key.rsplit(".", 1)[0]
+        try:
+            store.update(
+                {
+                    f"{prefix}.verified": None,
+                    f"{prefix}.verified_at": None,
+                    f"{prefix}.verified_method": None,
+                }
+            )
+        except Exception:
+            pass
     reset_secret_cache()
 
 
@@ -1268,26 +1267,58 @@ def switch_site(store: SettingsStore, site: str) -> str:
     return name
 
 
-def sites_overview(store: SettingsStore) -> list[dict[str, Any]]:
-    """One row per registered marketplace, for /sites and /status."""
+def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> list[dict[str, Any]]:
+    """One row per registered marketplace, for /sites and /status.
+
+    With ``chat_id`` the rows describe *that user's* selection and accounts
+    (``active`` = selected to run, in the user's priority order).
+    """
     from .credentials import site_credentials
+    from .sitepath.login_manager import get_login_manager
     from .sources import available_sources
 
+    login_manager = get_login_manager()
+    selected: list[str] = []
+    if chat_id is not None:
+        from .user_sites import user_sites
+
+        selected = user_sites(store, chat_id)
     active = _current_marketplace(store)
     rows: list[dict[str, Any]] = []
     for name in available_sources():
-        creds = site_credentials(name, store)
+        creds = (
+            site_credentials(name, store, chat_id=chat_id)
+            if chat_id is not None
+            else site_credentials(name, store)
+        )
+        path_state = (
+            login_manager.state(name) if name != "mock" else {"login_state": "ready", "has_path": True}
+        )
+        path_ready = name == "mock" or login_manager.is_available(name)
+        summary = "بدون نیاز به ورود" if name == "mock" else creds.summary
+        if name != "mock" and creds.ready and not creds.verified:
+            summary += " · نشست هنوز از طریق سایت تأیید نشده"
+        if name != "mock" and path_state.get("login_state") == "manual_only":
+            summary += " · ورود خودکار امن نیست؛ اتصال نشست دستی"
+        elif name != "mock" and not path_ready:
+            summary += " · مسیر ورود هنوز تأیید نشده"
         rows.append(
             {
                 "site": name,
                 "label": site_label(name),
-                "active": name == active,
-                "ready": name == "mock" or creds.ready,
+                "active": (name in selected) if chat_id is not None else name == active,
+                "ready": name == "mock" or (creds.verified_ready and path_ready),
+                "login_path_ready": path_ready,
+                "login_state": path_state.get("login_state", "unlearned"),
                 "method": creds.method,
-                "summary": "بدون نیاز به ورود" if name == "mock" else creds.summary,
+                "summary": summary,
             }
         )
-    rows.sort(key=lambda row: (not row["active"], row["site"]))
+    if chat_id is not None:
+        order = {name: i for i, name in enumerate(selected)}
+        rows.sort(key=lambda row: (order.get(row["site"], 99), row["site"]))
+    else:
+        rows.sort(key=lambda row: (not row["active"], row["site"]))
     return rows
 
 
@@ -1306,40 +1337,73 @@ def mark_setup_complete(store: SettingsStore, *, complete: bool = True) -> None:
 PROOF_KEY = "run.proof"
 
 
-def preview_proof(store: SettingsStore) -> dict[str, Any]:
-    """The stored proof that a proposal was already built without sending it."""
-    raw = store.get(PROOF_KEY)
+def _preview_proof_key(chat_id: str | int | None = None) -> str:
+    return f"users.{str(chat_id).strip()}.run.proof" if chat_id is not None else PROOF_KEY
+
+
+def _preview_site(store: SettingsStore, chat_id: str | int | None = None) -> str:
+    if chat_id is not None:
+        from .per_user import get_user
+
+        site = get_user(store, chat_id, "marketplace.name")
+        names = get_user(store, chat_id, "marketplace.names")
+        if not site and isinstance(names, (list, tuple)) and names:
+            site = names[0]
+        if site:
+            return str(site)
+    return _current_marketplace(store)
+
+
+def preview_proof(store: SettingsStore, chat_id: str | int | None = None) -> dict[str, Any]:
+    """The stored proof that this user generated a proposal without sending it."""
+    raw = store.get(_preview_proof_key(chat_id))
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
-def preview_is_fresh(store: SettingsStore) -> bool:
-    """True when a preview/dry-run succeeded *for the site that is active now*."""
-    proof = preview_proof(store)
+def preview_is_fresh(store: SettingsStore, chat_id: str | int | None = None) -> bool:
+    """True only when this user's proof matches their currently selected site."""
+    proof = preview_proof(store, chat_id)
     if not proof.get("ok"):
         return False
     site = str(proof.get("site") or "")
-    return not site or site == _current_marketplace(store)
+    return not site or site == _preview_site(store, chat_id)
 
 
-def mark_preview_ok(store: SettingsStore, kind: str = "preview", *, note: str = "") -> None:
-    """Remember that a real proposal was generated (``preview`` or ``dry_run``)."""
+def invalidate_preview_proof(store: SettingsStore, chat_id: str | int | None = None) -> None:
+    """Invalidate this user's previous proof after a preview that generated no proposal."""
     store.set(
-        PROOF_KEY,
+        _preview_proof_key(chat_id),
+        {
+            "ok": False,
+            "kind": "failed",
+            "site": _preview_site(store, chat_id),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "note": "preview_did_not_generate_a_proposal",
+        },
+    )
+
+
+def mark_preview_ok(
+    store: SettingsStore, kind: str = "preview", *, note: str = "", chat_id: str | int | None = None
+) -> None:
+    """Remember that a proposal was generated for this user and site."""
+    store.set(
+        _preview_proof_key(chat_id),
         {
             "ok": True,
             "kind": kind,
-            "site": _current_marketplace(store),
+            "site": _preview_site(store, chat_id),
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "note": note[:300],
         },
     )
 
 
-def preview_proof_text(store: SettingsStore) -> str:
+def preview_proof_text(store: SettingsStore, chat_id: str | int | None = None) -> str:
     """Short Persian line for /status — empty when nothing proved yet."""
-    if not preview_is_fresh(store):
+    if not preview_is_fresh(store, chat_id):
         return ""
-    proof = preview_proof(store)
+    proof = preview_proof(store, chat_id)
     kind = "پیش‌نمایش" if proof.get("kind") != "dry_run" else "دور آزمایشی"
     return f"🎯 یک {kind} موفق ثبت شده — حالت واقعی باز است"
 
@@ -1391,12 +1455,16 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
     # Fallback to global if per-user not set (old installs)
     if not has_key:
         has_key = bool(store.get("llm.api_key") or store.get(f"llm.keys.{provider}"))
-    marketplace = _current_marketplace(store)
+    from .user_sites import user_sites
+
+    selected_sites = user_sites(store, chat_id)
+    marketplace = selected_sites[0] if selected_sites else _current_marketplace(store)
     if marketplace == "mock":
         creds_ok = True
     else:
         from .credentials import site_credentials
-        creds_ok = site_credentials(marketplace, store).ready
+
+        creds_ok = site_credentials(marketplace, store, chat_id=chat_id).ready
     # Per-user profile name
     full_name = get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
     return {
@@ -1410,27 +1478,43 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
         "marketplace": marketplace,
         "credentials": creds_ok,
         "tone": get_user(store, chat_id, "proposal.tone") or store.get("proposal.tone") or "",
-        "style": bool(get_user(store, chat_id, "proposal.style_instructions") or store.get("proposal.style_instructions")),
+        "style": bool(
+            get_user(store, chat_id, "proposal.style_instructions")
+            or store.get("proposal.style_instructions")
+        ),
         "mode": store.get("runtime.submit_mode") or "dry_run",
-        "profile_source": str(get_user(store, chat_id, "profile.source") or store.get("profile.source") or ""),
-        "profile_imported_at": get_user(store, chat_id, "profile.imported_at") or store.get("profile.imported_at"),
-        "profile_imported": bool(get_user(store, chat_id, "profile.imported_at") or store.get("profile.imported_at")),
-        "profile_error": str(get_user(store, chat_id, "profile.import_error") or store.get("profile.import_error") or ""),
+        "profile_source": str(
+            get_user(store, chat_id, "profile.source") or store.get("profile.source") or ""
+        ),
+        "profile_imported_at": get_user(store, chat_id, "profile.imported_at")
+        or store.get("profile.imported_at"),
+        "profile_imported": bool(
+            get_user(store, chat_id, "profile.imported_at") or store.get("profile.imported_at")
+        ),
+        "profile_error": str(
+            get_user(store, chat_id, "profile.import_error") or store.get("profile.import_error") or ""
+        ),
         "bid_percent": bid_percent(store),  # TODO per-user
-        "preview": preview_is_fresh(store),
+        "preview": preview_is_fresh(store, chat_id=chat_id),
         "setup_completed": bool(store.get("setup.completed")),
         "full_name": full_name,
     }
 
 
-def missing_steps(store: SettingsStore, *, include_recommended: bool = True) -> list[str]:
-    """What is still missing. LLM is recommended, not required (there is a template)."""
-    state = readiness(store)
+def missing_steps(
+    store: SettingsStore,
+    *,
+    chat_id: str | int | None = None,
+    include_recommended: bool = True,
+    include_credentials: bool = True,
+) -> list[str]:
+    """What is still missing, using the requesting user's account when available."""
+    state = user_readiness(store, chat_id) if chat_id is not None else readiness(store)
     missing: list[str] = []
     if not state["telegram"]:
         missing.append("اتصال تلگرام (توکن ربات + chat_id)")
-    if not state["credentials"]:
-        missing.append("حساب سایت فریلنسری (نام کاربری/رمز یا کوکی)")
+    if include_credentials and not state["credentials"]:
+        missing.append("حساب سایت فریلنسری (اتصال نشست و تأیید مسیر ورود)")
     if not store.get("profile.full_name"):
         missing.append("نام و پروفایل")
     if include_recommended and not state["llm"]:
@@ -1438,9 +1522,9 @@ def missing_steps(store: SettingsStore, *, include_recommended: bool = True) -> 
     return missing
 
 
-def status_text(store: SettingsStore) -> str:
-    """Human-readable status used by the bot's /status and by ``bidpilot setup --status``."""
-    state = readiness(store)
+def status_text(store: SettingsStore, chat_id: str | int | None = None) -> str:
+    """Human-readable status for a user chat or the global terminal setup."""
+    state = user_readiness(store, chat_id) if chat_id is not None else readiness(store)
     mark = lambda ok: "✅" if ok else "❌"  # noqa: E731
     lines = [
         "<b>وضعیت BidPilot</b>",
@@ -1454,7 +1538,7 @@ def status_text(store: SettingsStore) -> str:
         f"{mark(state['credentials'])} سایت فعال: {site_label(state['marketplace'])}",
         f"{mark(bool(state['tone']))} لحن: {state['tone'] or 'تعیین نشده'}",
         f"{mark(state['style'])} دستورهای سبک: " + ("ثبت شده" if state["style"] else "ثبت نشده (اختیاری)"),
-        _profile_status_line(state, store),
+        _profile_status_line(state, store, chat_id=chat_id),
         f"💰 قیمت: {to_persian_digits(str(state['bid_percent']))}٪ بودجه‌ی کارفرما",
         f"حالت ارسال: {'🔴 واقعی' if state['mode'] == 'live' else '🧪 آزمایشی'}",
         f"{mark(state['preview'])} آزمایش بی‌خطر: "
@@ -1464,9 +1548,18 @@ def status_text(store: SettingsStore) -> str:
     return "\n".join(lines)
 
 
-def _profile_status_line(state: dict[str, Any], store: SettingsStore) -> str:
+def _profile_status_line(
+    state: dict[str, Any], store: SettingsStore, *, chat_id: str | int | None = None
+) -> str:
     """Never claim «از رزومه» when the resume was never actually read."""
-    name = str(store.get("profile.full_name") or "").strip()
+    if chat_id is not None:
+        from .per_user import get_user
+
+        name = str(
+            get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
+        ).strip()
+    else:
+        name = str(store.get("profile.full_name") or "").strip()
     if not name:
         return "❌ پروفایل: وارد نشده"
     source = _profile_source_label(state.get("profile_source") or "")
@@ -1709,7 +1802,10 @@ def run_terminal_wizard(
     console.print(table)
 
     if complete_marker and stages is None:
-        mark_setup_complete(store, complete=not missing_steps(store, include_recommended=False))
+        mark_setup_complete(
+            store,
+            complete=not missing_steps(store, include_recommended=False, include_credentials=False),
+        )
     console.print(
         "\n[bold green]آماده است.[/bold green]\n"
         "  bidpilot bot        → مدیریت کامل از داخل تلگرام (شامل تغییر لحن)\n"
@@ -1730,6 +1826,7 @@ __all__ = [
     "apply_answer",
     "llm_questions",
     "marketplace_questions",
+    "invalidate_preview_proof",
     "mark_preview_ok",
     "mark_setup_complete",
     "missing_steps",

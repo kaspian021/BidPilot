@@ -17,6 +17,7 @@ its own account stored under ``credentials.<site>.*``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import re
@@ -46,6 +47,16 @@ from .discovery import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _diagnostics_on() -> bool:
+    """Screenshots/HTML of failed submissions are written only while admin logging is on."""
+    try:
+        from ..logging_utils import is_logging_enabled
+
+        return is_logging_enabled()
+    except Exception:  # pragma: no cover
+        return False
 
 
 def load_yaml_settings(path: Path) -> dict[str, Any]:
@@ -92,6 +103,29 @@ def merge_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     return merged
 
 
+class _PlaybookLLMChain:
+    """Try the configured provider chain instead of pinning playbook learning to index zero."""
+
+    def __init__(self, clients: list[tuple[str, Any]]) -> None:
+        self.clients = clients
+
+    async def complete(self, *args: Any, **kwargs: Any) -> Any:
+        last_error: Exception | None = None
+        for provider_id, client in self.clients:
+            try:
+                return await client.complete(*args, **kwargs)
+            except Exception as exc:  # provider limits/outages may permit the next configured key
+                last_error = exc
+                log.warning(
+                    "[PLAYBOOK][LLM-FALLBACK] provider=%s error_type=%s",
+                    provider_id,
+                    type(exc).__name__,
+                )
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("no playbook LLM provider is configured")
+
+
 class HtmlMarketSource(Source):
     """Fetch projects and post bids on any HTML marketplace."""
 
@@ -107,7 +141,28 @@ class HtmlMarketSource(Source):
         secrets: Secrets,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        merged = merge_settings(load_yaml_settings(self.config_file), settings or {})
+        defaults = getattr(type(self), "default_settings", None)
+        if not isinstance(defaults, dict):
+            defaults = load_yaml_settings(self.config_file)
+        merged = merge_settings(defaults, settings or {})
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            # User/source overrides must not be able to unlock or rewrite the
+            # administrator-controlled custom-marketplace submission path.
+            trusted_bid = dict(defaults.get("bid") or {})
+            effective_bid = dict(merged.get("bid") or {})
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    effective_bid[key] = trusted_bid[key]
+                else:
+                    effective_bid.pop(key, None)
+            merged["bid"] = effective_bid
         if not merged.get("base_url") and self.default_base_url:
             merged["base_url"] = self.default_base_url
         super().__init__(merged, config, secrets, client)
@@ -126,6 +181,17 @@ class HtmlMarketSource(Source):
         #: the same 25 detail pages every two minutes.
         self._detail_html_cache: dict[str, tuple[float, str]] = {}
         legacy = secrets.model_dump() if hasattr(secrets, "model_dump") else {}
+        try:
+            from ..per_user import current_chat_id
+
+            chat_id = current_chat_id.get()
+        except Exception:  # noqa: BLE001 - CLI and isolated adapter use
+            chat_id = None
+        # A one-time route candidate may only be replayed by the account that
+        # learned it. Store an irreversible scoped tag, never the Telegram ID.
+        self._playbook_owner_id = (
+            hashlib.sha256(str(chat_id).encode("utf-8")).hexdigest()[:24] if chat_id is not None else "cli"
+        )
         self.credentials: SiteCredentials = site_credentials(
             self.name,
             legacy=legacy,
@@ -249,6 +315,36 @@ class HtmlMarketSource(Source):
             raise SourceError(f"GET {safe_requested} -> HTTP {response.status_code}")
         return response.text
 
+    def _login_route_gate(self) -> tuple[bool, str]:
+        """The shared route must be approved before a per-user credential is tested."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        try:
+            from ..user_sites import site_login_path_ready
+
+            if not site_login_path_ready(self.name):
+                return False, (
+                    f"مسیر ورود «{self.name}» فعلاً تأییدشده یا فعال نیست؛ "
+                    "این سایت تا پایان تحلیل و آزمون مجدد متوقف می‌ماند."
+                )
+        except Exception:  # noqa: BLE001 - inability to verify the route must fail closed
+            return False, f"وضعیت مسیر ورود «{self.name}» قابل تأیید نیست؛ عملیات ورود متوقف شد."
+        return True, ""
+
+    def _verified_login_gate(self) -> tuple[bool, str]:
+        """Live reads/bids require both a site-proven route and this user's tested session."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        credentials = getattr(self, "credentials", None)
+        if credentials is None or not credentials.verified_ready:
+            return False, (
+                f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
+                "از /market همین سایت را متصل و آزمایش کن."
+            )
+        return self._login_route_gate()
+
     def credentials_present(self) -> bool:
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
@@ -313,7 +409,13 @@ class HtmlMarketSource(Source):
         if auth.get("mode") == "none":
             return True, "این سایت ورود لازم ندارد."
         if not self.credentials.ready:
-            return False, "کوکی/نام کاربری ثبت نشده است — «/market» را بزن."
+            return False, f"نشست «{self.name}» ثبت نشده است — /market را برای همین سایت بزن."
+        # This is the operation that proves a new user's credentials. It must
+        # require the shared site route, but cannot require verified_ready yet:
+        # that flag is written only after this check returns success.
+        route_ok, route_message = self._login_route_gate()
+        if not route_ok:
+            return False, route_message
 
         if auth.get("mode") == "credentials":
             ok, detail = await self.login()
@@ -334,7 +436,7 @@ class HtmlMarketSource(Source):
                 continue
 
             final_path = urlsplit(str(response.url)).path.casefold()
-            log.info(
+            log.debug(
                 "[AUTH][VERIFY-RESPONSE] source=%s requested_path=%s status=%s final_path=%s html_chars=%s",
                 self.name,
                 urlsplit(str(path)).path,
@@ -347,7 +449,8 @@ class HtmlMarketSource(Source):
             ):
                 return (
                     False,
-                    "سایت به صفحه‌ی ورود هدایت کرد یا دسترسی را رد کرد؛ کوکی پارس‌کدرز را در «/market» به‌روز کن.",
+                    f"سایت «{self.name}» به صفحهٔ ورود هدایت کرد یا دسترسی را رد کرد؛ "
+                    "نشست همین سایت را از /market دوباره متصل کن.",
                 )
             if response.status_code >= 400:
                 errors.append(f"{path}: HTTP {response.status_code}")
@@ -540,10 +643,18 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        # A marketplace under global login-path repair is fully paused in LIVE mode:
+        # do not keep polling it or feed stale projects to the bidder.
+        if bool(getattr(getattr(self.config, "runtime", None), "live", False)):
+            gate_ok, gate_message = self._verified_login_gate()
+            if not gate_ok:
+                self.last_discovery_error = gate_message
+                log.info("[FETCH][SITE-PAUSED] source=%s reason=%r", self.name, gate_message)
+                return []
         mode = self.discovery_mode()
         ai_enabled = self.ai_discovery_enabled()
         cfg = self.discovery_settings()
-        log.info(
+        log.debug(
             "[FETCH][START] source=%s base_url=%s mode=%s ai_enabled=%s log_extraction_details=%s",
             self.name,
             self.base_url,
@@ -576,7 +687,7 @@ class HtmlMarketSource(Source):
                     )
                 self.last_discovery_error = str(exc)
         else:
-            log.info(
+            log.debug(
                 "[FETCH][AI-BYPASSED] source=%s mode=%s reason=see_DISCOVERY_DISABLED",
                 self.name,
                 mode,
@@ -740,7 +851,9 @@ class HtmlMarketSource(Source):
         if state is True:
             log.info("[BID] %s:%s — قبلاً پیشنهاد داده‌ایم ✓", self.name, project.external_id)
         else:
-            log.debug("[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome)
+            log.debug(
+                "[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome
+            )
         return state
 
     # --------------------------------------------------------- detail pages
@@ -935,7 +1048,121 @@ class HtmlMarketSource(Source):
             return None
         return form, payload, str(cta_page.url)
 
+    def _playbook_mode(self) -> str:
+        mode = str((self.settings.get("bid") or {}).get("playbook", "auto")).strip().lower()
+        return "off" if mode in {"off", "false", "no", "0"} else "auto"
+
+    def _playbook_llm(self) -> Any | None:
+        """Create a chain on this user's configured providers; never share API keys."""
+        providers = self._discovery_providers()
+        if not providers:
+            return None
+        clients: list[tuple[str, Any]] = []
+        for provider in providers:
+            try:
+                client = build_client(provider, self.config.llm)
+            except Exception as exc:  # noqa: BLE001 - try the next configured provider
+                log.warning(
+                    "[PLAYBOOK][LLM-INIT] source=%s provider=%s error_type=%s",
+                    self.name,
+                    provider.id,
+                    type(exc).__name__,
+                )
+                continue
+            self._llm_clients.append(client)
+            clients.append((provider.id, client))
+        if not clients:
+            return None
+        return clients[0][1] if len(clients) == 1 else _PlaybookLLMChain(clients)
+
     async def submit_bid(
+        self,
+        project: Project,
+        proposal: Proposal,
+        amount: int,
+        delivery_days: int | None,
+    ) -> SubmissionResult:
+        """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        bid_cfg = self.settings.get("bid") or {}
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
+            # Existing source objects may outlive an admin approval callback;
+            # refresh only server-owned critical fields from the class defaults.
+            bid_cfg = dict(bid_cfg)
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    bid_cfg[key] = trusted_bid[key]
+                else:
+                    bid_cfg.pop(key, None)
+            self.settings["bid"] = bid_cfg
+            if trusted_bid.get("enabled") is not True:
+                reason = str(trusted_bid.get("disabled_reason") or "").strip()
+                detail = f" جزئیات بررسی: {reason}" if reason else ""
+                return self.fail(
+                    "ارسال پیشنهاد برای این سایت با مجوز مدیر فعال نشده است؛ سایت فقط برای مشاهده فعال است."
+                    + detail
+                )
+        if bid_cfg.get("enabled") is False:
+            reason = str(bid_cfg.get("disabled_reason") or "").strip()
+            detail = f" جزئیات بررسی: {reason}" if reason else ""
+            return self.fail(
+                "ارسال پیشنهاد برای این سایت غیرفعال است؛ فرم و نتیجهٔ ارسال هنوز به‌صورت امن "
+                "اعتبارسنجی نشده‌اند. این سایت فعلاً فقط برای مشاهدهٔ پروژه‌ها فعال است." + detail
+            )
+        # The admin kill switch takes precedence; when bidding is otherwise allowed,
+        # require this exact user's tested session and the shared route before any fallback.
+        gate_ok, gate_message = self._verified_login_gate()
+        if not gate_ok:
+            return self.fail(gate_message)
+        if self._playbook_mode() == "off":
+            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+        from ..sitepath import get_manager
+
+        detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
+        page_url = urljoin(
+            self.base_url, detail_path.format(external_id=project.external_id, url=project.url)
+        )
+        try:
+            if not self.credentials_present():
+                await self.login()
+            if not self.credentials_present():
+                raise RuntimeError("no credentials")
+            cookies = (await self.client()).cookies
+        except Exception:  # noqa: BLE001 - builtin flow will report the real problem
+            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+        common = {
+            "page_url": page_url,
+            "base_url": self.base_url,
+            "cookies": cookies,
+            "user_agent": self.config.runtime.user_agent,
+            "bid_cfg": {**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
+            "auth_cfg": self.settings.get("auth") or {},
+        }
+        return await get_manager(getattr(self.config, "data_dir", "data")).submit(
+            site=self.name,
+            owner_id=self._playbook_owner_id,
+            legacy=lambda: self._submit_bid_builtin(project, proposal, amount, delivery_days),
+            llm_factory=self._playbook_llm,
+            run_kwargs={
+                **common,
+                "amount": amount,
+                "days": delivery_days,
+                "description": proposal.text,
+                "valid_days": bid_cfg.get("valid_days"),
+                "source_name": self.name,
+                "project_id": str(project.external_id),
+            },
+            learn_kwargs=common,
+        )
+
+    async def _submit_bid_builtin(
         self,
         project: Project,
         proposal: Proposal,
@@ -964,7 +1191,7 @@ class HtmlMarketSource(Source):
 
         # Keep the target URL query-free in logs; the HTML size and final path
         # are enough to diagnose an empty/changed form or a login/challenge page.
-        log.info(
+        log.debug(
             "[BID][PAGE-RESPONSE] source=%s id=%s status=%s final_url=%s html_chars=%s content_type=%r",
             self.name,
             project.external_id,
@@ -1010,8 +1237,8 @@ class HtmlMarketSource(Source):
                 )
                 return self.fail(
                     "لینک «ارسال پیشنهاد» در صفحه به مسیر ورود هدایت می‌شود؛ "
-                    "نشست فعلی به‌عنوان واردشده تأیید نشد. کوکی پارس‌کدرز را در «/market» "
-                    "دوباره ثبت کن و با «/test» بررسی کن."
+                    f"نشست فعلی «{self.name}» به‌عنوان واردشده تأیید نشد. "
+                    "فقط نشست همین سایت را از /market دوباره متصل کن و با /test بررسی کن."
                 )
             snippet = parser.javascript_requirement_snippet(page.text)
             if snippet:
@@ -1093,7 +1320,10 @@ class HtmlMarketSource(Source):
                             proposal_text=proposal.text,
                             amount=amount,
                             delivery_days=delivery_days,
-                            bid_cfg=bid_cfg,
+                            bid_cfg={
+                                **bid_cfg,
+                                "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on()),
+                            },
                             auth_cfg=self.settings.get("auth") or {},
                         )
                     message = (
@@ -1226,7 +1456,11 @@ class HtmlMarketSource(Source):
                 message=message,
                 http_status=response.status_code,
                 subscription_required=True,
-                payload_debug={"action": action, "fields": sorted(payload)},
+                payload_debug={
+                    "action": action,
+                    "fields": sorted(payload),
+                    "limit": "daily" if daily else "subscription",
+                },
             )
 
         _ok_preview, _ = parser.detect_success(response.status_code, response.text, bid_cfg)

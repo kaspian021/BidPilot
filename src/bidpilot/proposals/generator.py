@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 import re
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
 from ..config import AppConfig, LLMConfig, Profile, ProposalConfig
+from ..identity import canonical_signature, enforce_identity, identity_issues
 from ..llm_providers import LLMProvider, build_client, resolve_chain
 from ..models import Project, Proposal
 from ..pricing.budget import format_toman
@@ -100,6 +103,22 @@ def looks_like_refusal(text: str) -> bool:
     return any(marker.casefold().replace("‌", " ") in folded for marker in REFUSAL_MARKERS)
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def sanitize_llm_text(text: str) -> str:
+    """Remove model artefacts that are never part of a proposal (saves a slow repair round-trip).
+
+    Reasoning models sometimes leak ``<think>`` blocks and nearly all chat models
+    sprinkle markdown (**bold**, # headings, `code`) that the bid form shows literally.
+    """
+    cleaned = _THINK_BLOCK_RE.sub("", text or "")
+    cleaned = re.sub(r"</?think>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("**", "").replace("`", "")
+    cleaned = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]*", "", cleaned)
+    return cleaned.strip()
+
+
 def validate_proposal(
     text: str,
     config: ProposalConfig,
@@ -107,6 +126,7 @@ def validate_proposal(
     *,
     strict_length: bool = True,
     hide_price: bool = False,
+    profile: Profile | None = None,
 ) -> ValidationReport:
     issues: list[str] = []
     stripped = (text or "").strip()
@@ -117,6 +137,9 @@ def validate_proposal(
         return ValidationReport(["خروجی مدل ردّ همکاری (refusal) است، نه متن پیشنهاد؛ نباید ارسال شود."])
     if not stripped.startswith(_SALAM):
         issues.append("متن باید با سلام/وقت بخیر شروع شود.")
+    if profile is not None:
+        # identity lock: the name must be the stored one, character for character
+        issues.extend(identity_issues(stripped, profile))
     if strict_length and len(stripped) < config.min_chars:
         issues.append(f"متن خیلی کوتاه است ({len(stripped)} < {config.min_chars}).")
     if len(stripped) > config.max_chars:
@@ -160,6 +183,9 @@ class ProposalGenerator:
         self._llm_api_key = llm_api_key
         self._llm_keys = dict(llm_keys or {})
         self._clients: dict[str, LLMClient] = {}
+        #: several marketplaces share one user's key: cap the simultaneous model calls
+        #: (the provider's requests-per-minute limit is per key, not per site)
+        self._llm_gate = asyncio.Semaphore(max(1, int(getattr(config.llm, "max_concurrency", 2) or 2)))
         #: why the last LLM attempt failed (empty when it worked or was not used)
         self.last_llm_error: str = ""
         self._env = Environment(
@@ -169,6 +195,14 @@ class ProposalGenerator:
             trim_blocks=True,
             lstrip_blocks=True,
         )
+
+    def fork(self) -> ProposalGenerator:
+        """A view for one marketplace run: shares clients and the concurrency gate,
+        but has its own ``last_llm_error`` so simultaneous sites cannot overwrite
+        each other's diagnostics."""
+        clone = copy.copy(self)
+        clone.last_llm_error = ""
+        return clone
 
     # ------------------------------------------------------------------ llm
     @property
@@ -230,7 +264,9 @@ class ProposalGenerator:
                     self.last_llm_error = "برای هوش مصنوعی کلید یا مدلی تنظیم نشده است."
             else:
                 try:
-                    return await self._generate_with_llm(project, amount, delivery_days, hide_price=hide_price)
+                    return await self._generate_with_llm(
+                        project, amount, delivery_days, hide_price=hide_price
+                    )
                 except LLMError as exc:
                     log.warning("LLM generation failed (%s); falling back", exc)
                     self.last_llm_error = str(exc)
@@ -238,7 +274,9 @@ class ProposalGenerator:
                         raise ProposalError(f"تولید پیشنهاد با LLM ناموفق بود: {exc}") from exc
         return self.generate_from_template(project, amount, delivery_days, hide_price=hide_price)
 
-    async def _generate_with_llm(self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False) -> Proposal:
+    async def _generate_with_llm(
+        self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False
+    ) -> Proposal:
         """Try the free providers in order; the first valid text wins."""
         system, user = build_prompts(
             project,
@@ -257,7 +295,10 @@ class ProposalGenerator:
                 failures.append(f"{provider.id}: {exc}")
                 continue
 
-            text = response.text.strip()
+            text = sanitize_llm_text(response.text)
+            # The name is never the model's to write: force the introduction
+            # and signature to the exact stored name before judging the text.
+            text = enforce_identity(text, self.profile)
             if looks_like_refusal(text):
                 # A refusal means the model refused the *project* itself
                 # (e.g. game cheats). Never repair it — a repaired refusal
@@ -289,7 +330,19 @@ class ProposalGenerator:
                         report_trimmed = validate_proposal(text, self.settings, amount)
                         if not any("خیلی بلند" in i for i in report_trimmed.issues):
                             pass
-            report = validate_proposal(text, self.settings, amount, hide_price=hide_price)
+            report = validate_proposal(
+                text, self.settings, amount, hide_price=hide_price, profile=self.profile
+            )
+            if not report.ok and len(text) < 60:
+                # Garbage (a stray word, leaked reasoning): a repair call on a slow free model
+                # costs a minute and rarely works. Go straight to the next provider.
+                log.info(
+                    "Provider %s returned an unusable %d-char answer; trying the next one",
+                    provider.id,
+                    len(text),
+                )
+                failures.append(f"{provider.id}: پاسخ نامعتبر/خیلی کوتاه ({len(text)} نویسه)")
+                continue
             if not report.ok:
                 log.info(
                     "Proposal validation issues from %s: %s — asking for a repair pass",
@@ -299,13 +352,18 @@ class ProposalGenerator:
                 try:
                     repair = REPAIR_PROMPT.format(issues="؛ ".join(report.issues), text=text)
                     fixed = await self._complete_proposal(client, system, repair)
-                    if validate_proposal(fixed.text.strip(), self.settings, amount, hide_price=hide_price).ok:
-                        text = fixed.text.strip()
+                    fixed_text = enforce_identity(sanitize_llm_text(fixed.text), self.profile)
+                    if validate_proposal(
+                        fixed_text, self.settings, amount, hide_price=hide_price, profile=self.profile
+                    ).ok:
+                        text = fixed_text
                         response = fixed
                 except LLMError as exc:
                     log.warning("Repair pass failed (%s): %s", provider.id, exc)
 
-            final_report = validate_proposal(text, self.settings, amount, hide_price=hide_price)
+            final_report = validate_proposal(
+                text, self.settings, amount, hide_price=hide_price, profile=self.profile
+            )
             if final_report.ok:
                 return Proposal(
                     text=text,
@@ -333,14 +391,16 @@ class ProposalGenerator:
             response = await self._call(client, system, user, min(budget * 2, 2_200))
         return response
 
-    @staticmethod
-    async def _call(client: LLMClient, system: str, user: str, budget: int) -> LLMResponse:
-        try:
-            return await client.complete(system, user, max_tokens=budget)
-        except TypeError:  # a minimal client (tests, older wrappers) has no such kwarg
-            return await client.complete(system, user)
+    async def _call(self, client: LLMClient, system: str, user: str, budget: int) -> LLMResponse:
+        async with self._llm_gate:
+            try:
+                return await client.complete(system, user, max_tokens=budget)
+            except TypeError:  # a minimal client (tests, older wrappers) has no such kwarg
+                return await client.complete(system, user)
 
-    def generate_from_template(self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False) -> Proposal:
+    def generate_from_template(
+        self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False
+    ) -> Proposal:
         """Render the longest template that fits ``proposal.max_chars``.
 
         The price sentence and the signature are *never* cut: they are what makes
@@ -385,9 +445,7 @@ class ProposalGenerator:
             "amount_fa": to_persian_digits(f"{amount:,}"),
             "delivery_fa": to_persian_digits(f"{delivery_days} روز") if delivery_days else "توافقی",
             "budget_fa": to_persian_digits(project.budget.as_text()) if project.budget else "توافقی",
-            "signature": self.profile.signature
-            or f"با احترام، {self.profile.full_name}"
-            + (f"\n{self.profile.portfolio_url}" if self.profile.portfolio_url else ""),
+            "signature": canonical_signature(self.profile),
         }
 
         limit = int(self.settings.max_chars)
@@ -396,13 +454,42 @@ class ProposalGenerator:
 
         # 1) the full text, 2) the same text with extra bullets removed (the
         # price paragraph and the signature always stay), 3) the compact text.
-        for candidate in (full_text, *self._bullet_trimmed(full_text, limit), compact_text):
+        # 4) last resort for long titles/solutions: compact text with a shortened
+        # title and no solution clause (was: whole project skipped at 623 > 600).
+        short_title = (project.title or "").strip()
+        if len(short_title) > 40:
+            short_title = short_title[:39].rstrip() + "…"
+        tight_text = self._tidy(
+            self._env.get_template("compact_fa.j2").render(
+                **{
+                    **context,
+                    "project": project.model_copy(update={"title": short_title}),
+                    "first_solution": "تحویل مرحله‌ای با بازبینی در هر مرحله",
+                }
+            )
+        )
+        for candidate in (full_text, *self._bullet_trimmed(full_text, limit), compact_text, tight_text):
             if not candidate or len(candidate) > limit:
                 continue
-            if validate_proposal(candidate, self.settings, amount, strict_length=False, hide_price=hide_price).ok:
+            if validate_proposal(
+                candidate,
+                self.settings,
+                amount,
+                strict_length=False,
+                hide_price=hide_price,
+                profile=self.profile,
+            ).ok:
                 return Proposal(text=candidate, generated_by="template", latency_ms=0)
 
-        report = validate_proposal(compact_text, self.settings, amount, strict_length=False, hide_price=hide_price)
+        compact_text = tight_text if len(tight_text) < len(compact_text) else compact_text
+        report = validate_proposal(
+            compact_text,
+            self.settings,
+            amount,
+            strict_length=False,
+            hide_price=hide_price,
+            profile=self.profile,
+        )
         if not report.ok:
             raise ProposalError("قالب پیشنهاد معتبر نیست: " + "؛ ".join(report.issues))
         raise ProposalError(
@@ -436,4 +523,4 @@ class ProposalGenerator:
                 versions.append(candidate)
 
 
-__all__ = ["ProposalGenerator", "ProposalError", "validate_proposal", "format_toman"]
+__all__ = ["ProposalGenerator", "ProposalError", "sanitize_llm_text", "validate_proposal", "format_toman"]

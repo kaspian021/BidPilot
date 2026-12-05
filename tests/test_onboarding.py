@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import pytest
 
 from bidpilot import onboarding
@@ -14,7 +12,7 @@ def question(store, key):
     return next(q for q in onboarding.all_questions(store) if q.key == key)
 
 
-def test_fresh_catalogue_order_and_credentials_keys(tmp_path):
+def test_fresh_catalogue_order_and_site_selection_only(tmp_path):
     store = make_store(tmp_path)
     keys = [q.store_key(store) for q in onboarding.all_questions(store)]
     assert keys[:5] == [
@@ -24,7 +22,8 @@ def test_fresh_catalogue_order_and_credentials_keys(tmp_path):
         "llm.api_key",
         "marketplace.name",
     ]
-    assert "credentials.parscoders.username" in keys
+    assert "credentials.parscoders.username" not in keys
+    assert "credentials.method" not in keys
     assert "proposal.tone" in keys
 
 
@@ -87,13 +86,14 @@ def test_apply_answer_syncs_provider_key_and_model(tmp_path):
     assert store.get("llm.keys.gemini") == "gemini-key"
 
 
-def test_apply_answer_route_based_credential_keys(tmp_path):
+def test_general_setup_selects_site_but_does_not_collect_shared_credentials(tmp_path):
     store = make_store(tmp_path)
-    onboarding.apply_answer(store, question(store, "marketplace.name"), "parscoders")
-    onboarding.apply_answer(store, question(store, "credentials.method"), "cookie")
-    cookie_q = next(q for q in onboarding.all_questions(store) if q.store_key(store).endswith(".cookie"))
-    onboarding.apply_answer(store, cookie_q, "PHPSESSID=xyz")
-    assert store.get("credentials.parscoders.cookie") == "PHPSESSID=xyz"
+    site_question = question(store, "marketplace.name")
+    onboarding.apply_answer(store, site_question, "parscoders")
+    assert store.get("marketplace.name") == "parscoders"
+    assert all(q.kind != "secret" for q in onboarding.marketplace_questions(store))
+    assert store.get("credentials.parscoders.cookie") is None
+    assert store.get("credentials.parscoders.password") is None
 
 
 def test_optional_question_can_be_skipped(tmp_path):
@@ -128,6 +128,30 @@ def test_readiness_and_status(tmp_path):
     assert "Groq" in onboarding.status_text(store)
 
 
+def test_missing_steps_uses_the_requesting_users_marketplace_session(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    store = make_store(tmp_path)
+    store.update(
+        {
+            "telegram.bot_token": "1:x",
+            "telegram.chat_ids": ["42"],
+            "llm.provider": "groq",
+            "llm.api_key": "k",
+        }
+    )
+    calls = []
+
+    def per_user_credentials(site, _store, *, chat_id=None):
+        calls.append((site, str(chat_id) if chat_id is not None else None))
+        return SimpleNamespace(ready=True)
+
+    monkeypatch.setattr("bidpilot.credentials.site_credentials", per_user_credentials)
+    missing = onboarding.missing_steps(store, chat_id="42", include_recommended=False)
+    assert "حساب سایت فریلنسری (اتصال نشست و تأیید مسیر ورود)" not in missing
+    assert calls == [("parscoders", "42")]
+
+
 def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     answers = iter(
@@ -136,10 +160,7 @@ def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
             "987654",  # chat id
             "2",  # provider -> gemini
             "key-123",  # api key
-            "2",  # marketplace -> parscoders (sorted choices: mock, parscoders)
-            "1",  # credentials method
-            "ali",  # username
-            "secret",  # password
+            "parscoders",  # explicit marketplace id; dynamic registry order is not stable
             "manual",  # profile source -> the manual questions
             "علی",  # first name
             "علی رضایی",  # full name
@@ -176,7 +197,7 @@ def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
     assert store.get("telegram.chat_ids") == ["987654"]
     assert store.get("llm.provider") == "gemini"
     assert store.get("llm.api_key") == "key-123"
-    assert store.get("credentials.parscoders.username") == "ali"
+    assert store.get("credentials.parscoders.username") is None
     assert store.get("profile.stack") == ["Python", "Django"]
     assert store.get("proposal.tone") == onboarding.TONE_CHOICES[0].value
     assert store.get("runtime.submit_mode") == "dry_run"
@@ -298,7 +319,9 @@ def test_terminal_wizard_imports_a_resume_pdf(tmp_path, monkeypatch):
     assert store.get("profile.full_name") == "Sara Ahmadi"
     assert store.get("profile.years_experience") == 7
     assert store.get("profile.source") == "resume"
-    assert Path(store.get("profile.resume_path")).exists()
+    assert store.get("profile.resume_path") is None  # PDF is parsed in memory, not retained
+    assert store.get("profile.resume_filename") == resume.name
+    assert resume.exists()
 
 
 def test_preview_proof_is_site_scoped(tmp_path):

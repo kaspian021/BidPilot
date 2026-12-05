@@ -8,7 +8,6 @@ and the queue that connects the (sync) wizard to the (async) analysis.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import httpx
 import pytest
@@ -250,7 +249,9 @@ async def test_run_pending_import_reads_the_resume_and_clears_the_queue(store):
     assert store.get("profile.source") == "resume"
     assert store.get("profile.imported_at")
     assert pi.pending_import(store) is None  # queue cleared: never runs twice
-    assert Path(store.get("profile.resume_path")).exists()
+    assert store.get("profile.resume_path") is None  # PDF content is not retained after parsing
+    assert store.get("profile.resume_filename") == path.name
+    assert path.exists()
 
 
 async def test_run_pending_import_without_a_queue_is_a_no_op(store):
@@ -258,7 +259,7 @@ async def test_run_pending_import_without_a_queue_is_a_no_op(store):
 
 
 async def test_pending_import_covers_urls(store, monkeypatch):
-    async def fake_url(url, *, store, kind=None):  # noqa: ANN001
+    async def fake_url(url, *, store, kind=None, chat_id=None):  # noqa: ANN001
         return pi.ImportedProfile(
             kind="github",
             fields={"full_name": "Ali Eghbali", "stack": ["C#"]},
@@ -321,7 +322,7 @@ async def test_a_successful_import_clears_an_old_error(store, monkeypatch):
     store.set("profile.import_error", "pypdf نصب نیست")
     store.set("profile.import_pending", {"type": "url", "value": "https://github.com/x"})
 
-    async def fake_url(url, *, store, kind=None):  # noqa: ANN001
+    async def fake_url(url, *, store, kind=None, chat_id=None):  # noqa: ANN001
         return pi.ImportedProfile(kind="github", fields={"full_name": "Ali"})
 
     monkeypatch.setattr(pi, "import_from_url", fake_url)
@@ -329,3 +330,51 @@ async def test_a_successful_import_clears_an_old_error(store, monkeypatch):
 
     assert store.get("profile.import_error") is None
     assert store.get("profile.imported_at")
+
+
+async def test_per_user_import_cleanup_preserves_legacy_global_queue_and_error(store):
+    from bidpilot.per_user import set_user
+
+    user_file = store.path.parent / "user-resume.pdf"
+    user_file.parent.mkdir(parents=True, exist_ok=True)
+    user_file.write_bytes(
+        make_pdf(
+            [
+                "Ali Eghbali",
+                "Senior Flutter Developer",
+                "5 years of experience",
+                "Skills: Flutter, Dart, FastAPI",
+            ]
+        )
+    )
+    global_pending = {"type": "url", "value": "https://github.com/legacy"}
+    store.set("profile.import_pending", global_pending)
+    store.set("profile.import_error", "legacy user's import failed")
+    set_user(store, "777", "profile.import_pending", {"type": "file", "value": str(user_file)})
+    set_user(store, "777", "profile.import_error", "this user's prior failure")
+
+    result = await pi.run_pending_import(store, chat_id="777", save_dir=store.path.parent / "uploads")
+
+    assert result is not None
+    assert pi.pending_import(store) == global_pending
+    assert store.get("profile.import_error") == "legacy user's import failed"
+    assert pi.pending_import(store, chat_id="777", include_global=False) is None
+    assert store.get("users.777.profile.import_error") is None
+
+
+def test_chat_scoped_clear_does_not_delete_legacy_global_queue_or_error(store):
+    from bidpilot.per_user import set_user
+
+    global_pending = {"type": "url", "value": "https://github.com/legacy"}
+    store.set("profile.import_pending", global_pending)
+    store.set("profile.import_error", "legacy error")
+    set_user(store, "777", "profile.import_pending", {"type": "file", "value": "/tmp/user.pdf"})
+    set_user(store, "777", "profile.import_error", "user error")
+
+    pi.clear_pending_import(store, chat_id="777")
+    pi.clear_import_error(store, chat_id="777")
+
+    assert pi.pending_import(store) == global_pending
+    assert store.get("profile.import_error") == "legacy error"
+    assert pi.pending_import(store, chat_id="777", include_global=False) is None
+    assert store.get("users.777.profile.import_error") is None

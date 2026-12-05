@@ -1,0 +1,1314 @@
+"""Perform a login in a real browser, one screen at a time, with values the user typed.
+
+The session keeps one Chromium open between screens (e.g. phone number -> SMS code); each
+new input screen gets a fresh ``timeout_s`` response window. Passwords/codes are used only to fill the form: never logged,
+never stored. The result is the site's session cookie header, which the bot saves through
+its normal (encrypted, verified) credential path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from .. import obs
+from ..logging_utils import scrub_sensitive
+from ..sources import browser_submit as bs
+from . import login_learner as ll
+from .login_catalog import LoginMethodCatalog
+from .login_schema import LoginInput, LoginPath
+
+log = logging.getLogger(__name__)
+
+_SETTLE_S = 12.0
+_AUTH_REJECTION_PATTERNS = (
+    r"(?:رمز|گذرواژه).{0,35}(?:اشتباه|نادرست|نامعتبر)",
+    r"(?:اشتباه|نادرست|نامعتبر).{0,35}(?:رمز|گذرواژه)",
+    r"(?:نام\s*کاربری|ایمیل|شماره\s*(?:موبایل|تلفن)).{0,40}(?:اشتباه|نادرست|نامعتبر|وجود\s*ندارد|یافت\s*نشد)",
+    r"(?:اطلاعات|مشخصات|اعتبارنامه).{0,30}ورود.{0,30}(?:اشتباه|نادرست|نامعتبر)",
+    r"(?:کد|رمز\s*یک\s*بارمصرف|رمز\s*یکبارمصرف).{0,30}(?:اشتباه|نادرست|نامعتبر|منقضی)",
+    r"(?:اشتباه|نادرست|نامعتبر|منقضی).{0,30}(?:کد|رمز\s*یک\s*بارمصرف|رمز\s*یکبارمصرف)",
+    r"(?:رمز|گذرواژه|نام\s*کاربری|ایمیل|شماره\s*(?:موبایل|تلفن)|اطلاعات\s*ورود|کد).{0,40}(?:wrong|incorrect|invalid|expired)",
+    r"(?:wrong|incorrect|invalid|expired).{0,40}(?:password|credential|username|email|phone|code|otp)",
+    r"(?:user|account).{0,40}(?:not found|does not exist|not exist)",
+    r"(?:password|credential|username|email|phone|code|otp).{0,40}(?:wrong|incorrect|invalid|expired)",
+)
+
+
+def _is_explicit_auth_rejection(notice: str) -> bool:
+    """Only treat an unambiguous credential/code rejection as bad_login."""
+    folded = " ".join(str(notice or "").casefold().replace("ي", "ی").replace("ك", "ک").split())
+    return any(re.search(pattern, folded, re.IGNORECASE) for pattern in _AUTH_REJECTION_PATTERNS)
+
+
+def _bare(host: str) -> str:
+    host = (host or "").casefold()
+    return host[4:] if host.startswith("www.") else host
+
+
+def same_site(url_a: str, url_b: str) -> bool:
+    """Same HTTPS site: the configured host and its subdomains, with www normalized."""
+    try:
+        a, b = urlsplit(url_a), urlsplit(url_b)
+        if a.username or a.password or b.username or b.password:
+            return False
+        a_port = a.port or (443 if a.scheme == "https" else 80 if a.scheme == "http" else None)
+        b_port = b.port or (443 if b.scheme == "https" else 80 if b.scheme == "http" else None)
+        a_host, b_host = _bare(a.hostname or ""), _bare(b.hostname or "")
+        # A marketplace may submit credentials to its own API subdomain (for example,
+        # api.ponisha.ir). Trust only the configured host and dot-delimited children;
+        # unrelated domains and lookalike suffixes remain outside the boundary.
+        same_site_host = bool(a_host and b_host) and (a_host == b_host or a_host.endswith("." + b_host))
+        if a.scheme == b.scheme == "https":
+            return same_site_host and a_port == b_port == 443
+        # Plain HTTP is permitted only for an explicit loopback test server.
+        loopback = {"localhost", "127.0.0.1", "::1"}
+        return a.scheme == b.scheme == "http" and a_host == b_host and a_host in loopback and a_port == b_port
+    except ValueError:
+        return False
+
+
+def _cookie_matches(domain: str, host: str) -> bool:
+    """Accept host-only or parent-domain cookies, never child-subdomain cookies."""
+    d, h = _bare(domain.lstrip(".")), _bare(host)
+    return bool(d) and (d == h or h.endswith("." + d))
+
+
+_DIGITS = re.compile(r"^[\d۰-۹٠-٩+\s\-]+$")
+
+
+@dataclass
+class LoginOutcome:
+    #: need_input | ok | bad_login | captcha | structural | transient | failed
+    status: str
+    message: str = ""
+    inputs: list[LoginInput] = field(default_factory=list)
+    cookie_header: str = ""
+    #: The (possibly completed) path — save it only after status == "ok".
+    path: LoginPath | None = None
+    user_note: str = ""
+    options: list[Any] = field(default_factory=list)
+    catalog: LoginMethodCatalog | None = None
+
+
+class LoginSession:
+    def __init__(
+        self,
+        *,
+        site: str,
+        base_url: str,
+        login_url: str | None = None,
+        path: LoginPath | None = None,
+        llm: Any | None = None,
+        user_agent: str = "",
+        timeout_s: float = 240.0,
+        hint: str = "",
+        catalog_mode: bool = False,
+        catalog: LoginMethodCatalog | None = None,
+        method_routes: dict[str, tuple[int, LoginPath]] | None = None,
+    ) -> None:
+        self.site, self.base_url, self.path, self.llm = site, base_url, path, llm
+        self.catalog_mode = bool(catalog_mode)
+        self.catalog = catalog
+        self.method_routes = dict(method_routes or {})
+        self.selected_method_id = ""
+        self.selected_version: int | None = None
+        self.login_url = login_url or (urljoin(base_url, path.login_path) if path else base_url)
+        self.user_agent, self.hint = user_agent, hint
+        self.timeout_s = max(1.0, float(timeout_s))
+        self.deadline = time.monotonic() + self.timeout_s
+        self.phase = 0
+        self.learned_live = False
+        self._pw: Any = None
+        self._browser: Any = None
+        self._page: Any = None
+        self._external_request_blocked = False
+        # During initial page load, third-party analytics/iframes are blocked but
+        # must not be mistaken for an external identity provider. We only watch
+        # for external auth traffic while the user is actually submitting a form.
+        self._monitor_external_auth = False
+        #: values typed by the user for the current screen; they may never appear in a URL
+        self._secrets: list[str] = []
+        self._secret_in_url = False
+
+    @staticmethod
+    def _url_location(url: str) -> tuple[str, str]:
+        """Return only a redacted host/path; never include query, fragment or path tokens."""
+        try:
+            parsed = urlsplit(str(url or ""))
+            path = scrub_sensitive(parsed.path or "/")
+            path = re.sub(r"/[A-Za-z0-9._~-]{32,}(?=/|$)", "/<redacted>", path)
+            return parsed.hostname or "", path
+        except ValueError:
+            return "", ""
+
+    def _attach_browser_diagnostics(self) -> None:
+        """Attach metadata-only Playwright listeners; never log console text, headers or bodies."""
+        if self._page is None:
+            return
+
+        def on_console(message: Any) -> None:
+            try:
+                kind = str(getattr(message, "type", "") or "")
+                if kind not in {"error", "warning"}:
+                    return
+                location = getattr(message, "location", {}) or {}
+                host, path = self._url_location(location.get("url", ""))
+                obs.event(
+                    "login_browser_console",
+                    logging.WARNING if kind == "error" else logging.INFO,
+                    site=self.site,
+                    console_type=kind,
+                    host=host,
+                    path=path,
+                    line=int(location.get("lineNumber") or 0),
+                    column=int(location.get("columnNumber") or 0),
+                )
+            except Exception:  # noqa: BLE001 - diagnostics must never affect login
+                pass
+
+        def on_page_error(error: Exception) -> None:
+            try:
+                host, path = self._url_location(str(getattr(self._page, "url", "") or ""))
+                obs.event(
+                    "login_browser_page_error",
+                    logging.WARNING,
+                    site=self.site,
+                    error_type=type(error).__name__,
+                    host=host,
+                    path=path,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        def on_request_failed(request: Any) -> None:
+            try:
+                resource_type = str(getattr(request, "resource_type", "") or "")
+                if resource_type not in {"document", "script", "stylesheet", "xhr", "fetch"}:
+                    return
+                request_url = str(getattr(request, "url", "") or "")
+                host, path = self._url_location(request_url)
+                is_same_site = same_site(request_url, self.base_url)
+                parsed = urlsplit(request_url)
+                external_auth_candidate = bool(
+                    re.search(
+                        r"(?:^|[.-])(?:accounts?|identity|auth|sso|login)(?:[.-]|$)",
+                        parsed.hostname or "",
+                        re.IGNORECASE,
+                    )
+                    or re.search(
+                        r"/(?:auth|oauth2?|sso|login|log-in|signin|sign-in|token|session|identity|verify|verification|otp)(?:/|$)",
+                        parsed.path,
+                        re.IGNORECASE,
+                    )
+                )
+                obs.event(
+                    "login_browser_request_failed",
+                    logging.WARNING,
+                    site=self.site,
+                    host=host,
+                    path=path,
+                    method=str(getattr(request, "method", "") or ""),
+                    resource_type=resource_type,
+                    same_site=is_same_site,
+                    external_auth_candidate=external_auth_candidate,
+                    monitor_external_auth=self._monitor_external_auth,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        def on_response(response: Any) -> None:
+            try:
+                status = int(getattr(response, "status", 0) or 0)
+                if status < 400:
+                    return
+                request = getattr(response, "request", None)
+                resource_type = str(getattr(request, "resource_type", "") or "")
+                if resource_type not in {"document", "script", "xhr", "fetch"}:
+                    return
+                response_url = str(getattr(response, "url", "") or "")
+                if not same_site(response_url, self.base_url) and not self._monitor_external_auth:
+                    return
+                host, path = self._url_location(response_url)
+                obs.event(
+                    "login_browser_http_error",
+                    logging.WARNING,
+                    site=self.site,
+                    status=status,
+                    host=host,
+                    path=path,
+                    method=str(getattr(request, "method", "") or ""),
+                    resource_type=resource_type,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            self._page.on("console", on_console)
+            self._page.on("pageerror", on_page_error)
+            self._page.on("requestfailed", on_request_failed)
+            self._page.on("response", on_response)
+            obs.event("login_browser_diagnostics_attached", logging.INFO, site=self.site)
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_browser_diagnostics_attach_failed",
+                logging.WARNING,
+                site=self.site,
+                error_type=type(exc).__name__,
+            )
+
+    def _leaks_secret(self, url: str) -> bool:
+        if not self._secrets:
+            return False
+        from urllib.parse import unquote_plus
+
+        haystack = unquote_plus(url)
+        return any(secret in haystack or secret in url for secret in self._secrets)
+
+    async def _guard_external_request(self, route: Any) -> None:
+        """Block third-party requests; only classify actual navigation/auth traffic."""
+        request = route.request
+        request_url = str(getattr(request, "url", "") or "")
+        if self._leaks_secret(request_url):
+            # A password or code in a query string would end up in history and server logs.
+            self._secret_in_url = True
+            await route.abort()
+            return
+        if not same_site(request_url, self.base_url):
+            resource_type = str(getattr(request, "resource_type", ""))
+            main_frame_navigation = False
+            try:
+                main_frame_navigation = bool(request.is_navigation_request()) and (
+                    self._page is not None and request.frame == self._page.main_frame
+                )
+            except Exception:  # noqa: BLE001 - detached frames are non-main-frame requests
+                pass
+            parsed = urlsplit(request_url)
+            auth_target = bool(
+                re.search(
+                    r"(?:^|[.-])(?:accounts?|identity|auth|sso|login)(?:[.-]|$)",
+                    parsed.hostname or "",
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"/(?:auth|oauth2?|sso|login|log-in|signin|sign-in|token|session|identity|verify|verification|otp)(?:/|$)",
+                    parsed.path,
+                    re.IGNORECASE,
+                )
+            )
+            if main_frame_navigation or (
+                self._monitor_external_auth
+                and auth_target
+                and resource_type in {"document", "xhr", "fetch", "script", "websocket"}
+            ):
+                self._external_request_blocked = True
+            await route.abort()
+            return
+        await route.continue_()
+
+    def _scheme_error(self) -> str:
+        parts = urlsplit(self.base_url)
+        if parts.scheme == "https" or (parts.hostname or "") in {"127.0.0.1", "localhost", "::1"}:
+            return ""
+        return "صفحهٔ ورود روی HTTP ساده است و رمز رمزنگاری نمی‌شود؛ ورود خودکار مجاز نیست."
+
+    async def _phase_safety_check(self, phase: Any) -> tuple[str, str]:
+        """Return (status, message); structural ambiguity is blocked but can be relearned."""
+        assert self._page is not None
+        try:
+            selectors = [item.selector for item in phase.inputs]
+            details = await self._page.locator(phase.submit_selector).first.evaluate(
+                """(submit, payload) => {
+                    const selectors = payload.selectors || [];
+                    const preClickSelectors = payload.preClickSelectors || [];
+                    const submitUnique = document.querySelectorAll(payload.submitSelector).length === 1;
+                    const matches = selectors.map(selector => Array.from(document.querySelectorAll(selector)));
+                    const selectorsUnique = matches.every(elements => elements.length === 1);
+                    const preClicksUnique = preClickSelectors.every(
+                        selector => document.querySelectorAll(selector).length === 1
+                    );
+                    const found = matches.map(elements => elements.length === 1 ? elements[0] : null);
+                    const form = submit.form || submit.closest('form');
+                    if (!form) {
+                        // JavaScript login without a <form>: allowed only when every field exists;
+                        // the network guard still blocks any request to another site.
+                        return {
+                            noForm: true,
+                            missing: found.some(el => !el),
+                            submitUnique,
+                            selectorsUnique,
+                            preClicksUnique
+                        };
+                    }
+                    const explicitMethod = submit.getAttribute('formmethod') || form.getAttribute('method') || '';
+                    const action = submit.getAttribute('formaction') || form.getAttribute('action') || location.href;
+                    const target = (submit.getAttribute('formtarget') || form.getAttribute('target') || '').toLowerCase();
+                    const inputsSameForm = found.every(input => {
+                        const owner = input && (input.form || input.closest('form'));
+                        return Boolean(input && owner === form);
+                    });
+                    return {
+                        action: new URL(action, location.href).href,
+                        method: explicitMethod.toLowerCase(),
+                        target,
+                        inputsSameForm,
+                        submitUnique,
+                        selectorsUnique,
+                        preClicksUnique
+                    };
+                }""",
+                {
+                    "selectors": selectors,
+                    "submitSelector": phase.submit_selector,
+                    "preClickSelectors": phase.pre_clicks,
+                },
+            )
+            if not isinstance(details, dict):
+                return (
+                    "structural",
+                    "ساختار فرم ورود قابل‌خواندن نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
+                )
+            if (
+                details.get("submitUnique") is False
+                or details.get("selectorsUnique") is False
+                or details.get("preClicksUnique") is False
+            ):
+                return (
+                    "structural",
+                    "انتخابگر فیلد یا دکمهٔ ورود یکتا نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
+                )
+            if details.get("noForm"):
+                # JavaScript-driven login (no <form>): configured-site routing + the no-secret-in-URL guard apply.
+                if details.get("missing"):
+                    return (
+                        "structural",
+                        "یکی از فیلدهای ورود در صفحه پیدا نشد؛ مسیر باید دوباره تحلیل شود.",
+                    )
+                scheme_error = self._scheme_error()
+                return ("unsafe_form", scheme_error) if scheme_error else ("", "")
+            method = str(details.get("method") or "").strip().casefold()
+            if method not in {"", "get", "post"}:
+                return (
+                    "unsafe_form",
+                    "روش ارسال فرم ورود پشتیبانی و امن نیست؛ ورود خودکار متوقف شد.",
+                )
+            if not same_site(str(details.get("action") or ""), self.base_url):
+                return (
+                    "unsafe_form",
+                    "فرم ورود اطلاعات را به دامنه یا مبدأ دیگری می‌فرستد؛ رمز به آن ارسال نمی‌شود.",
+                )
+            if str(details.get("target") or "") not in {"", "_self"}:
+                return (
+                    "unsafe_form",
+                    "فرم ورود در پنجره یا مقصد دیگری باز می‌شود؛ ورود خودکار متوقف شد.",
+                )
+            if not bool(details.get("inputsSameForm")):
+                return (
+                    "structural",
+                    "فیلدهای ورود و دکمهٔ ارسال متعلق به یک فرم نیستند؛ "
+                    "ارسال مسدود شد و مسیر باید دوباره تحلیل شود.",
+                )
+            scheme_error = self._scheme_error()
+            if scheme_error:
+                return "unsafe_form", scheme_error
+            if method in {"", "get"}:
+                # The form's native GET would place submitted values in the URL.
+                # Install a per-form guard: let page JavaScript submit handlers
+                # run, but cancel any native form navigation as a fail-safe.
+                guarded = await self._page.locator(phase.submit_selector).first.evaluate(
+                    """(submit) => {
+                        const form = submit.form || submit.closest('form');
+                        if (!form) return false;
+                        if (!form.__bidpilotNativeGetBlocked) {
+                            form.addEventListener('submit', event => event.preventDefault(), true);
+                            try {
+                                Object.defineProperty(form, 'submit', {
+                                    configurable: true,
+                                    value: function bidpilotBlockedNativeSubmit() {}
+                                });
+                            } catch (_) { return false; }
+                            form.__bidpilotNativeGetBlocked = true;
+                        }
+                        return true;
+                    }"""
+                )
+                if not guarded:
+                    return (
+                        "unsafe_form",
+                        "فرم ورود روش POST امنی اعلام نکرده و محافظ ارسال بومی GET هم نصب نشد.",
+                    )
+                action = urlsplit(str(details.get("action") or ""))
+                obs.event(
+                    "login_form_native_get_guarded",
+                    logging.WARNING,
+                    site=self.site,
+                    phase=self.phase,
+                    form_method="default_get" if method == "" else "get",
+                    action_host=action.hostname or "",
+                    action_path=action.path or "",
+                )
+            return "", ""
+        except Exception as exc:  # noqa: BLE001 - unknown form semantics fail closed
+            return (
+                "structural",
+                f"ساختار فرم ورود قابل‌اعتبارسنجی نیست ({type(exc).__name__})؛ ارسال متوقف شد.",
+            )
+
+    async def _phase_safety_error(self, phase: Any) -> str:
+        """Backward-compatible message-only wrapper used by callers and focused tests."""
+        return (await self._phase_safety_check(phase))[1]
+
+    # ------------------------------------------------------------------ life
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() > self.deadline
+
+    async def close(self) -> None:
+        for closer in (getattr(self._browser, "close", None), getattr(self._pw, "stop", None)):
+            if closer is not None:
+                try:
+                    await closer()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._browser = self._pw = self._page = None
+
+    async def open(self) -> LoginOutcome:
+        """Open the login page; learn the path when none is known. Returns need_input or a failure."""
+        started = time.monotonic()
+        target = urlsplit(self.login_url)
+        obs.event(
+            "login_open_started",
+            logging.INFO,
+            site=self.site,
+            route_source="stored" if self.path is not None else "ai_discovery",
+            host=target.hostname or "",
+            path=target.path or "",
+        )
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            obs.event("login_open_unavailable", logging.ERROR, site=self.site, reason="playwright_missing")
+            return LoginOutcome(
+                "transient", "افزونهٔ مرورگر نصب نیست (python -m playwright install chromium)."
+            )
+        try:
+            self._pw = await async_playwright().start()
+            self._browser = await bs.launch_browser(self._pw)
+            if self._browser is None:
+                return LoginOutcome("transient", "مرورگر در دسترس نیست (Chromium/Edge/Chrome).")
+            options: dict[str, Any] = {"locale": "fa-IR"}
+            if self.user_agent.strip():
+                options["user_agent"] = self.user_agent.strip()
+            context = await self._browser.new_context(**options)
+            await bs._block_page_noise(context)
+            # Same-origin-only routing is defence in depth; form destinations are also
+            # checked explicitly before any password or OTP is requested.
+            await context.route("**/*", self._guard_external_request)
+            self._page = await context.new_page()
+            self._page.set_default_timeout(12_000)
+            self._attach_browser_diagnostics()
+            browser_version = str(getattr(self._browser, "version", "") or "")
+            obs.event(
+                "login_browser_started",
+                logging.INFO,
+                site=self.site,
+                browser_version=browser_version,
+                locale="fa-IR",
+                javascript_enabled=True,
+                route_guard="configured_site_and_subdomains",
+            )
+            nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
+            await bs._settle_page(self._page)
+            document_facts = await ll._page_facts(self._page)
+            try:
+                frame_count = len(self._page.frames)
+            except Exception:
+                frame_count = 0
+            obs.event(
+                "login_browser_document_ready",
+                logging.INFO,
+                site=self.site,
+                frame_count=frame_count,
+                **document_facts,
+            )
+            current = urlsplit(str(self._page.url))
+            obs.event(
+                "login_navigation_completed",
+                logging.DEBUG,
+                site=self.site,
+                http_status=getattr(nav, "status", None),
+                host=current.hostname or "",
+                path=current.path or "",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            if nav is not None and nav.status >= 400:
+                obs.event(
+                    "login_navigation_http_error",
+                    logging.WARNING,
+                    site=self.site,
+                    http_status=nav.status,
+                    route_source="stored" if self.path is not None else "ai_discovery",
+                )
+                if self.path is not None and nav.status in (404, 410):
+                    return LoginOutcome(
+                        "structural",
+                        f"مسیر ورود ذخیره‌شده دیگر وجود ندارد (HTTP {nav.status}).",
+                        path=self.path,
+                    )
+                return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
+            if not same_site(str(self._page.url), self.base_url) or self._external_request_blocked:
+                obs.event(
+                    "login_open_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason="external_auth",
+                    current_host=urlsplit(str(self._page.url)).hostname or "",
+                    external_request_blocked=self._external_request_blocked,
+                )
+                return LoginOutcome(
+                    "external_auth",
+                    "صفحهٔ ورود به دامنه یا سرویس بیرونی وابسته است؛ اطلاعات حساب به آن مقصد ارسال نمی‌شود.",
+                    path=self.path,
+                )
+            if await ll.has_captcha(self._page):
+                obs.event("login_open_blocked", logging.WARNING, site=self.site, reason="captcha")
+                return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
+            if self.catalog_mode:
+                if self.catalog is None:
+                    if self.llm is None:
+                        return LoginOutcome("failed", "برای شناسایی روش‌های ورود، سرویس تحلیل لازم است.")
+                    self.catalog = await ll.discover_login_methods(self._page, self.llm, self.site)
+                    if self.catalog is None:
+                        return LoginOutcome(
+                            "transient", "روش‌های ورود این سایت هنوز قابل شناسایی قطعی نیستند."
+                        )
+                current_path = urlsplit(str(self._page.url)).path or "/login"
+                if self.catalog.login_path != current_path:
+                    if self.llm is None:
+                        return LoginOutcome(
+                            "transient", "صفحه ورود سایت تغییر کرده و کاتالوگ نیاز به بازبینی دارد."
+                        )
+                    refreshed = await ll.discover_login_methods(self._page, self.llm, self.site)
+                    if refreshed is None:
+                        return LoginOutcome("transient", "فهرست روش‌های ورود پس از تغییر صفحه تأیید نشد.")
+                    self.catalog = refreshed
+                # Only the method catalogue is returned here. Detailed selectors and
+                # input phases are learned after the user selects one specific method.
+                return LoginOutcome(
+                    "choose_method",
+                    "روش‌های ورود این سایت شناسایی شدند.",
+                    options=list(self.catalog.methods),
+                    catalog=self.catalog,
+                )
+            if self.path is not None:
+                # Validate every offered method before asking for a password or OTP.
+                phases = (
+                    [method.phases[0] for method in self.path.methods]
+                    if self.path.methods
+                    else [self.path.phases[0]]
+                )
+                selectors = [
+                    selector
+                    for phase in phases
+                    for selector in (
+                        *phase.pre_clicks,
+                        *(item.selector for item in phase.inputs),
+                        phase.submit_selector,
+                    )
+                ]
+                try:
+                    missing = [
+                        selector for selector in selectors if await self._page.locator(selector).count() != 1
+                    ]
+                except Exception as exc:  # noqa: BLE001
+                    obs.event(
+                        "login_stored_route_check_error",
+                        logging.ERROR,
+                        site=self.site,
+                        error_type=type(exc).__name__,
+                    )
+                    return LoginOutcome(
+                        "structural",
+                        f"بررسی ساختار فرم ورود با خطا روبه‌رو شد ({type(exc).__name__}).",
+                        path=self.path,
+                    )
+                if missing:
+                    obs.event(
+                        "login_stored_route_mismatch",
+                        logging.WARNING,
+                        site=self.site,
+                        missing_count=len(missing),
+                        selector_sample=scrub_sensitive(missing[0])[:100],
+                    )
+                    return LoginOutcome(
+                        "structural",
+                        "ساختار یکی از روش‌های ورود تغییر کرده است؛ پیش از دریافت رمز باید مسیر دوباره تحلیل شود.",
+                        path=self.path,
+                    )
+            if self.path is None:
+                if self.llm is None:
+                    obs.event(
+                        "login_learn_unavailable", logging.ERROR, site=self.site, reason="llm_not_configured"
+                    )
+                    return LoginOutcome("failed", "برای تحلیل صفحهٔ ورود کلید هوش مصنوعی لازم است.")
+                learned = await ll.describe_login_page(self._page, self.llm, self.site, hint=self.hint)
+                if learned.path is None:
+                    status = "captcha" if learned.captcha else "transient" if learned.transient else "failed"
+                    obs.event(
+                        "login_open_learning_failed",
+                        logging.ERROR,
+                        site=self.site,
+                        status=status,
+                        reason=learned.reason,
+                        elapsed_ms=int((time.monotonic() - started) * 1000),
+                    )
+                    return LoginOutcome(status, f"صفحهٔ ورود تحلیل نشد ({learned.reason}).")
+                self.path, self.learned_live = learned.path, True
+                obs.event(
+                    "login_open_learning_ready",
+                    logging.INFO,
+                    site=self.site,
+                    methods=len(self.path.methods) if self.path.methods else 1,
+                    phases=sum(len(method.phases) for method in self.path.methods)
+                    if self.path.methods
+                    else len(self.path.phases),
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
+            phases_to_check = (
+                [method.phases[0] for method in self.path.methods]
+                if self.path.methods
+                else [self.path.phases[0]]
+            )
+            for phase in phases_to_check:
+                safety_status, safety_error = await self._phase_safety_check(phase)
+                if safety_error:
+                    obs.event(
+                        "login_open_blocked",
+                        logging.WARNING,
+                        site=self.site,
+                        reason=safety_status,
+                        detail=scrub_sensitive(safety_error)[:160],
+                    )
+                    return LoginOutcome(safety_status, safety_error, path=self.path)
+            if self.path.methods:
+                if len(self.path.methods) == 1:
+                    return self.select_method(self.path.methods[0].id)
+                obs.event(
+                    "login_methods_offered", logging.INFO, site=self.site, method_count=len(self.path.methods)
+                )
+                return LoginOutcome(
+                    "choose_method",
+                    "چند روش ورود در این سایت شناسایی شد.",
+                    options=list(self.path.methods),
+                    path=self.path,
+                )
+            return self._need_input()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[LOGIN] open failed site=%s error_type=%s", self.site, type(exc).__name__)
+            obs.event(
+                "login_open_exception",
+                logging.ERROR,
+                site=self.site,
+                error_type=type(exc).__name__,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            return LoginOutcome("transient", f"باز کردن صفحهٔ ورود با خطا متوقف شد ({type(exc).__name__}).")
+
+    async def select_catalog_method(self, method_id: str, *, force_learn: bool = False) -> LoginOutcome:
+        """Activate one catalogue choice, then load or learn only that method's detailed route."""
+        if self._page is None or self.catalog is None:
+            return LoginOutcome("failed", "نشست شناسایی روش ورود در دسترس نیست.")
+        method = next((item for item in self.catalog.methods if item.id == method_id), None)
+        if method is None:
+            return LoginOutcome("failed", "روش ورود انتخاب‌شده در فهرست این سایت وجود ندارد.")
+        self.selected_method_id = method.id
+        self.selected_version = None
+        try:
+            if method.trigger_selector:
+                try:
+                    trigger_count = await self._page.locator(method.trigger_selector).count()
+                except Exception:
+                    trigger_count = 0
+                if trigger_count != 1:
+                    refreshed = (
+                        await ll.discover_login_methods(self._page, self.llm, self.site)
+                        if self.llm is not None
+                        else None
+                    )
+                    if refreshed is None:
+                        return LoginOutcome(
+                            "transient",
+                            "گزینهٔ انتخاب این روش تغییر کرده و فهرست جدید هنوز قابل تأیید نیست.",
+                        )
+                    self.catalog = refreshed
+                    return LoginOutcome(
+                        "choose_method",
+                        "فهرست روش‌های ورود سایت به‌روز شد.",
+                        options=list(refreshed.methods),
+                        catalog=refreshed,
+                    )
+                await self._page.locator(method.trigger_selector).click(timeout=bs._STEP_TIMEOUT_MS)
+                await asyncio.sleep(0.5)
+                if self._external_request_blocked or not same_site(str(self._page.url), self.base_url):
+                    return LoginOutcome(
+                        "external_auth",
+                        "این روش صفحه را به سرویس بیرونی هدایت کرد؛ اطلاعات حساب به آن مقصد ارسال نمی‌شود.",
+                    )
+            known = None if force_learn else self.method_routes.get(method.id)
+            if known is not None:
+                version, path = known
+                if path.active_method_id == method.id:
+                    selectors = [
+                        selector
+                        for phase in path.phases
+                        for selector in (
+                            *phase.pre_clicks,
+                            *(item.selector for item in phase.inputs),
+                            phase.submit_selector,
+                        )
+                    ]
+                    missing = []
+                    for selector in selectors:
+                        try:
+                            if await self._page.locator(selector).count() != 1:
+                                missing.append(selector)
+                        except Exception:
+                            missing.append(selector)
+                    if not missing:
+                        for phase in path.phases:
+                            status, error = await self._phase_safety_check(phase)
+                            if error:
+                                return LoginOutcome(status, error, path=path)
+                        self.path = path
+                        self.selected_version = version
+                        self.learned_live = False
+                        self.phase = 0
+                        return self._need_input()
+                    obs.event(
+                        "login_method_route_mismatch",
+                        logging.WARNING,
+                        site=self.site,
+                        method_id=method.id,
+                        missing_count=len(missing),
+                    )
+                    self.selected_version = version
+                    return LoginOutcome(
+                        "structural",
+                        "ساختار مسیر همین روش تغییر کرده است و باید دوباره تحلیل شود.",
+                        path=path,
+                    )
+            if self.llm is None:
+                return LoginOutcome("failed", "برای تحلیل جزئیات این روش، سرویس هوش مصنوعی لازم است.")
+            learned = await ll.describe_selected_login_method(self._page, self.llm, self.site, method)
+            if learned.path is None:
+                status = "captcha" if learned.captcha else "transient"
+                obs.event(
+                    "login_method_route_learning_incomplete",
+                    logging.WARNING,
+                    site=self.site,
+                    method_id=method.id,
+                    reason=learned.reason[:100],
+                )
+                return LoginOutcome(
+                    status,
+                    "جزئیات این روش هنوز با اطمینان قابل تحلیل نیست؛ مسیر تأییدنشده ذخیره نخواهد شد.",
+                )
+            for phase in learned.path.phases:
+                safety_status, safety_error = await self._phase_safety_check(phase)
+                if safety_error:
+                    return LoginOutcome(
+                        safety_status,
+                        safety_error,
+                        path=learned.path,
+                    )
+            self.path = learned.path
+            self.learned_live = True
+            self.phase = 0
+            return self._need_input()
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_method_selection_failed",
+                logging.WARNING,
+                site=self.site,
+                method_id=method.id,
+                error_type=type(exc).__name__,
+            )
+            return LoginOutcome("transient", "انتخاب و تحلیل این روش موقتاً کامل نشد.")
+
+    def select_method(self, method_id: str) -> LoginOutcome:
+        """Select one AI-verified method without changing other saved alternatives."""
+        obs.event("login_method_selected", logging.INFO, site=self.site, method_id=method_id)
+        assert self.path is not None
+        method = next((item for item in self.path.methods if item.id == method_id), None)
+        if method is None:
+            return LoginOutcome("failed", "روش ورود انتخاب‌شده در مسیر ذخیره‌شده وجود ندارد.")
+        self.phase = 0
+        self.path = self.path.model_copy(
+            update={
+                "active_method_id": method.id,
+                "phases": method.phases,
+                "logged_in_markers": method.logged_in_markers,
+                "user_note": method.user_note,
+                "expects_more": method.expects_more,
+            }
+        )
+        return self._need_input()
+
+    def _need_input(self) -> LoginOutcome:
+        assert self.path is not None
+        # The clock measures how long the user has to answer this screen, not the
+        # time spent on earlier LLM analysis or previous login phases.
+        self.deadline = time.monotonic() + self.timeout_s
+        phase = self.path.phases[self.phase]
+        return LoginOutcome(
+            "need_input", inputs=list(phase.inputs), path=self.path, user_note=self.path.user_note
+        )
+
+    # ---------------------------------------------------------------- submit
+    async def submit(self, values: list[str]) -> LoginOutcome:
+        started = time.monotonic()
+        if self._page is None or self.path is None:
+            return LoginOutcome("failed", "نشست ورود بسته شده است؛ دوباره شروع کن.")
+        if self.expired:
+            return LoginOutcome("failed", "زمان این ورود تمام شد؛ دوباره شروع کن.")
+        page, phase = self._page, self.path.phases[self.phase]
+        obs.event(
+            "login_submit_started",
+            logging.INFO,
+            site=self.site,
+            phase=self.phase,
+            input_count=len(phase.inputs),
+            pre_click_count=len(phase.pre_clicks),
+        )
+        if len(values) != len(phase.inputs):
+            obs.event(
+                "login_submit_rejected",
+                logging.WARNING,
+                site=self.site,
+                reason="input_count_mismatch",
+                expected=len(phase.inputs),
+                received=len(values),
+            )
+            return LoginOutcome("failed", "تعداد مقدارها با فرم ورود نمی‌خواند.")
+        safety_status, safety_error = await self._phase_safety_check(phase)
+        if safety_error:
+            obs.event(
+                "login_submit_blocked",
+                logging.WARNING,
+                site=self.site,
+                reason=safety_status,
+                detail=scrub_sensitive(safety_error)[:160],
+            )
+            return LoginOutcome(safety_status, safety_error, path=self.path)
+        try:
+            for selector in phase.pre_clicks:
+                await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
+                await asyncio.sleep(0.3)
+                if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                    obs.event(
+                        "login_submit_blocked",
+                        logging.WARNING,
+                        site=self.site,
+                        reason="external_auth_after_method_switch",
+                        current_host=urlsplit(str(page.url)).hostname or "",
+                        external_request_blocked=self._external_request_blocked,
+                    )
+                    return LoginOutcome(
+                        "external_auth",
+                        "انتخاب روش ورود صفحه را به مقصد بیرونی هدایت کرد؛ اطلاعات حساب ارسال نمی‌شود.",
+                        path=self.path,
+                    )
+            # A tab or method switch may replace the form after the first check.
+            safety_status, safety_error = await self._phase_safety_check(phase)
+            if safety_error:
+                obs.event(
+                    "login_submit_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason=f"{safety_status}_after_method_switch",
+                    detail=scrub_sensitive(safety_error)[:160],
+                )
+                return LoginOutcome(safety_status, safety_error, path=self.path)
+            self._secrets = [v for v in values if len(v) >= 4]
+            self._secret_in_url = False
+            for item, value in zip(phase.inputs, values, strict=True):
+                control = page.locator(item.selector).first
+                await control.wait_for(state="visible", timeout=6_000)
+                # Login identifiers, passwords and OTPs are text values even when
+                # they contain only digits; never apply bid-amount formatting here.
+                await bs._human_fill_input(page, control, "text", value)
+            # Re-check the form after all values are filled but before any submit event.
+            safety_status, safety_error = await self._phase_safety_check(phase)
+            if safety_error:
+                obs.event(
+                    "login_submit_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason=f"{safety_status}_after_fill",
+                    detail=scrub_sensitive(safety_error)[:160],
+                )
+                return LoginOutcome(safety_status, safety_error, path=self.path)
+            if self._external_request_blocked or not same_site(str(page.url), self.base_url):
+                obs.event(
+                    "login_submit_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    reason="external_auth_before_submit",
+                    current_host=urlsplit(str(page.url)).hostname or "",
+                    external_request_blocked=self._external_request_blocked,
+                )
+                return LoginOutcome(
+                    "external_auth",
+                    "مقصد ورود پس از تکمیل فرم تغییر کرد؛ اطلاعات حساب ارسال نمی‌شود.",
+                    path=self.path,
+                )
+            # Only traffic triggered by the actual form submission is considered an
+            # external-auth dependency. Page-load trackers were already blocked above.
+            self._external_request_blocked = False
+            self._monitor_external_auth = True
+            await page.locator(phase.submit_selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001 - an element of the stored path is gone
+            self._monitor_external_auth = False
+            obs.event(
+                "login_submit_exception",
+                logging.ERROR,
+                site=self.site,
+                error_type=type(exc).__name__,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            return LoginOutcome(
+                "structural", f"فرم ورود مطابق مسیر ذخیره‌شده پیدا نشد ({type(exc).__name__}).", path=self.path
+            )
+        try:
+            outcome = await self._after_submit()
+            obs.event(
+                "login_submit_completed",
+                logging.INFO if outcome.status in {"ok", "need_input"} else logging.WARNING,
+                site=self.site,
+                status=outcome.status,
+                phase=self.phase,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                next_input_count=len(outcome.inputs),
+            )
+            if self._secret_in_url:
+                obs.event("login_submit_blocked", logging.ERROR, site=self.site, reason="secret_in_url")
+                return LoginOutcome(
+                    "unsafe_form",
+                    "سایت می‌خواست رمز یا کد را در آدرس صفحه بفرستد؛ ربات مانع شد.",
+                    path=self.path,
+                )
+            return outcome
+        finally:
+            self._monitor_external_auth = False
+            self._secrets = []
+
+    async def _logged_in(self, elapsed: float) -> bool:
+        """Require positive evidence from the actual post-submit page, not just a redirect."""
+        assert self.path is not None and self._page is not None
+        page = self._page
+        try:
+            body = str(await page.evaluate("() => (document.body ? document.body.innerText : '')"))
+            folded = " ".join(body.casefold().split())
+            login_only = any(
+                marker.casefold() in folded
+                for marker in ("ورود به حساب", "ورود به سایت", "sign in", "log in", "login")
+            )
+            if login_only:
+                return False
+
+            # Model-suggested markers are only candidates; each must occur in the
+            # real response. Generic markers are a conservative fallback for sites
+            # whose login page did not expose a post-login label before authentication.
+            explicit_logout_markers = [
+                marker
+                for marker in self.path.logged_in_markers
+                if re.search(r"(خروج|logout|log\s*out|sign\s*out)", marker, re.IGNORECASE)
+            ]
+            marker_candidates = [
+                *explicit_logout_markers,
+                "خروج از حساب",
+                "خروج",
+                "logout",
+                "log out",
+                "sign out",
+            ]
+            explicit_logout = any(marker.casefold() in folded for marker in marker_candidates if marker)
+
+            # A marker alone is not sufficient if the login form is still visible.
+            for item in self.path.phases[self.phase].inputs:
+                try:
+                    if await page.locator(item.selector).first.is_visible():
+                        return False
+                except Exception:  # noqa: BLE001 - a missing old selector is not evidence of success
+                    return False
+            if explicit_logout:
+                return True
+
+            # Some marketplaces hide the logout label after auth. In that case,
+            # require both a same-site redirect away from the login page and an
+            # actual root-path session/auth cookie (not merely a CSRF cookie).
+            current_path = urlsplit(str(page.url)).path.rstrip("/") or "/"
+            login_path = urlsplit(urljoin(self.base_url, self.path.login_path)).path.rstrip("/") or "/"
+            if current_path == login_path:
+                return False
+            cookies = await page.context.cookies()
+            session_cookie = re.compile(
+                r"(session|sess|auth|token|jwt|(^|[_-])sid($|[_-])|phpsessid)",
+                re.IGNORECASE,
+            )
+            return any(
+                c.get("name")
+                and session_cookie.search(str(c.get("name")))
+                and _cookie_matches(str(c.get("domain", "")), urlsplit(self.base_url).hostname or "")
+                and str(c.get("path") or "/") == "/"
+                for c in cookies
+            )
+        except Exception:  # noqa: BLE001 - navigating
+            return False
+
+    async def _after_submit(self) -> LoginOutcome:
+        assert self.path is not None and self._page is not None
+        page, start = self._page, time.monotonic()
+        while (elapsed := time.monotonic() - start) < _SETTLE_S:
+            await asyncio.sleep(0.5)
+            # Never submit or continue credentials on an external identity provider.
+            if not same_site(str(page.url), self.base_url) or self._external_request_blocked:
+                return LoginOutcome(
+                    "external_auth",
+                    "سایت به دامنهٔ ورود بیرونی وابسته است؛ اطلاعات حساب به آن دامنه ارسال نمی‌شود.",
+                    path=self.path,
+                )
+            if await ll.has_captcha(page):
+                return LoginOutcome("captcha", "سایت بعد از ارسال کپچا نشان داد.", path=self.path)
+            if await self._logged_in(elapsed):
+                return await self._success()
+            # A concrete site error is stronger evidence than a speculative next-screen
+            # analysis. Do not spend another LLM call trying to discover an OTP screen
+            # when the page already says that the submitted value was rejected.
+            notices = await bs._visible_notices(page)
+            rejection = next((notice for notice in notices if _is_explicit_auth_rejection(notice)), "")
+            if rejection and elapsed > 2.0:
+                obs.event(
+                    "login_submit_auth_rejected",
+                    logging.WARNING,
+                    site=self.site,
+                    phase=self.phase,
+                    reason_code="explicit_credential_or_code_rejection",
+                )
+                return LoginOutcome(
+                    "bad_login",
+                    "سایت صریحاً اعلام کرد شناسه، گذرواژه یا کد واردشده پذیرفته نشده است.",
+                    path=self.path,
+                )
+            nxt = await self._next_screen(elapsed)
+            if nxt is not None:
+                return nxt
+        obs.event(
+            "login_submit_unconfirmed",
+            logging.WARNING,
+            site=self.site,
+            phase=self.phase,
+            reason_code="no_positive_login_or_explicit_rejection",
+        )
+        return LoginOutcome(
+            "transient",
+            "سایت نتیجهٔ ورود را تأیید نکرد؛ اطلاعات واردشده لزوماً اشتباه نیست.",
+            path=self.path,
+        )
+
+    async def _unexpected_login_input_screen(self) -> bool:
+        """Detect a newly-rendered login step even when the first AI pass missed it."""
+        assert self.path is not None and self._page is not None
+        selectors = [item.selector for item in self.path.phases[self.phase].inputs]
+        try:
+            return bool(
+                await self._page.evaluate(
+                    """(previousSelectors) => {
+                        const visible = (el) => {
+                            if (!el) return false;
+                            const rect = el.getBoundingClientRect();
+                            const style = getComputedStyle(el);
+                            return rect.width > 0 && rect.height > 0
+                                && style.display !== 'none' && style.visibility !== 'hidden';
+                        };
+                        const previous = new Set();
+                        for (const selector of (previousSelectors || [])) {
+                            try {
+                                const element = document.querySelector(selector);
+                                if (element) previous.add(element);
+                            } catch (_) {}
+                        }
+                        const currentInputs = [...document.querySelectorAll(
+                            'input:not([type="hidden"]),textarea,select'
+                        )].filter(visible);
+                        const newInputs = currentInputs.filter(element => !previous.has(element));
+                        const path = location.pathname || '';
+                        const authPath = /login|log-in|signin|sign-in|auth|verify|verification|otp|challenge/i.test(path);
+                        const pageText = (document.title || '') + ' '
+                            + (document.body ? document.body.innerText.slice(0, 1200) : '');
+                        const authNotice = /کد.{0,18}(?:تایید|تأیید)|(?:تایید|تأیید).{0,18}کد|verification code|one.?time code|security code|enter code/i.test(pageText);
+                        if (!newInputs.length && !authNotice) return false;
+                        return authPath || authNotice;
+                    }""",
+                    selectors,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - optional detection must not interrupt login
+            obs.event(
+                "login_next_phase_probe_error",
+                logging.INFO,
+                site=self.site,
+                error_type=type(exc).__name__,
+            )
+            return False
+
+    async def _next_screen(self, elapsed: float) -> LoginOutcome | None:
+        assert self.path is not None and self._page is not None
+        page = self._page
+        if self.phase + 1 < len(self.path.phases):
+            nxt = self.path.phases[self.phase + 1]
+            try:
+                if await page.locator(nxt.inputs[0].selector).first.is_visible():
+                    self.phase += 1
+                    return self._need_input()
+            except Exception:  # noqa: BLE001
+                return None
+            return None
+        discover_unpredicted_phase = (
+            not self.path.expects_more and await self._unexpected_login_input_screen()
+        )
+        if (self.path.expects_more or discover_unpredicted_phase) and elapsed > 1.5:
+            if len(self.path.phases) >= 3:
+                return LoginOutcome(
+                    "structural",
+                    "مسیر ورود بیش از سقف سه مرحلهٔ پشتیبانی‌شده ادامه دارد؛ مسیر باید دوباره تحلیل شود.",
+                    path=self.path,
+                )
+            if self.llm is None:
+                return LoginOutcome(
+                    "transient",
+                    "سرویس تحلیل مرحلهٔ بعدی در دسترس نیست؛ وضعیت ورود قطعی نیست.",
+                    path=self.path,
+                )
+            phase, more, reason = await ll.describe_next_phase(page, self.llm, site=self.site)
+            if phase is None:
+                if reason.startswith("blocked:rejected"):
+                    # The model's interpretation is not evidence that credentials were
+                    # rejected. Explicit rejection notices were already checked above.
+                    # Without a matching visible notice, keep the result unconfirmed.
+                    obs.event(
+                        "login_next_phase_rejection_unverified",
+                        logging.WARNING,
+                        site=self.site,
+                        phase=self.phase,
+                        reason_code="model_claim_without_visible_auth_notice",
+                    )
+                    return LoginOutcome(
+                        "transient",
+                        "سایت نتیجهٔ ورود را تأیید نکرد؛ اطلاعات واردشده لزوماً اشتباه نیست.",
+                        path=self.path,
+                    )
+                if reason.startswith("blocked:"):
+                    return LoginOutcome(
+                        "structural",
+                        "پس از ارسال، مرحلهٔ ورود بعدی به‌صورت ایمن قابل‌شناسایی نبود؛ مسیر باید دوباره تحلیل شود.",
+                        path=self.path,
+                    )
+                if reason.startswith("llm_error:"):
+                    return LoginOutcome(
+                        "transient",
+                        "تحلیل مرحلهٔ بعدی موقتاً در دسترس نبود؛ وضعیت ورود قطعی نیست.",
+                        path=self.path,
+                    )
+                # The path explicitly expected another phase, but two bounded attempts
+                # could not identify it from unique, observed selectors. Treat this as
+                # route drift: never ask the user to retry stale inputs on the old screen.
+                return LoginOutcome(
+                    "structural",
+                    "مرحلهٔ بعدی ورود از روی کنترل‌های قابل‌مشاهده قابل‌شناسایی نبود؛ مسیر باید دوباره تحلیل شود.",
+                    path=self.path,
+                )
+            safety_status, safety_error = await self._phase_safety_check(phase)
+            if safety_error:
+                return LoginOutcome(safety_status, safety_error, path=self.path)
+            self.path = self.path.model_copy(
+                update={"phases": [*self.path.phases, phase], "expects_more": more}
+            )
+            self.phase += 1
+            self.learned_live = True
+            return self._need_input()
+        return None
+
+    async def _success(self) -> LoginOutcome:
+        assert self._page is not None
+        host = urlsplit(self.base_url).hostname or ""
+        cookies = await self._page.context.cookies()
+        # Do not export every cookie on the domain: CSRF, analytics, consent and
+        # preference cookies are not proof of an authenticated session. Keep only
+        # same-site root cookies whose names indicate session/authentication state;
+        # the marketplace adapter still performs the authoritative session check.
+        auth_cookie_name = re.compile(
+            r"(?:session|sess(?:ion)?|auth|token|jwt|phpsessid|connect\.sid|"
+            r"(?:^|[_-])sid(?:$|[_-])|remember[_-]?(?:web|login)?|login[_-]?token)",
+            re.IGNORECASE,
+        )
+        excluded_cookie_name = re.compile(
+            r"(?:csrf|xsrf|analytics|tracking|consent|cookie[_-]?notice|preference|locale)",
+            re.IGNORECASE,
+        )
+        eligible = [
+            c
+            for c in cookies
+            if (
+                c.get("name")
+                and auth_cookie_name.search(str(c.get("name")))
+                and not excluded_cookie_name.search(str(c.get("name")))
+                and _cookie_matches(str(c.get("domain", "")), host)
+                and str(c.get("path") or "/") == "/"
+                and (not c.get("secure") or urlsplit(self.base_url).scheme == "https")
+            )
+        ]
+        jar = [f"{c['name']}={c['value']}" for c in eligible]
+        if not jar:
+            obs.event(
+                "login_session_cookie_not_identified",
+                logging.WARNING,
+                site=self.site,
+                same_site_cookie_count=sum(
+                    bool(c.get("name")) and _cookie_matches(str(c.get("domain", "")), host) for c in cookies
+                ),
+            )
+            return LoginOutcome(
+                "failed",
+                "ورود ظاهراً انجام شد، اما کوکی نشست احراز هویت از روی شواهد سایت قابل تشخیص نبود؛ "
+                "نشست به‌صورت حدسی ذخیره نمی‌شود.",
+                path=self.path,
+            )
+        obs.event(
+            "login_session_cookie_identified",
+            logging.INFO,
+            site=self.site,
+            cookie_count=len(jar),
+            cookie_names=[str(c.get("name"))[:80] for c in eligible],
+        )
+        if self.path.methods and self.path.active_method_id:
+            completed = [
+                option.model_copy(
+                    update={
+                        "phases": self.path.phases,
+                        "logged_in_markers": self.path.logged_in_markers,
+                        "user_note": self.path.user_note,
+                        "expects_more": False,
+                    }
+                )
+                if option.id == self.path.active_method_id
+                else option
+                for option in self.path.methods
+            ]
+            self.path = self.path.model_copy(update={"methods": completed, "expects_more": False})
+        return LoginOutcome("ok", "ورود انجام شد.", cookie_header="; ".join(jar), path=self.path)

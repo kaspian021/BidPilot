@@ -145,6 +145,23 @@ def _matches(haystack: str, keyword: str) -> bool:
     return False
 
 
+def without_budget_constraints(config: FiltersConfig) -> FiltersConfig:
+    """Copy filters for a cheap listing-card pass before detail enrichment.
+
+    Listing cards often omit budgets that are present on the project detail
+    page. Defer budget-only rules until that page has been inspected, while
+    keeping relevance, category, and exclusion rules active.
+    """
+    return config.model_copy(
+        update={
+            "require_budget": False,
+            "min_budget": None,
+            "max_budget": None,
+            "skip_negotiable": False,
+        }
+    )
+
+
 class ProjectFilter:
     def __init__(
         self,
@@ -206,22 +223,6 @@ class ProjectFilter:
 
         return FilterDecision(True)
 
-
-def without_budget_constraints(config: FiltersConfig) -> FiltersConfig:
-    """Copy filters for a cheap listing-card pass before detail enrichment.
-
-    Listing cards often omit budgets that are present on the project detail
-    page. Defer budget-only rules until that page has been inspected, while
-    keeping relevance, category, and exclusion rules active.
-    """
-    return config.model_copy(
-        update={
-            "require_budget": False,
-            "min_budget": None,
-            "max_budget": None,
-            "skip_negotiable": False,
-        }
-    )
 
     # ------------------------------------------------------------------ view
     def describe_keywords(self, limit: int = 12) -> str:

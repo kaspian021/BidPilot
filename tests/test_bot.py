@@ -660,7 +660,7 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
 
     called = []
 
-    async def fake_post_setup(chat_id, *, site=None):
+    async def fake_post_setup(chat_id, *, site=None, login_wizard=None):
         called.append(chat_id)
         assert site == "ponisha"
         return True

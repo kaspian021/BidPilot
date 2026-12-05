@@ -225,7 +225,15 @@ async def describe_login_page(
             )
         except Exception as exc:  # noqa: BLE001
             out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
-            obs.event("login_learn_failed", logging.ERROR, site=site, stage="llm", attempt=attempt, error_type=type(exc).__name__, elapsed_ms=int((time.monotonic() - started) * 1000))
+            obs.event(
+                "login_learn_failed",
+                logging.ERROR,
+                site=site,
+                stage="llm",
+                attempt=attempt,
+                error_type=type(exc).__name__,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             return out
         out.log.append(f"attempt {attempt}: {sorted((answer or {}).keys())}")
         if not answer:
@@ -234,7 +242,14 @@ async def describe_login_page(
             continue
         if answer.get("blocked"):
             out.reason = f"blocked:{str(answer['blocked'])[:120]}"
-            obs.event("login_learn_blocked", logging.WARNING, site=site, attempt=attempt, reason=scrub_sensitive(out.reason)[:180], elapsed_ms=int((time.monotonic() - started) * 1000))
+            obs.event(
+                "login_learn_blocked",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                reason=scrub_sensitive(out.reason)[:180],
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             return out
         try:
             answer.setdefault("login_path", urlsplit(str(page.url)).path or "/login")
@@ -265,7 +280,14 @@ async def describe_login_page(
             for index, selectors in enumerate(candidates):
                 missing = await _selectors_exist(page, selectors)
                 if missing:
-                    obs.event("login_learn_selector_missing", logging.WARNING, site=site, attempt=attempt, method_index=index, selector=scrub_sensitive(missing)[:120])
+                    obs.event(
+                        "login_learn_selector_missing",
+                        logging.WARNING,
+                        site=site,
+                        attempt=attempt,
+                        method_index=index,
+                        selector=scrub_sensitive(missing)[:120],
+                    )
                 if not missing:
                     if path.methods:
                         valid_methods.append(path.methods[index])
@@ -296,10 +318,25 @@ async def describe_login_page(
             )
             return out
         except (PlaybookError, ValueError) as exc:
-            obs.event("login_learn_validation_failed", logging.WARNING, site=site, attempt=attempt, error_type=type(exc).__name__, reason=scrub_sensitive(str(exc))[:180])
+            obs.event(
+                "login_learn_validation_failed",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+                reason=scrub_sensitive(str(exc))[:180],
+            )
             feedback = f"Your previous answer was rejected: {str(exc)[:200]}. Fix it using only the snapshot."
     out.reason = "not_understood"
-    obs.event("login_learn_failed", logging.ERROR, site=site, stage="exhausted_attempts", attempts=2, elapsed_ms=int((time.monotonic() - started) * 1000), reason=out.reason)
+    obs.event(
+        "login_learn_failed",
+        logging.ERROR,
+        site=site,
+        stage="exhausted_attempts",
+        attempts=2,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        reason=out.reason,
+    )
     return out
 
 
@@ -309,7 +346,14 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
         try:
             answer = await _ask(llm, _NEXT_PHASE_PROMPT, page, site=site)
         except Exception as exc:  # noqa: BLE001
-            obs.event("login_next_phase_failed", logging.ERROR, site=site, attempt=attempt, stage="llm", error_type=type(exc).__name__)
+            obs.event(
+                "login_next_phase_failed",
+                logging.ERROR,
+                site=site,
+                attempt=attempt,
+                stage="llm",
+                error_type=type(exc).__name__,
+            )
             return None, False, f"llm_error:{type(exc).__name__}"
         if not answer:
             obs.event("login_next_phase_invalid_response", logging.WARNING, site=site, attempt=attempt)
@@ -321,13 +365,38 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
         try:
             phase = LoginPhase.model_validate(answer["phase"])
         except Exception as exc:  # noqa: BLE001
-            obs.event("login_next_phase_validation_failed", logging.WARNING, site=site, attempt=attempt, error_type=type(exc).__name__)
+            obs.event(
+                "login_next_phase_validation_failed",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+            )
             continue
         missing = await _selectors_exist(page, [i.selector for i in phase.inputs] + [phase.submit_selector])
         if missing:
-            obs.event("login_next_phase_selector_missing", logging.WARNING, site=site, attempt=attempt, selector=scrub_sensitive(missing)[:120])
+            obs.event(
+                "login_next_phase_selector_missing",
+                logging.WARNING,
+                site=site,
+                attempt=attempt,
+                selector=scrub_sensitive(missing)[:120],
+            )
             continue
-        obs.event("login_next_phase_succeeded", logging.INFO, site=site, attempt=attempt, input_count=len(phase.inputs))
+        obs.event(
+            "login_next_phase_succeeded",
+            logging.INFO,
+            site=site,
+            attempt=attempt,
+            input_count=len(phase.inputs),
+        )
         return phase, bool(answer.get("expects_more")), "ok"
-    obs.event("login_next_phase_failed", logging.ERROR, site=site, stage="exhausted_attempts", attempts=2, reason="not_understood")
+    obs.event(
+        "login_next_phase_failed",
+        logging.ERROR,
+        site=site,
+        stage="exhausted_attempts",
+        attempts=2,
+        reason="not_understood",
+    )
     return None, False, "not_understood"

@@ -1469,7 +1469,7 @@ class BotService:
             return
 
         live = state["mode"] == "live"
-        if live and not preview_is_fresh(self.store):
+        if live and not preview_is_fresh(self.store, chat_id=chat_id):
             await self.send(chat_id, self._need_test_text(), self._need_test_keyboard())
             return
         mode_line = (
@@ -1549,7 +1549,7 @@ class BotService:
         if runner.running:
             await self.send(chat_id, runner.status_text(), self._run_keyboard())
             return
-        if self.store.get("runtime.submit_mode") == "live" and not preview_is_fresh(self.store):
+        if self.store.get("runtime.submit_mode") == "live" and not preview_is_fresh(self.store, chat_id=chat_id):
             await self.send(chat_id, self._need_test_text(), self._need_test_keyboard())
             return
         ent = await self._entitlements(chat_id)
@@ -3478,11 +3478,11 @@ class BotService:
             messages = await self._generate_preview(limit=1, chat_id=chat_id)
         except Exception:
             log.exception("[PREVIEW] generation failed chat_id=%s", chat_id)
-            invalidate_preview_proof(self.store)
+            invalidate_preview_proof(self.store, chat_id=chat_id)
             await self.send(chat_id, "❌ پیش‌نمایش ساخته نشد؛ جزئیات خطا فقط در لاگ ترمینال ثبت شد. /test و /llm را بررسی کن.")
             return
         if not messages:
-            invalidate_preview_proof(self.store)
+            invalidate_preview_proof(self.store, chat_id=chat_id)
             await self.send(
                 chat_id,
                 "پروژه‌ای برای پیش‌نمایش پیدا نشد (یا همه با فیلترها/بودجه رد شدند).\n"
@@ -3492,11 +3492,11 @@ class BotService:
         proposal_marker = "🧪 <b>پیش‌نمایش پیشنهاد</b>"
         proposal_generated = any(proposal_marker in message for message in messages)
         if proposal_generated:
-            mark_preview_ok(self.store, "preview", note=next(m[:200] for m in messages if proposal_marker in m))
+            mark_preview_ok(self.store, "preview", note=next(m[:200] for m in messages if proposal_marker in m), chat_id=chat_id)
         else:
             # A discovery note, adapter warning, or rejection summary is not a
             # generated proposal and must never unlock live submission.
-            invalidate_preview_proof(self.store)
+            invalidate_preview_proof(self.store, chat_id=chat_id)
         for message in messages:
             await self.send(chat_id, message)
         if any("403" in message or "۴۰۳" in message or "Forbidden" in message for message in messages):
@@ -4213,7 +4213,7 @@ class BotService:
             return
         if flow.name == "mode":
             live = str(self.store.get("runtime.submit_mode")) == "live"
-            if live and not preview_is_fresh(self.store):
+            if live and not preview_is_fresh(self.store, chat_id=chat_id):
                 await self.send(
                     chat_id,
                     "🔴 حالت واقعی ثبت شد — ولی تا یک آزمایش موفق، /run واقعی را باز نمی‌کند.\n"

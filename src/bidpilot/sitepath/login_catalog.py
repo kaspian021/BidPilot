@@ -37,8 +37,7 @@ class LoginMethodSummary(BaseModel):
     @classmethod
     def safe_description(cls, value: str) -> str:
         if value and (
-            any(ord(char) < 32 or char in "<>{}`\\" for char in value)
-            or _SECRET_LIKE.search(value)
+            any(ord(char) < 32 or char in "<>{}`\\" for char in value) or _SECRET_LIKE.search(value)
         ):
             raise ValueError("unsafe login method description")
         return value

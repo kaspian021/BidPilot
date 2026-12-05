@@ -819,6 +819,14 @@ class LoginSession:
                     status,
                     "جزئیات این روش هنوز با اطمینان قابل تحلیل نیست؛ مسیر تأییدنشده ذخیره نخواهد شد.",
                 )
+            for phase in learned.path.phases:
+                safety_status, safety_error = await self._phase_safety_check(phase)
+                if safety_error:
+                    return LoginOutcome(
+                        safety_status,
+                        safety_error,
+                        path=learned.path,
+                    )
             self.path = learned.path
             self.learned_live = True
             self.phase = 0

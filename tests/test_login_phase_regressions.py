@@ -311,3 +311,20 @@ def test_ambiguous_pre_click_selector_is_blocked_before_method_switch():
         assert "یکتا" in message
 
     run(go())
+
+
+def test_expected_next_phase_without_llm_is_transient_not_bad_login():
+    session = LoginSession(
+        site="example",
+        base_url="https://example.test",
+        path=_otp_path(),
+        llm=None,
+    )
+    session._page = object()
+
+    async def go():
+        outcome = await session._next_screen(elapsed=2.0)
+        assert outcome is not None
+        assert outcome.status == "transient"
+
+    run(go())

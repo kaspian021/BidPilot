@@ -131,7 +131,7 @@ def test_budget_range_and_excluded_words_still_work():
 def test_pre_enrichment_filter_defers_budget_only_rules_but_keeps_relevance_rules():
     from bidpilot.filters import without_budget_constraints
 
-    config = FiltersConfig(min_budget=1_000_000, max_budget=10_000_000, skip_negotiable=True)
+    config = FiltersConfig(exclude_keywords=["هک"], min_budget=1_000_000, max_budget=10_000_000, skip_negotiable=True)
     pre = ProjectFilter(
         without_budget_constraints(config),
         profile_skills=list(PROFILE.stack),

@@ -171,14 +171,14 @@ async def _confirmed(
         old_notices = set(baseline.get("notices") or [])
         new_notices = [value for value in notices if value not in old_notices]
         if any(
-            any(g in notice for g in _GENERIC_OK)
-            and not any(b in notice for b in _GENERIC_BAD)
+            any(g in notice for g in _GENERIC_OK) and not any(b in notice for b in _GENERIC_BAD)
             for notice in new_notices
         ):
             return "new_notice"
     except Exception:  # noqa: BLE001 - page navigating: try again on the next poll
         return None
     return None
+
 
 async def run_playbook(
     playbook: Playbook,

@@ -191,8 +191,8 @@ async def test_manual_only_marketplace_rechecks_live_login_before_cookie_fallbac
     from types import SimpleNamespace
 
     from bidpilot import credentials as credentials_module
-    from bidpilot.sitepath import login_manager as login_manager_module
     from bidpilot.per_user import get_user
+    from bidpilot.sitepath import login_manager as login_manager_module
 
     service, api, store = make_service(tmp_path, monkeypatch)
     monkeypatch.setattr(

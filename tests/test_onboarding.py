@@ -127,6 +127,7 @@ def test_readiness_and_status(tmp_path):
     assert state["telegram"] and state["llm"] and state["credentials"]
     assert "Groq" in onboarding.status_text(store)
 
+
 def test_missing_steps_uses_the_requesting_users_marketplace_session(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

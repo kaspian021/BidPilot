@@ -50,7 +50,12 @@ class Harness:
             return legacy_result or res(False, message="فرم HTML ارسال پیشنهاد شناسایی نشد")
 
         return await self.mgr.submit(
-            site="s", legacy=legacy, llm_factory=lambda: llm, run_kwargs={}, learn_kwargs={}, owner_id=owner_id
+            site="s",
+            legacy=legacy,
+            llm_factory=lambda: llm,
+            run_kwargs={},
+            learn_kwargs={},
+            owner_id=owner_id,
         )
 
 

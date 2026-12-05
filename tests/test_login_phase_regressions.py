@@ -11,15 +11,17 @@ def run(coro):
 
 
 class _Locator:
-    def __init__(self, count=1, details=None):
+    def __init__(self, count=1, details=None, evaluate_calls=None):
         self._count = count
         self.details = details or {}
+        self.evaluate_calls = evaluate_calls if evaluate_calls is not None else []
         self.first = self
 
     async def count(self):
         return self._count
 
-    async def evaluate(self, _script, _selectors=None):
+    async def evaluate(self, script, _selectors=None):
+        self.evaluate_calls.append(script)
         return self.details if _selectors is not None else True
 
 
@@ -27,9 +29,10 @@ class _Page:
     def __init__(self, counts=None, details=None):
         self.counts = counts or {}
         self.details = details or {}
+        self.evaluate_calls = []
 
     def locator(self, selector):
-        return _Locator(self.counts.get(selector, 0), self.details)
+        return _Locator(self.counts.get(selector, 0), self.details, self.evaluate_calls)
 
 
 def _otp_path():
@@ -223,6 +226,39 @@ def test_next_phase_rejects_non_unique_selector_and_retries(monkeypatch):
     run(go())
 
 
+def test_generic_visible_error_does_not_produce_bad_login(monkeypatch):
+    session = LoginSession(
+        site="example",
+        base_url="https://example.test",
+        path=_otp_path(),
+    )
+    session._page = type("Page", (), {"url": "https://example.test/login"})()
+
+    async def no_captcha(_page):
+        return False
+
+    async def not_logged_in(_elapsed):
+        return False
+
+    async def generic_notice(_page):
+        return ["خطا در دریافت اعلان"]
+
+    async def no_next_screen(_elapsed):
+        return None
+
+    monkeypatch.setattr(login_runner, "_SETTLE_S", 0.1)
+    monkeypatch.setattr(login_runner.ll, "has_captcha", no_captcha)
+    monkeypatch.setattr(session, "_logged_in", not_logged_in)
+    monkeypatch.setattr(login_runner.bs, "_visible_notices", generic_notice)
+    monkeypatch.setattr(session, "_next_screen", no_next_screen)
+
+    async def go():
+        outcome = await session._after_submit()
+        assert outcome.status == "transient"
+
+    run(go())
+
+
 def test_generic_errors_are_not_misclassified_as_bad_credentials():
     assert not login_runner._is_explicit_auth_rejection("خطا در برقراری ارتباط با سرور")
     assert not login_runner._is_explicit_auth_rejection("درخواست انجام نشد")
@@ -384,6 +420,10 @@ def test_html_form_without_explicit_method_is_allowed_only_with_native_get_guard
         status, message = await session._phase_safety_check(phase)
         assert status == ""
         assert message == ""
+        assert any(
+            "bidpilotNativeGetBlocked" in script and "preventDefault" in script
+            for script in session._page.evaluate_calls
+        )
 
     run(go())
 

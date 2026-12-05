@@ -223,4 +223,3 @@ async def test_manual_only_marketplace_rechecks_live_login_before_cookie_fallbac
     assert started == [("777", "ponisha")]
     assert get_user(store, "777", "credentials.ponisha.method") is None
     assert not any("کوکی نشست" in text for text in api.texts)
-

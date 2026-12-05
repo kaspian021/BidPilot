@@ -38,8 +38,8 @@ class LoginPathManager:
         ):
             raise ValueError("invalid login method id")
         return PlaybookStore(
-            self.store.root,
-            suffix=f".{method_id}.login",
+            self.store.root / "methods",
+            suffix=".login",
             parser=parse_login_path,
         )
 
@@ -66,6 +66,10 @@ class LoginPathManager:
             return None
         legacy_version, path = legacy
         if int(self.store.stats(site, legacy_version).get("streak", 0)) >= RELEARN_AFTER:
+            return None
+        # Older multi-method paths did not retain independent tab selectors. Re-discover
+        # their catalogue rather than pretending every alternative is currently selectable.
+        if len(path.methods) > 1:
             return None
         summaries: list[LoginMethodSummary] = []
         routes: list[tuple[str, LoginPath]] = []

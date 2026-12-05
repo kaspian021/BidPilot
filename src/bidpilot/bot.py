@@ -764,6 +764,17 @@ class BotService:
             await self._consume_answer(chat, value)
             return
 
+        if data.startswith("login-method:"):
+            method_id = data.split(":", 1)[1]
+            wizard = self._login_wizards.get(chat)
+            if wizard is None or not method_id or len(method_id) > 32:
+                await self.send(chat_id, "این انتخاب دیگر فعال نیست؛ دوباره /market را اجرا کن.")
+                return
+            result = await wizard.on_text(method_id)
+            if result is not None:
+                await self._login_wizard_done(chat, wizard, result)
+            return
+
         if data.startswith("site:"):
             await self._cmd_site(chat, data.split(":", 1)[1])
             return
@@ -4485,6 +4496,9 @@ class BotService:
         async def delete(message_id: Any) -> None:
             await self.api.delete_message(chat_id, message_id)
 
+        async def send_options(text: str, markup: dict[str, Any]) -> None:
+            await self.send(chat_id, text, markup)
+
         async def send_hourglass() -> None:
             from .hourglass_sticker import STICKER_WEBP
 
@@ -4505,6 +4519,7 @@ class BotService:
             manager=get_login_manager(),
             send=send,
             delete_message=delete,
+            send_options=send_options,
             send_hourglass=send_hourglass,
             llm=client,
             requester_id=str(chat_id),
@@ -4561,6 +4576,18 @@ class BotService:
             except Exception:  # noqa: BLE001
                 pass
         site = wizard.site
+        if result.status != "ok" and result.reason == "manual_cookie":
+            set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+            await self.send(
+                chat_id,
+                f"🍪 روش اتصال نشست برای «{escape(site_label(site))}» انتخاب شد. "
+                "کوکی را فقط پس از ورود مستقیم به همین سایت ارسال کن؛ نشست با آداپتور سایت بررسی می‌شود.\n"
+                "مقدار کوکی محرمانه است و فقط در حساب خودت ذخیره می‌شود.",
+            )
+            await self._start_flow(
+                chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+            )
+            return
         if result.status == "paused":
             # The wizard already sent the short user-facing paused notice.
             return

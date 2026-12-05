@@ -1518,9 +1518,9 @@ def missing_steps(
     return missing
 
 
-def status_text(store: SettingsStore) -> str:
-    """Human-readable status used by the bot's /status and by ``bidpilot setup --status``."""
-    state = readiness(store)
+def status_text(store: SettingsStore, chat_id: str | int | None = None) -> str:
+    """Human-readable status for a user chat or the global terminal setup."""
+    state = user_readiness(store, chat_id) if chat_id is not None else readiness(store)
     mark = lambda ok: "✅" if ok else "❌"  # noqa: E731
     lines = [
         "<b>وضعیت BidPilot</b>",
@@ -1534,7 +1534,7 @@ def status_text(store: SettingsStore) -> str:
         f"{mark(state['credentials'])} سایت فعال: {site_label(state['marketplace'])}",
         f"{mark(bool(state['tone']))} لحن: {state['tone'] or 'تعیین نشده'}",
         f"{mark(state['style'])} دستورهای سبک: " + ("ثبت شده" if state["style"] else "ثبت نشده (اختیاری)"),
-        _profile_status_line(state, store),
+        _profile_status_line(state, store, chat_id=chat_id),
         f"💰 قیمت: {to_persian_digits(str(state['bid_percent']))}٪ بودجه‌ی کارفرما",
         f"حالت ارسال: {'🔴 واقعی' if state['mode'] == 'live' else '🧪 آزمایشی'}",
         f"{mark(state['preview'])} آزمایش بی‌خطر: "
@@ -1544,9 +1544,16 @@ def status_text(store: SettingsStore) -> str:
     return "\n".join(lines)
 
 
-def _profile_status_line(state: dict[str, Any], store: SettingsStore) -> str:
+def _profile_status_line(
+    state: dict[str, Any], store: SettingsStore, *, chat_id: str | int | None = None
+) -> str:
     """Never claim «از رزومه» when the resume was never actually read."""
-    name = str(store.get("profile.full_name") or "").strip()
+    if chat_id is not None:
+        from .per_user import get_user
+
+        name = str(get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or "").strip()
+    else:
+        name = str(store.get("profile.full_name") or "").strip()
     if not name:
         return "❌ پروفایل: وارد نشده"
     source = _profile_source_label(state.get("profile_source") or "")

@@ -584,11 +584,15 @@ class LoginSession:
                         return LoginOutcome("failed", "برای شناسایی روش‌های ورود، سرویس تحلیل لازم است.")
                     self.catalog = await ll.discover_login_methods(self._page, self.llm, self.site)
                     if self.catalog is None:
-                        return LoginOutcome("transient", "روش‌های ورود این سایت هنوز قابل شناسایی قطعی نیستند.")
+                        return LoginOutcome(
+                            "transient", "روش‌های ورود این سایت هنوز قابل شناسایی قطعی نیستند."
+                        )
                 current_path = urlsplit(str(self._page.url)).path or "/login"
                 if self.catalog.login_path != current_path:
                     if self.llm is None:
-                        return LoginOutcome("transient", "صفحه ورود سایت تغییر کرده و کاتالوگ نیاز به بازبینی دارد.")
+                        return LoginOutcome(
+                            "transient", "صفحه ورود سایت تغییر کرده و کاتالوگ نیاز به بازبینی دارد."
+                        )
                     refreshed = await ll.discover_login_methods(self._page, self.llm, self.site)
                     if refreshed is None:
                         return LoginOutcome("transient", "فهرست روش‌های ورود پس از تغییر صفحه تأیید نشد.")
@@ -715,9 +719,7 @@ class LoginSession:
             )
             return LoginOutcome("transient", f"باز کردن صفحهٔ ورود با خطا متوقف شد ({type(exc).__name__}).")
 
-    async def select_catalog_method(
-        self, method_id: str, *, force_learn: bool = False
-    ) -> LoginOutcome:
+    async def select_catalog_method(self, method_id: str, *, force_learn: bool = False) -> LoginOutcome:
         """Activate one catalogue choice, then load or learn only that method's detailed route."""
         if self._page is None or self.catalog is None:
             return LoginOutcome("failed", "نشست شناسایی روش ورود در دسترس نیست.")
@@ -802,9 +804,7 @@ class LoginSession:
                     )
             if self.llm is None:
                 return LoginOutcome("failed", "برای تحلیل جزئیات این روش، سرویس هوش مصنوعی لازم است.")
-            learned = await ll.describe_selected_login_method(
-                self._page, self.llm, self.site, method
-            )
+            learned = await ll.describe_selected_login_method(self._page, self.llm, self.site, method)
             if learned.path is None:
                 status = "captcha" if learned.captcha else "transient"
                 obs.event(

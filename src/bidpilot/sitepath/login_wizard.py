@@ -294,6 +294,9 @@ class LoginWizard:
         assert self.session is not None
         if getattr(self.session, "catalog_mode", False):
             if outcome.catalog is not None:
+                self._release_method_lease("catalogue_refreshed")
+                if self.session.selected_method_id:
+                    self.session.selected_method_id = ""
                 self.manager.save_catalog(
                     self.site, outcome.catalog, owner_id=self.requester_id
                 )

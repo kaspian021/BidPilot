@@ -1248,18 +1248,55 @@ class LoginSession:
         assert self._page is not None
         host = urlsplit(self.base_url).hostname or ""
         cookies = await self._page.context.cookies()
-        jar = [
-            f"{c['name']}={c['value']}"
+        # Do not export every cookie on the domain: CSRF, analytics, consent and
+        # preference cookies are not proof of an authenticated session. Keep only
+        # same-site root cookies whose names indicate session/authentication state;
+        # the marketplace adapter still performs the authoritative session check.
+        auth_cookie_name = re.compile(
+            r"(?:session|sess(?:ion)?|auth|token|jwt|phpsessid|connect\\.sid|"
+            r"(?:^|[_-])sid(?:$|[_-])|remember[_-]?(?:web|login)?|login[_-]?token)",
+            re.IGNORECASE,
+        )
+        excluded_cookie_name = re.compile(
+            r"(?:csrf|xsrf|analytics|tracking|consent|cookie[_-]?notice|preference|locale)",
+            re.IGNORECASE,
+        )
+        eligible = [
+            c
             for c in cookies
             if (
                 c.get("name")
+                and auth_cookie_name.search(str(c.get("name")))
+                and not excluded_cookie_name.search(str(c.get("name")))
                 and _cookie_matches(str(c.get("domain", "")), host)
                 and str(c.get("path") or "/") == "/"
                 and (not c.get("secure") or urlsplit(self.base_url).scheme == "https")
             )
         ]
+        jar = [f"{c['name']}={c['value']}" for c in eligible]
         if not jar:
-            return LoginOutcome("failed", "ورود انجام شد ولی سایت کوکی نشست نداد.", path=self.path)
+            obs.event(
+                "login_session_cookie_not_identified",
+                logging.WARNING,
+                site=self.site,
+                same_site_cookie_count=sum(
+                    bool(c.get("name")) and _cookie_matches(str(c.get("domain", "")), host)
+                    for c in cookies
+                ),
+            )
+            return LoginOutcome(
+                "failed",
+                "ورود ظاهراً انجام شد، اما کوکی نشست احراز هویت از روی شواهد سایت قابل تشخیص نبود؛ "
+                "نشست به‌صورت حدسی ذخیره نمی‌شود.",
+                path=self.path,
+            )
+        obs.event(
+            "login_session_cookie_identified",
+            logging.INFO,
+            site=self.site,
+            cookie_count=len(jar),
+            cookie_names=[str(c.get("name"))[:80] for c in eligible],
+        )
         if self.path.methods and self.path.active_method_id:
             completed = [
                 option.model_copy(

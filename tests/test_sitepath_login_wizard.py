@@ -245,6 +245,64 @@ def test_three_failures_and_captcha_fall_back_to_cookie():
     assert not any("captcha" in item.lower() or "Error" in item for item in sent2)
 
 
+def test_unpredicted_next_phase_is_analyzed_when_initial_path_expected_no_more(monkeypatch):
+    from bidpilot.sitepath import login_runner
+    from bidpilot.sitepath.login_runner import LoginSession
+    from bidpilot.sitepath.login_schema import LoginPhase, parse_login_path
+
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "expects_more": False,
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
+                    "submit_selector": "#continue",
+                }
+            ],
+        },
+        site="s",
+    )
+    next_phase = LoginPhase(
+        inputs=[{"kind": "otp", "label": "کد پیامکی", "selector": "#otp"}],
+        submit_selector="#verify",
+    )
+    session = LoginSession(
+        site="s",
+        base_url="https://x.test",
+        path=path,
+        llm=object(),
+    )
+    session._page = object()
+    probes = []
+    calls = []
+
+    async def probe():
+        probes.append(True)
+        return True
+
+    async def describe_next_phase(_page, _llm, *, site):
+        calls.append(site)
+        return next_phase, False, "ok"
+
+    async def safety_check(_phase):
+        return "", ""
+
+    monkeypatch.setattr(session, "_unexpected_login_input_screen", probe)
+    monkeypatch.setattr(login_runner.ll, "describe_next_phase", describe_next_phase)
+    monkeypatch.setattr(session, "_phase_safety_check", safety_check)
+
+    result = asyncio.run(session._next_screen(elapsed=2.0))
+
+    assert result.status == "need_input"
+    assert result.inputs[0].kind == "otp"
+    assert session.phase == 1
+    assert len(session.path.phases) == 2
+    assert session.path.expects_more is False
+    assert probes == [True]
+    assert calls == ["s"]
+
+
 def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
     sent = []
     session = FakeSession([LoginOutcome("need_input", inputs=[ID])])

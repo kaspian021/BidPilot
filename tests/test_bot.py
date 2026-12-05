@@ -390,11 +390,11 @@ async def test_a_finished_dry_run_unlocks_live_mode(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     ready_store(store)
     store.set("runtime.submit_mode", "live")
-    assert not preview_is_fresh(store)
+    assert not preview_is_fresh(store, chat_id="777")
 
-    mark_preview_ok(store, "dry_run")
+    mark_preview_ok(store, "dry_run", chat_id="777")
 
-    assert preview_is_fresh(store)
+    assert preview_is_fresh(store, chat_id="777")
     # /status now shows the proof
     await service.handle_command("777", "/status")
     assert "آزمایش بی‌خطر: انجام شده" in api.last_text
@@ -407,7 +407,7 @@ async def test_preview_marks_the_proof_for_the_active_site(tmp_path, monkeypatch
     ready_store(store)
     await service.handle_command("777", "/preview")
 
-    proof = preview_proof(store)
+    proof = preview_proof(store, "777")
     assert proof.get("ok") is True
     assert proof.get("site") == "mock"
 
@@ -418,8 +418,8 @@ async def test_failed_preview_does_not_unlock_live_mode(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     ready_store(store)
     store.set("runtime.submit_mode", "live")
-    mark_preview_ok(store, "preview")
-    assert preview_is_fresh(store)
+    mark_preview_ok(store, "preview", chat_id="777")
+    assert preview_is_fresh(store, chat_id="777")
 
     async def diagnostic_only(*_args, **_kwargs):
         return ["⚠️ جست‌وجوی سایت انجام نشد؛ فقط پیام تشخیصی."]
@@ -427,7 +427,8 @@ async def test_failed_preview_does_not_unlock_live_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "_generate_preview", diagnostic_only)
     await service.handle_command("777", "/preview")
 
-    assert not preview_is_fresh(store)
+    assert not preview_is_fresh(store, chat_id="777")
+    assert not preview_is_fresh(store, chat_id="888")
     assert "هنوز آزمایش موفقی ثبت نشده" in api.last_text or "پیش‌نمایش واقعی تولید نشد" in api.last_text
     assert not any("آزمایش انجام شد" in message for _, message, _ in api.sent)
 

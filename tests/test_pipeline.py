@@ -111,9 +111,9 @@ async def test_budget_filter_runs_after_on_demand_detail_enrichment(tmp_path):
                 "projects": [
                     {
                         "external_id": "detail-budget",
-                        "title": "ساخت سرویس با Python",
-                        "description": "توسعه بک‌اند Python",
-                        "skills": ["Python"],
+                        "title": "پروژه عمومی",
+                        "description": "",
+                        "skills": [],
                     }
                 ],
                 "latency": 0,
@@ -125,7 +125,13 @@ async def test_budget_filter_runs_after_on_demand_detail_enrichment(tmp_path):
 
     async def enrich(project):
         enriched_ids.append(project.external_id)
-        return project.model_copy(update={"budget": Budget(min=500_000, max=1_000_000)})
+        return project.model_copy(
+            update={
+                "budget": Budget(min=500_000, max=1_000_000),
+                "description": "توسعه سرویس با Python",
+                "skills": ["Python"],
+            }
+        )
 
     application.sources["mock"].enrich_project = enrich
     report = (await application.cycle())[0]

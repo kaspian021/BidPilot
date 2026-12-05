@@ -438,11 +438,7 @@ class Application:
         """
         from .filters import without_detail_constraints
 
-        config = (
-            without_detail_constraints(self.config.filters)
-            if defer_budget
-            else self.config.filters
-        )
+        config = without_detail_constraints(self.config.filters) if defer_budget else self.config.filters
         return ProjectFilter(
             config,
             profile_skills=list(self.config.profile.stack),

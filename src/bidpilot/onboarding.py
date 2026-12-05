@@ -1352,6 +1352,19 @@ def preview_is_fresh(store: SettingsStore) -> bool:
     return not site or site == _current_marketplace(store)
 
 
+def invalidate_preview_proof(store: SettingsStore) -> None:
+    """Invalidate any old live-mode proof after a failed preview attempt."""
+    store.set(
+        PROOF_KEY,
+        {
+            "ok": False,
+            "kind": "failed",
+            "site": _current_marketplace(store),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "note": "preview_did_not_generate_a_proposal",
+        },
+    )
+
 def mark_preview_ok(store: SettingsStore, kind: str = "preview", *, note: str = "") -> None:
     """Remember that a real proposal was generated (``preview`` or ``dry_run``)."""
     store.set(

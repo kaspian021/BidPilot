@@ -864,8 +864,14 @@ async def discover_login_methods(
             recommended = catalog.recommended_method_id
             if recommended not in {item.id for item in valid}:
                 recommended = valid[0].id
-            catalog = catalog.model_copy(
-                update={"methods": valid, "recommended_method_id": recommended}
+            preferred = next(item for item in valid if item.id == recommended)
+            catalog = LoginMethodCatalog(
+                site=catalog.site,
+                login_path=catalog.login_path,
+                methods=[preferred, *(item for item in valid if item.id != recommended)],
+                recommended_method_id=recommended,
+                recommendation_reason=catalog.recommendation_reason,
+                created_at=catalog.created_at,
             )
             obs.event(
                 "login_method_catalog_succeeded",

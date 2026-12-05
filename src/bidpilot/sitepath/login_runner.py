@@ -185,9 +185,13 @@ class LoginSession:
             details = await self._page.locator(phase.submit_selector).first.evaluate(
                 """(submit, payload) => {
                     const selectors = payload.selectors || [];
+                    const preClickSelectors = payload.preClickSelectors || [];
                     const submitUnique = document.querySelectorAll(payload.submitSelector).length === 1;
                     const matches = selectors.map(selector => Array.from(document.querySelectorAll(selector)));
                     const selectorsUnique = matches.every(elements => elements.length === 1);
+                    const preClicksUnique = preClickSelectors.every(
+                        selector => document.querySelectorAll(selector).length === 1
+                    );
                     const found = matches.map(elements => elements.length === 1 ? elements[0] : null);
                     const form = submit.form || submit.closest('form');
                     if (!form) {
@@ -197,7 +201,8 @@ class LoginSession:
                             noForm: true,
                             missing: found.some(el => !el),
                             submitUnique,
-                            selectorsUnique
+                            selectorsUnique,
+                            preClicksUnique
                         };
                     }
                     const explicitMethod = submit.getAttribute('formmethod') || form.getAttribute('method') || '';
@@ -213,17 +218,26 @@ class LoginSession:
                         target,
                         inputsSameForm,
                         submitUnique,
-                        selectorsUnique
+                        selectorsUnique,
+                        preClicksUnique
                     };
                 }""",
-                {"selectors": selectors, "submitSelector": phase.submit_selector},
+                {
+                    "selectors": selectors,
+                    "submitSelector": phase.submit_selector,
+                    "preClickSelectors": phase.pre_clicks,
+                },
             )
             if not isinstance(details, dict):
                 return (
                     "structural",
                     "ساختار فرم ورود قابل‌خواندن نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
                 )
-            if details.get("submitUnique") is False or details.get("selectorsUnique") is False:
+            if (
+                details.get("submitUnique") is False
+                or details.get("selectorsUnique") is False
+                or details.get("preClicksUnique") is False
+            ):
                 return (
                     "structural",
                     "انتخابگر فیلد یا دکمهٔ ورود یکتا نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
@@ -383,7 +397,7 @@ class LoginSession:
                 ]
                 try:
                     missing = [
-                        selector for selector in selectors if await self._page.locator(selector).count() == 0
+                        selector for selector in selectors if await self._page.locator(selector).count() != 1
                     ]
                 except Exception as exc:  # noqa: BLE001
                     obs.event(

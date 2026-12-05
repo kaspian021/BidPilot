@@ -172,6 +172,12 @@ class LoginWizard:
                 await self.send("⚠️ شمارهٔ روش ورود معتبر نیست؛ یکی از شماره‌های فهرست را بفرست یا /cancel.")
                 return None
             catalog_mode = getattr(self.session, "catalog_mode", False)
+            if catalog_mode and self.manager.method_state(self.site, selected.id) == "manual_only":
+                await self.send(
+                    "🔐 این روش فعلاً برای ورود خودکار قابل استفاده نیست. "
+                    "یک روش دیگر را انتخاب کن؛ در غیر این صورت می‌توانی نشست شخصی را پس از ورود مستقیم از /market متصل کنی."
+                )
+                return None
             if catalog_mode and self.manager.stored_method(self.site, selected.id) is None:
                 claimed = self.manager.claim_method_learning(
                     self.site,
@@ -452,7 +458,15 @@ class LoginWizard:
             for index, option in enumerate(self.method_options, 1):
                 description = f" — {escape(option.description)}" if option.description else ""
                 recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
-                lines.append(f"{index}) <b>{escape(option.label)}</b>{recommended}{description}")
+                manual_only = (
+                    self.manager.method_state(self.site, option.id) == "manual_only"
+                    if getattr(self.session, "catalog_mode", False)
+                    else False
+                )
+                availability = " — <i>ورود خودکار موقتاً غیرفعال</i>" if manual_only else ""
+                lines.append(
+                    f"{index}) <b>{escape(option.label)}</b>{recommended}{description}{availability}"
+                )
             if recommended_id and self.session.catalog and self.session.catalog.recommendation_reason:
                 lines.append(
                     f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}"

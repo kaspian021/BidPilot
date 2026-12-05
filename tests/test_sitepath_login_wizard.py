@@ -299,4 +299,3 @@ def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
     assert manager.claims == [("ponisha", "777", "recheck_manual_only")]
     assert manager.session_kwargs["force_learn"] is True
     assert session.closed
-

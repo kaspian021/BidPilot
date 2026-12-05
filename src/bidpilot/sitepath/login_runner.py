@@ -1253,7 +1253,7 @@ class LoginSession:
         # same-site root cookies whose names indicate session/authentication state;
         # the marketplace adapter still performs the authoritative session check.
         auth_cookie_name = re.compile(
-            r"(?:session|sess(?:ion)?|auth|token|jwt|phpsessid|connect\\.sid|"
+            r"(?:session|sess(?:ion)?|auth|token|jwt|phpsessid|connect\.sid|"
             r"(?:^|[_-])sid(?:$|[_-])|remember[_-]?(?:web|login)?|login[_-]?token)",
             re.IGNORECASE,
         )

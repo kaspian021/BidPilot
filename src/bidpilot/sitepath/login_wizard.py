@@ -89,8 +89,12 @@ class LoginWizard:
         pending = self.manager.pending(self.site) if hasattr(self.manager, "pending") else None
         # Reuse a provisional path after bad credentials/cancellation; re-run live
         # discovery for manual-only verdicts so stale/false positives can be corrected.
-        force_learn = current_state in {"paused", "relearning", "unlearned", "manual_only"} and pending is None
-        if current_state in {"paused", "unlearned", "manual_only"} and hasattr(self.manager, "mark_relearning"):
+        force_learn = (
+            current_state in {"paused", "relearning", "unlearned", "manual_only"} and pending is None
+        )
+        if current_state in {"paused", "unlearned", "manual_only"} and hasattr(
+            self.manager, "mark_relearning"
+        ):
             reason = {
                 "unlearned": "initial_login_learning",
                 "manual_only": "recheck_manual_only",

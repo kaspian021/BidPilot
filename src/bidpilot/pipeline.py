@@ -181,12 +181,12 @@ class BidPipeline:
             profile_skills=list(config.profile.stack),
             profile_role=config.profile.role,
         )
-        from .filters import without_budget_constraints
+        from .filters import without_detail_constraints
 
         # Listing cards frequently omit project budgets; keep relevance and
         # safety filtering early, but defer all budget rules until detail fetch.
         self.pre_enrich_filter = ProjectFilter(
-            without_budget_constraints(config.filters),
+            without_detail_constraints(config.filters),
             profile_skills=list(config.profile.stack),
             profile_role=config.profile.role,
         )

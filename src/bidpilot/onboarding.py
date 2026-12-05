@@ -1398,6 +1398,7 @@ def mark_preview_ok(
         },
     )
 
+
 def preview_proof_text(store: SettingsStore, chat_id: str | int | None = None) -> str:
     """Short Persian line for /status — empty when nothing proved yet."""
     if not preview_is_fresh(store, chat_id):
@@ -1554,7 +1555,9 @@ def _profile_status_line(
     if chat_id is not None:
         from .per_user import get_user
 
-        name = str(get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or "").strip()
+        name = str(
+            get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
+        ).strip()
     else:
         name = str(store.get("profile.full_name") or "").strip()
     if not name:

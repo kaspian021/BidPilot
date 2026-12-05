@@ -3573,12 +3573,18 @@ class BotService:
                     secrets.llm_keys[pid] = provider.api_key or ""
                     secrets.llm_api_key = provider.api_key
                     # Build app with per-user secrets
-                    config_name = str(self.store.get("marketplace.name") or "")
+                    config_name = str(get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or "")
                     if config_name and not cfg.source(config_name):
                         from .config import SourceConfig
 
                         cfg.sources = [SourceConfig(type=config_name, settings={})]
-                    application = build_application(cfg, secrets)
+                    from .per_user import user_scope
+
+                    # Source adapters resolve and bind this user's site credentials
+                    # during construction; without this scope preview silently
+                    # falls back to the machine/global account and fails auth gates.
+                    with user_scope(chat_id):
+                        application = build_application(cfg, secrets)
                     # Continue with per-user application
                     try:
                         await application.db.init()
@@ -3694,13 +3700,20 @@ class BotService:
                 import logging
 
                 logging.getLogger(__name__).debug("per-user preview path failed, fallback to global: %s", e)
-        config_name = str(self.store.get("marketplace.name") or "")
+        if chat_id is not None:
+            from .per_user import get_user, user_scope
+
+            config_name = str(get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or "")
+            with user_scope(chat_id):
+                application = build_application(cfg)
+        else:
+            config_name = str(self.store.get("marketplace.name") or "")
+            application = build_application(cfg)
         if config_name and not cfg.source(config_name):
             # the store enabled a source that is not in config.yaml
             from .config import SourceConfig
 
             cfg.sources = [SourceConfig(type=config_name, settings={})]
-        application = build_application(cfg)
         try:
             await application.db.init()
             name = config_name if config_name in application.sources else None

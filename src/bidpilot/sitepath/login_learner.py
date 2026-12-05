@@ -113,8 +113,8 @@ _FIELDS_DOC = """Each input: {"kind":"identifier|password|otp|extra","label":"<P
 - identifier = username / email / phone number; password = the password; otp = a one-time code (SMS/email);
   extra = anything else the user must type.
 - label must be natural Persian shown to the user (e.g. «شماره موبایل», «نام کاربری یا ایمیل», «رمز عبور», «کد پیامکی»).
-- Every visible control includes an "s" field: this is the exact, locally generated CSS selector for that element. Use ONLY an exact "s" value from the snapshot; never construct or guess a selector.
-- Every control includes "f": its owning form index, or -1 when it is not inside a form. For a normal HTML form, every input and the submit control MUST have the same non-negative "f". A JavaScript login without a form may use controls whose "f" is -1."""
+- Every visible interactive control includes an "s" field: this is the exact, locally generated CSS selector for that element. Only non-empty "s" values are selectable. Use ONLY an exact "s" value from the snapshot; never construct or guess a selector.
+- Every interactive control includes "f": its owning form index, or -1 when it is not inside a form. For a normal HTML form, every input and the submit control MUST have the same non-negative "f". A JavaScript login without a form may use controls whose "f" is -1."""
 
 _PAGE_PROMPT = f"""Analyse this marketplace's login page. Identify EVERY distinct login method visibly offered by the site.
 {_FIELDS_DOC}
@@ -342,7 +342,7 @@ async def describe_login_page(
                     if path.methods:
                         valid_methods.append(path.methods[index])
                 elif not path.methods:
-                    raise ValueError(f"selector {missing!r} matches nothing on the page")
+                    raise ValueError(f"selector {missing!r} does not match exactly one visible control on the page")
             if path.methods:
                 if not valid_methods:
                     raise ValueError("no login method has controls that match the page")

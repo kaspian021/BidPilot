@@ -236,7 +236,7 @@ async def test_new_shared_method_route_waits_for_site_adapter_confirmation(tmp_p
     from bidpilot.sitepath.login_schema import LoginInput, LoginMethodOption, LoginPath, LoginPhase, parse_login_path
     from bidpilot.sitepath.store import PlaybookStore
 
-    service, _api, store = make_service(tmp_path, monkeypatch)
+    service, _api, _store = make_service(tmp_path, monkeypatch)
     manager = LoginPathManager(
         PlaybookStore(tmp_path / "sitepaths", suffix=".login", parser=parse_login_path)
     )
@@ -276,7 +276,6 @@ async def test_new_shared_method_route_waits_for_site_adapter_confirmation(tmp_p
         "site_credentials",
         lambda *_args, **_kwargs: SimpleNamespace(ready=True),
     )
-    monkeypatch.setattr(bot_module, "get_login_manager", lambda: manager, raising=False)
     from bidpilot.sitepath import login_manager as login_manager_module
 
     monkeypatch.setattr(login_manager_module, "get_login_manager", lambda: manager)
@@ -299,7 +298,7 @@ async def test_failed_site_adapter_check_discards_new_method_route(tmp_path, mon
     from bidpilot.sitepath.login_schema import LoginInput, LoginMethodOption, LoginPath, LoginPhase, parse_login_path
     from bidpilot.sitepath.store import PlaybookStore
 
-    service, _api, store = make_service(tmp_path, monkeypatch)
+    service, _api, _store = make_service(tmp_path, monkeypatch)
     manager = LoginPathManager(
         PlaybookStore(tmp_path / "sitepaths", suffix=".login", parser=parse_login_path)
     )

@@ -67,6 +67,64 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def test_method_catalog_sends_clickable_inline_buttons_including_cookie_session():
+    from types import SimpleNamespace
+
+    method = LoginMethodOption(
+        id="password",
+        label="ورود با رمز عبور",
+        description="نام کاربری و رمز عبور",
+        phases=[{"inputs": [ID, PW], "submit_selector": "#go"}],
+    )
+    sent, keyboards = [], []
+
+    async def send(text):
+        sent.append(text)
+
+    async def send_options(text, markup):
+        sent.append(text)
+        keyboards.append(markup)
+
+    async def delete(_mid):
+        return None
+
+    session = FakeSession([LoginOutcome("choose_method", options=[method])])
+    session.catalog_mode = True
+    session.catalog = SimpleNamespace(
+        recommended_method_id="password",
+        recommendation_reason="روش مستقیم سایت",
+    )
+
+    class CatalogManager(FakeManager):
+        def state(self, _site):
+            return {"login_state": "ready"}
+
+        def method_state(self, _site, _method_id):
+            return "unlearned"
+
+        def stored_method(self, _site, _method_id):
+            return None
+
+    wizard = LoginWizard(
+        site="s",
+        label="سایت",
+        base_url="https://x.test",
+        login_url="https://x.test/login",
+        manager=CatalogManager(session),
+        send=send,
+        delete_message=delete,
+        send_options=send_options,
+    )
+
+    assert run(wizard.start()) is None
+    assert len(keyboards) == 1
+    buttons = keyboards[0]["inline_keyboard"]
+    callback_data = [row[0]["callback_data"] for row in buttons]
+    assert "login-method:password" in callback_data
+    assert "login-method:cookie_session" in callback_data
+    assert "عدد" not in sent[-1]
+
+
 def test_password_login_with_one_wrong_attempt_and_secret_deletion():
     wiz, session, sent, deleted = make(
         [

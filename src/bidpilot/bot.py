@@ -775,6 +775,33 @@ class BotService:
                 await self._login_wizard_done(chat, wizard, result)
             return
 
+        if data.startswith("login-cookie:"):
+            site = data.split(":", 1)[1].strip().lower()
+            from .onboarding import site_cookie_questions
+            from .user_sites import user_sites
+
+            if not site or site not in user_sites(self.store, chat):
+                await self.send(chat_id, "انتخاب سایت معتبر نیست؛ دوباره /market را اجرا کن.")
+                return
+            set_user(self.store, chat, f"credentials.{site}.method", "cookie")
+            await self.send(
+                chat_id,
+                "🍪 اتصال نشست شخصی انتخاب شد. پس از ورود مستقیم به همین سایت، کوکی نشست را ارسال کن؛ "
+                "اعتبار آن با آداپتور همان سایت بررسی می‌شود.",
+            )
+            await self._start_flow(chat, "market_login_cookie", site_cookie_questions(self.store, chat, site))
+            return
+
+        if data.startswith("login-retry:"):
+            site = data.split(":", 1)[1].strip().lower()
+            from .user_sites import user_sites
+
+            if not site or site not in user_sites(self.store, chat):
+                await self.send(chat_id, "انتخاب سایت معتبر نیست؛ دوباره /market را اجرا کن.")
+                return
+            await self._start_smart_login(chat, site)
+            return
+
         if data.startswith("site:"):
             await self._cmd_site(chat, data.split(":", 1)[1])
             return
@@ -4643,7 +4670,10 @@ class BotService:
                         site, reason=f"catalogue_not_proven:{result.status}", owner_id=chat_id
                     )
                 state = manager.state(site)
-                if state.get("login_state") not in {"ready", "manual_only"}:
+                if state.get("login_state") not in {"ready", "manual_only"} and result.reason not in {
+                    "transient",
+                    "llm_error",
+                }:
                     from .sitepath.login_wizard import _user_facing_failure
 
                     await self.send(chat_id, "⏸ " + _user_facing_failure(result.reason or "failed"))
@@ -4660,15 +4690,19 @@ class BotService:
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id, site=site, login_wizard=wizard)
             return
-        # A human-assisted cookie fallback is offered only for this selected site.
-        set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+        # A transient discovery failure (for example an exhausted model quota) must
+        # not silently force the user into cookie entry. Offer explicit, clickable choices.
         await self.send(
             chat_id,
-            f"⚠️ ورود خودکار «{escape(site_label(site))}» در دسترس نیست. "
-            "پس از ورود مستقیم به همین سایت، نشست شخصی را می‌توانی از این مرحله متصل کنی.",
-        )
-        await self._start_flow(
-            chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+            f"⚠️ تحلیل ورود خودکار «{escape(site_label(site))}» کامل نشد. "
+            "می‌توانی تحلیل را دوباره اجرا کنی یا نشست فعلی خودت را متصل کنی. "
+            "کوکی فقط پس از بررسی آداپتور همین سایت پذیرفته می‌شود.",
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "🍪 اتصال نشست / کوکی", "callback_data": f"login-cookie:{site}"}],
+                    [{"text": "🔄 تلاش دوباره برای تحلیل ورود", "callback_data": f"login-retry:{site}"}],
+                ]
+            },
         )
 
     def _release_unverified_login_method(

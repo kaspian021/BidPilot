@@ -243,3 +243,60 @@ def test_three_failures_and_captcha_fall_back_to_cookie():
     res2 = run(wiz2.start())
     assert res2.status == "fallback" and res2.reason == "captcha" and s2.closed
     assert not any("captcha" in item.lower() or "Error" in item for item in sent2)
+
+def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
+    sent = []
+    session = FakeSession([LoginOutcome("need_input", inputs=[ID])])
+
+    class Manager(FakeManager):
+        def __init__(self):
+            super().__init__(session)
+            self.status = "manual_only"
+            self.claims = []
+            self.session_kwargs = None
+
+        def state(self, site):
+            return {
+                "login_state": "relearning" if self.claims else self.status,
+                "relogin_owner": "777" if self.claims else "",
+            }
+
+        def pending(self, site):
+            return None
+
+        def mark_relearning(self, site, *, owner_id, reason):
+            self.claims.append((site, owner_id, reason))
+            return True
+
+        def new_session(self, **kwargs):
+            self.session_kwargs = kwargs
+            return self.session, None
+
+    manager = Manager()
+
+    async def send(text):
+        sent.append(text)
+
+    async def delete(_mid):
+        return None
+
+    wizard = LoginWizard(
+        site="ponisha",
+        label="پونیشا",
+        base_url="https://ponisha.ir",
+        login_url="https://ponisha.ir/users/login",
+        manager=manager,
+        send=send,
+        delete_message=delete,
+        requester_id="777",
+    )
+
+    async def go():
+        assert await wizard.start() is None
+        await wizard.cancel()
+
+    run(go())
+    assert manager.claims == [("ponisha", "777", "recheck_manual_only")]
+    assert manager.session_kwargs["force_learn"] is True
+    assert session.closed
+

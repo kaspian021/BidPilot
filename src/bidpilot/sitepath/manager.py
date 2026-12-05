@@ -196,7 +196,7 @@ class SitePathManager:
         run_kwargs: dict[str, Any],
         *,
         expected_active: int | None,
-        owner_id: str
+        owner_id: str,
     ) -> SubmissionResult:
         version, playbook = candidate
         result = await self._run()(playbook, version=version, **run_kwargs)
@@ -229,7 +229,7 @@ class SitePathManager:
         llm_factory: Callable[[], Any | None],
         learn_kwargs: dict[str, Any],
         *,
-        owner_id: str
+        owner_id: str,
     ) -> SubmissionResult:
         version, playbook = active
         result = await self._run()(playbook, version=version, **run_kwargs)

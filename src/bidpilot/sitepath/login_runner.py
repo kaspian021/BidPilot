@@ -744,7 +744,6 @@ class LoginSession:
                             "گزینهٔ انتخاب این روش تغییر کرده و فهرست جدید هنوز قابل تأیید نیست.",
                         )
                     self.catalog = refreshed
-                    self.selected_method_id = ""
                     return LoginOutcome(
                         "choose_method",
                         "فهرست روش‌های ورود سایت به‌روز شد.",

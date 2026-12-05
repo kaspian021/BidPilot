@@ -432,9 +432,7 @@ class BidPipeline:
         # 1) Reject irrelevant/unsafe listing cards cheaply, but do not reject
         # a missing budget yet: Ponisha and other SPA cards often omit it even
         # though the project detail page contains the employer's actual budget.
-        skipped_plan = await self._filter_skip_plan(
-            project, report, evaluator=self.pre_enrich_filter
-        )
+        skipped_plan = await self._filter_skip_plan(project, report, evaluator=self.pre_enrich_filter)
         if skipped_plan is not None:
             return skipped_plan
 

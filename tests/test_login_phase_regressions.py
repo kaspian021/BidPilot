@@ -286,3 +286,30 @@ def test_html_form_without_explicit_method_is_blocked_as_default_get():
         assert "GET" in message
 
     run(go())
+
+
+def test_ambiguous_pre_click_selector_is_blocked_before_method_switch():
+    phase = LoginPhase(
+        pre_clicks=[".login-tab"],
+        inputs=[{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
+        submit_selector="#continue",
+    )
+    session = LoginSession(site="example", base_url="https://example.test", path=None)
+    session._page = _Page(
+        details={
+            "action": "https://example.test/login",
+            "method": "post",
+            "target": "_self",
+            "inputsSameForm": True,
+            "submitUnique": True,
+            "selectorsUnique": True,
+            "preClicksUnique": False,
+        }
+    )
+
+    async def go():
+        status, message = await session._phase_safety_check(phase)
+        assert status == "structural"
+        assert "یکتا" in message
+
+    run(go())

@@ -380,7 +380,7 @@ class LoginSession:
                     "انتخابگر فیلد یا دکمهٔ ورود یکتا نیست؛ ارسال متوقف شد و مسیر باید دوباره تحلیل شود.",
                 )
             if details.get("noForm"):
-                # JavaScript-driven login (no <form>): same-site-only routing + the no-secret-in-URL guard apply.
+                # JavaScript-driven login (no <form>): configured-site routing + the no-secret-in-URL guard apply.
                 if details.get("missing"):
                     return (
                         "structural",
@@ -415,7 +415,7 @@ class LoginSession:
                 return "unsafe_form", scheme_error
             if method in {"", "get"}:
                 # The form's native GET would place submitted values in the URL.
-                # Install a per-form guard: let same-origin JavaScript submit handlers
+                # Install a per-form guard: let page JavaScript submit handlers
                 # run, but cancel any native form navigation as a fail-safe.
                 guarded = await self._page.locator(phase.submit_selector).first.evaluate(
                     """(submit) => {
@@ -517,7 +517,7 @@ class LoginSession:
                 browser_version=browser_version,
                 locale="fa-IR",
                 javascript_enabled=True,
-                route_guard="same_origin_only",
+                route_guard="configured_site_and_subdomains",
             )
             nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
             await bs._settle_page(self._page)

@@ -43,8 +43,8 @@ from .onboarding import (
     all_questions,
     apply_answer,
     bid_percent,
-    mark_preview_ok,
     invalidate_preview_proof,
+    mark_preview_ok,
     mark_setup_complete,
     missing_steps,
     mode_questions,
@@ -3702,7 +3702,8 @@ class BotService:
                 logging.getLogger(__name__).debug("per-user preview path failed, fallback to global: %s", e)
         user_scope = None
         if chat_id is not None:
-            from .per_user import get_user, user_scope as _user_scope
+            from .per_user import get_user
+            from .per_user import user_scope as _user_scope
 
             user_scope = _user_scope
             config_name = str(get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or "")

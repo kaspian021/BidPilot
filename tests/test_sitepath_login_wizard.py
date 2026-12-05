@@ -244,6 +244,7 @@ def test_three_failures_and_captcha_fall_back_to_cookie():
     assert res2.status == "fallback" and res2.reason == "captcha" and s2.closed
     assert not any("captcha" in item.lower() or "Error" in item for item in sent2)
 
+
 def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
     sent = []
     session = FakeSession([LoginOutcome("need_input", inputs=[ID])])

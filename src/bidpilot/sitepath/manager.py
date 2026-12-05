@@ -100,53 +100,82 @@ class SitePathManager:
         llm_factory: Callable[[], Any | None],
         run_kwargs: dict[str, Any],
         learn_kwargs: dict[str, Any],
+        owner_id: str | None = None,
     ) -> SubmissionResult:
+        owner = str(owner_id or "default")
         active = self.store.active(site)
-        pending = self.store.pending_candidate(site)
+        pending = self.store.pending_candidate(site, owner_id=owner)
 
         # A candidate may be replayed for later projects, but it remains
         # private to this site's shared store until the marketplace confirms
         # a real submission. A structural pre-submit failure is safe to drop.
+        if pending is None and self.store.has_pending_candidate(site) and active is None:
+            return SubmissionResult(
+                status=SubmissionStatus.FAILED,
+                message="مسیر ارسال پیشنهاد این سایت هنوز در حال اعتبارسنجی است؛ پس از تأیید اولین ارسال برای همه فعال می‌شود. فعلاً این پروژه ارسال نشد.",
+                payload_debug={"shared_candidate_pending": True},
+            )
+
         if pending is not None:
-            # Wait for the site's one in-flight candidate validation. The first
-            # user may promote it while we wait; always re-read both records.
+            # The unverified route can only be replayed by the user who learned it.
             async with self._lock(site):
-                pending = self.store.pending_candidate(site)
+                pending = self.store.pending_candidate(site, owner_id=owner)
                 active = self.store.active(site)
                 if pending is not None:
                     return await self._try_candidate(
-                        site, pending, run_kwargs, expected_active=active[0] if active else None
+                        site, pending, run_kwargs, expected_active=active[0] if active else None,
+                        owner_id=owner,
                     )
             if active is not None:
-                return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+                return await self._play_active(
+                    site, active, run_kwargs, llm_factory, learn_kwargs, owner_id=owner
+                )
+            if self.store.has_pending_candidate(site):
+                return SubmissionResult(
+                    status=SubmissionStatus.FAILED,
+                    message="مسیر ارسال پیشنهاد این سایت هنوز در حال اعتبارسنجی است؛ پس از تأیید اولین ارسال برای همه فعال می‌شود. فعلاً این پروژه ارسال نشد.",
+                    payload_debug={"shared_candidate_pending": True},
+                )
 
         if active is not None:
-            return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+            return await self._play_active(
+                site, active, run_kwargs, llm_factory, learn_kwargs, owner_id=owner
+            )
 
         # Serialize first-time discovery per site. Another user's successful
         # first bid may have activated a route while this request was waiting.
         async with self._lock(site):
             active = self.store.active(site)
             if active is None:
-                pending = self.store.pending_candidate(site)
+                pending = self.store.pending_candidate(site, owner_id=owner)
                 if pending is not None:
-                    return await self._try_candidate(site, pending, run_kwargs, expected_active=None)
+                    return await self._try_candidate(
+                        site, pending, run_kwargs, expected_active=None, owner_id=owner
+                    )
+                if self.store.has_pending_candidate(site):
+                    return SubmissionResult(
+                        status=SubmissionStatus.FAILED,
+                        message="مسیر ارسال پیشنهاد این سایت هنوز در حال اعتبارسنجی است؛ پس از تأیید اولین ارسال برای همه فعال می‌شود. فعلاً این پروژه ارسال نشد.",
+                        payload_debug={"shared_candidate_pending": True},
+                    )
 
                 result = await legacy()
                 if not legacy_failure_is_structural(result):
                     return result
                 candidate = await self._learn_and_store_locked(
-                    site, llm_factory, learn_kwargs, origin="learned", hint=""
+                    site, llm_factory, learn_kwargs, origin="learned", hint="", owner_id=owner
                 )
                 if candidate is None:
                     return result
-                return await self._try_candidate(site, candidate, run_kwargs, expected_active=None)
+                return await self._try_candidate(
+                    site, candidate, run_kwargs, expected_active=None, owner_id=owner
+                )
 
         # Do not run an active route while holding the bootstrap lock: after
         # repeated structural failures it may need that same lock to heal.
         active = self.store.active(site)
         if active is not None:
-            return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs)
+            return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs, owner_id=owner)
         return await legacy()
 
     @staticmethod
@@ -156,13 +185,14 @@ class SitePathManager:
         return bool(debug.get("path_problem") and not debug.get("submitted_click"))
 
     async def _try_candidate(
-        self, site: str, candidate: tuple[int, Any], run_kwargs: dict[str, Any], *, expected_active: int | None
+        self, site: str, candidate: tuple[int, Any], run_kwargs: dict[str, Any], *,
+        expected_active: int | None, owner_id: str
     ) -> SubmissionResult:
         version, playbook = candidate
         result = await self._run()(playbook, version=version, **run_kwargs)
         debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
         if result.status is SubmissionStatus.SUBMITTED:
-            if self.store.activate_candidate(site, version, expected_active=expected_active):
+            if self.store.activate_candidate(site, version, expected_active=expected_active, owner_id=owner_id):
                 self.store.record(site, version, True)
                 obs.event("playbook_activated", site=site, version=version, confirmed=True)
                 log.info("[PLAYBOOK] activated site=%s version=%s after confirmed submission", site, version)
@@ -171,7 +201,7 @@ class SitePathManager:
                 # overwrite newer shared knowledge without the pending lease.
                 log.warning("[PLAYBOOK] candidate activation lost race site=%s version=%s", site, version)
         elif debug.get("path_problem") and not debug.get("submitted_click"):
-            self.store.discard_candidate(site, version)
+            self.store.discard_candidate(site, version, owner_id=owner_id)
             obs.event("playbook_candidate_discarded", site=site, version=version, reason="structural")
         else:
             # Network/auth/limit/site notices and unconfirmed post-click outcomes
@@ -181,7 +211,7 @@ class SitePathManager:
 
     async def _play_active(
         self, site: str, active: tuple[int, Any], run_kwargs: dict[str, Any],
-        llm_factory: Callable[[], Any | None], learn_kwargs: dict[str, Any]
+        llm_factory: Callable[[], Any | None], learn_kwargs: dict[str, Any], *, owner_id: str
     ) -> SubmissionResult:
         version, playbook = active
         result = await self._run()(playbook, version=version, **run_kwargs)
@@ -205,12 +235,12 @@ class SitePathManager:
             return result
         hint = f"The stored path (version {version}) stopped working: {result.message[:160]}"
         candidate = await self._learn_and_store(
-            site, llm_factory, learn_kwargs, origin="relearned", hint=hint
+            site, llm_factory, learn_kwargs, origin="relearned", hint=hint, owner_id=owner_id
         )
         if candidate is None:
             return result
         healed = await self._try_candidate(
-            site, candidate, run_kwargs, expected_active=version
+            site, candidate, run_kwargs, expected_active=version, owner_id=owner_id
         )
         if healed.status is SubmissionStatus.SUBMITTED:
             healed.payload_debug = {**(healed.payload_debug or {}), "playbook_relearned": True}
@@ -220,17 +250,21 @@ class SitePathManager:
             pass
         return healed
 
-    async def _learn_and_store(self, site, llm_factory, learn_kwargs, *, origin: str, hint: str):
+    async def _learn_and_store(self, site, llm_factory, learn_kwargs, *, origin: str, hint: str, owner_id: str):
         async with self._lock(site):
             return await self._learn_and_store_locked(
-                site, llm_factory, learn_kwargs, origin=origin, hint=hint
+                site, llm_factory, learn_kwargs, origin=origin, hint=hint, owner_id=owner_id
             )
 
-    async def _learn_and_store_locked(self, site, llm_factory, learn_kwargs, *, origin: str, hint: str):
+    async def _learn_and_store_locked(
+        self, site, llm_factory, learn_kwargs, *, origin: str, hint: str, owner_id: str
+    ):
         # Reuse an outstanding candidate instead of spending another LLM call.
-        pending = self.store.pending_candidate(site)
+        pending = self.store.pending_candidate(site, owner_id=owner_id)
         if pending is not None:
             return pending
+        if self.store.has_pending_candidate(site):
+            return None
         current = self.store.active(site)
         if origin == "learned" and current is not None:
             return None
@@ -263,6 +297,8 @@ class SitePathManager:
             wait = _LEARN_COOLDOWN_TRANSIENT if (outcome.transient or outcome.limit) else _LEARN_COOLDOWN
             self._cooldown[site] = time.monotonic() + wait
             return None
-        version = self.store.save_candidate(site, outcome.playbook)
+        version = self.store.save_candidate(site, outcome.playbook, owner_id=owner_id)
+        if version is None:
+            return None
         log.info("[PLAYBOOK] candidate stored site=%s version=%s origin=%s awaiting_real_submission", site, version, origin)
         return self.store.get_version(site, version)

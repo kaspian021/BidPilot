@@ -361,7 +361,7 @@ class PlaybookStore:
             data = self._load(site)
             if int(data.get("bid_pending_version") or -1) != int(version):
                 return False
-            if expected_active is not None and data.get("active") != expected_active:
+            if data.get("active") != expected_active:
                 return False
             if self._entry(data, version) is None:
                 return False

@@ -1406,7 +1406,7 @@ class BotService:
         from .user_sites import plan_sites
 
         state = readiness(self.store)
-        missing = missing_steps(self.store, include_recommended=False)
+        missing = missing_steps(self.store, chat_id=chat_id, include_recommended=False)
         ent = await self._entitlements(chat_id)
         sp = plan_sites(self.store, chat_id, ent)
         if not sp.any_runnable:
@@ -2053,7 +2053,7 @@ class BotService:
             return
         # fallback to legacy global readiness check for old installs
         state = readiness(self.store)
-        if not state["setup_completed"] or missing_steps(self.store, include_recommended=False):
+        if not state["setup_completed"] or missing_steps(self.store, chat_id=chat_id, include_recommended=False):
             # If per-user done but global missing, skip legacy setup and show dashboard
             if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
                 self.store, chat_id
@@ -2125,7 +2125,7 @@ class BotService:
         )
         text += f"\n\n<b>سایت‌ها</b>\n{sites}"
         text += "\n\n" + self._runner(chat_id).status_text()
-        steps = missing_steps(self.store)
+        steps = missing_steps(self.store, chat_id=chat_id)
         if steps:
             text += "\n\n<b>باقی‌مانده:</b>\n" + "\n".join(f"• {escape(s)}" for s in steps)
         text += "\n\n" + tone_summary(self.store)
@@ -4060,7 +4060,7 @@ class BotService:
         if flow.mark_complete:
             mark_setup_complete(
                 self.store,
-                complete=not missing_steps(self.store, include_recommended=False, include_credentials=False),
+                complete=not missing_steps(self.store, chat_id=chat_id, include_recommended=False, include_credentials=False),
             )
             # referral qualification happens async
             try:
@@ -4859,7 +4859,7 @@ class BotService:
             from .onboarding import missing_steps, readiness
 
             state = readiness(self.store)
-            if not state["setup_completed"] or missing_steps(self.store, include_recommended=False):
+            if not state["setup_completed"] or missing_steps(self.store, chat_id=chat_id, include_recommended=False):
                 # If per-user done but global missing, skip legacy setup and show dashboard
                 if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
                     self.store, chat_id

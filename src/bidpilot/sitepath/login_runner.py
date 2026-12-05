@@ -1,7 +1,7 @@
 """Perform a login in a real browser, one screen at a time, with values the user typed.
 
-The session keeps one Chromium open between screens (e.g. phone number -> SMS code) for at
-most ``timeout_s`` seconds. Passwords/codes are used only to fill the form: never logged,
+The session keeps one Chromium open between screens (e.g. phone number -> SMS code); each
+new input screen gets a fresh ``timeout_s`` response window. Passwords/codes are used only to fill the form: never logged,
 never stored. The result is the site's session cookie header, which the bot saves through
 its normal (encrypted, verified) credential path.
 """
@@ -51,22 +51,28 @@ def _bare(host: str) -> str:
 
 
 def same_site(url_a: str, url_b: str) -> bool:
-    """Same HTTPS origin, allowing only a leading www alias."""
+    """Same HTTPS site: the configured host and its subdomains, with www normalized."""
     try:
         a, b = urlsplit(url_a), urlsplit(url_b)
         if a.username or a.password or b.username or b.password:
             return False
         a_port = a.port or (443 if a.scheme == "https" else 80 if a.scheme == "http" else None)
         b_port = b.port or (443 if b.scheme == "https" else 80 if b.scheme == "http" else None)
-        same_host = _bare(a.hostname or "") == _bare(b.hostname or "")
+        a_host, b_host = _bare(a.hostname or ""), _bare(b.hostname or "")
+        # A marketplace may submit credentials to its own API subdomain (for example,
+        # api.ponisha.ir). Trust only the configured host and dot-delimited children;
+        # unrelated domains and lookalike suffixes remain outside the boundary.
+        same_site_host = bool(a_host and b_host) and (
+            a_host == b_host or a_host.endswith("." + b_host)
+        )
         if a.scheme == b.scheme == "https":
-            return same_host and a_port == b_port == 443
+            return same_site_host and a_port == b_port == 443
         # Plain HTTP is permitted only for an explicit loopback test server.
         loopback = {"localhost", "127.0.0.1", "::1"}
         return (
             a.scheme == b.scheme == "http"
-            and same_host
-            and _bare(a.hostname or "") in loopback
+            and a_host == b_host
+            and a_host in loopback
             and a_port == b_port
         )
     except ValueError:
@@ -111,7 +117,8 @@ class LoginSession:
         self.site, self.base_url, self.path, self.llm = site, base_url, path, llm
         self.login_url = login_url or (urljoin(base_url, path.login_path) if path else base_url)
         self.user_agent, self.hint = user_agent, hint
-        self.deadline = time.monotonic() + timeout_s
+        self.timeout_s = max(1.0, float(timeout_s))
+        self.deadline = time.monotonic() + self.timeout_s
         self.phase = 0
         self.learned_live = False
         self._pw: Any = None
@@ -703,6 +710,9 @@ class LoginSession:
 
     def _need_input(self) -> LoginOutcome:
         assert self.path is not None
+        # The clock measures how long the user has to answer this screen, not the
+        # time spent on earlier LLM analysis or previous login phases.
+        self.deadline = time.monotonic() + self.timeout_s
         phase = self.path.phases[self.phase]
         return LoginOutcome(
             "need_input", inputs=list(phase.inputs), path=self.path, user_note=self.path.user_note

@@ -123,7 +123,10 @@ class SitePathManager:
                 active = self.store.active(site)
                 if pending is not None:
                     return await self._try_candidate(
-                        site, pending, run_kwargs, expected_active=active[0] if active else None,
+                        site,
+                        pending,
+                        run_kwargs,
+                        expected_active=active[0] if active else None,
                         owner_id=owner,
                     )
             if active is not None:
@@ -175,7 +178,9 @@ class SitePathManager:
         # repeated structural failures it may need that same lock to heal.
         active = self.store.active(site)
         if active is not None:
-            return await self._play_active(site, active, run_kwargs, llm_factory, learn_kwargs, owner_id=owner)
+            return await self._play_active(
+                site, active, run_kwargs, llm_factory, learn_kwargs, owner_id=owner
+            )
         return await legacy()
 
     @staticmethod
@@ -185,14 +190,21 @@ class SitePathManager:
         return bool(debug.get("path_problem") and not debug.get("submitted_click"))
 
     async def _try_candidate(
-        self, site: str, candidate: tuple[int, Any], run_kwargs: dict[str, Any], *,
-        expected_active: int | None, owner_id: str
+        self,
+        site: str,
+        candidate: tuple[int, Any],
+        run_kwargs: dict[str, Any],
+        *,
+        expected_active: int | None,
+        owner_id: str
     ) -> SubmissionResult:
         version, playbook = candidate
         result = await self._run()(playbook, version=version, **run_kwargs)
         debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
         if result.status is SubmissionStatus.SUBMITTED:
-            if self.store.activate_candidate(site, version, expected_active=expected_active, owner_id=owner_id):
+            if self.store.activate_candidate(
+                site, version, expected_active=expected_active, owner_id=owner_id
+            ):
                 self.store.record(site, version, True)
                 obs.event("playbook_activated", site=site, version=version, confirmed=True)
                 log.info("[PLAYBOOK] activated site=%s version=%s after confirmed submission", site, version)
@@ -210,8 +222,14 @@ class SitePathManager:
         return result
 
     async def _play_active(
-        self, site: str, active: tuple[int, Any], run_kwargs: dict[str, Any],
-        llm_factory: Callable[[], Any | None], learn_kwargs: dict[str, Any], *, owner_id: str
+        self,
+        site: str,
+        active: tuple[int, Any],
+        run_kwargs: dict[str, Any],
+        llm_factory: Callable[[], Any | None],
+        learn_kwargs: dict[str, Any],
+        *,
+        owner_id: str
     ) -> SubmissionResult:
         version, playbook = active
         result = await self._run()(playbook, version=version, **run_kwargs)
@@ -250,7 +268,9 @@ class SitePathManager:
             pass
         return healed
 
-    async def _learn_and_store(self, site, llm_factory, learn_kwargs, *, origin: str, hint: str, owner_id: str):
+    async def _learn_and_store(
+        self, site, llm_factory, learn_kwargs, *, origin: str, hint: str, owner_id: str
+    ):
         async with self._lock(site):
             return await self._learn_and_store_locked(
                 site, llm_factory, learn_kwargs, origin=origin, hint=hint, owner_id=owner_id
@@ -277,9 +297,7 @@ class SitePathManager:
             self.store.mark_relearn(site)
         started = time.monotonic()
         try:
-            outcome = await self._learn()(
-                site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs
-            )
+            outcome = await self._learn()(site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs)
         except Exception as exc:  # noqa: BLE001 - learning must never break a bid
             log.warning("[PLAYBOOK] learn crashed site=%s error_type=%s", site, type(exc).__name__)
             self._cooldown[site] = time.monotonic() + _LEARN_COOLDOWN_TRANSIENT
@@ -300,5 +318,10 @@ class SitePathManager:
         version = self.store.save_candidate(site, outcome.playbook, owner_id=owner_id)
         if version is None:
             return None
-        log.info("[PLAYBOOK] candidate stored site=%s version=%s origin=%s awaiting_real_submission", site, version, origin)
+        log.info(
+            "[PLAYBOOK] candidate stored site=%s version=%s origin=%s awaiting_real_submission",
+            site,
+            version,
+            origin,
+        )
         return self.store.get_version(site, version)

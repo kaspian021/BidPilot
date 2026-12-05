@@ -17,6 +17,7 @@ its own account stored under ``credentials.<site>.*``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import re
@@ -179,6 +180,19 @@ class HtmlMarketSource(Source):
         #: the same 25 detail pages every two minutes.
         self._detail_html_cache: dict[str, tuple[float, str]] = {}
         legacy = secrets.model_dump() if hasattr(secrets, "model_dump") else {}
+        try:
+            from ..per_user import current_chat_id
+
+            chat_id = current_chat_id.get()
+        except Exception:  # noqa: BLE001 - CLI and isolated adapter use
+            chat_id = None
+        # A one-time route candidate may only be replayed by the account that
+        # learned it. Store an irreversible scoped tag, never the Telegram ID.
+        self._playbook_owner_id = (
+            hashlib.sha256(str(chat_id).encode("utf-8")).hexdigest()[:24]
+            if chat_id is not None
+            else "cli"
+        )
         self.credentials: SiteCredentials = site_credentials(
             self.name,
             legacy=legacy,
@@ -1132,6 +1146,7 @@ class HtmlMarketSource(Source):
         }
         return await get_manager(getattr(self.config, "data_dir", "data")).submit(
             site=self.name,
+            owner_id=self._playbook_owner_id,
             legacy=lambda: self._submit_bid_builtin(project, proposal, amount, delivery_days),
             llm_factory=self._playbook_llm,
             run_kwargs={

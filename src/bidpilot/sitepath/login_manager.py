@@ -183,6 +183,56 @@ class LoginPathManager:
             if (route := self.stored_method(site, method.id)) is not None
         }
 
+    def claim_method_learning(
+        self, site: str, method_id: str, *, owner_id: str, reason: str = "method_route_learning"
+    ) -> bool:
+        """Take an exclusive lease for one method without blocking other methods on the site."""
+        claimed = self._method_store(site, method_id).claim_metadata(
+            site,
+            owner_id=owner_id,
+            login_state_reason=str(reason)[:160],
+        )
+        obs.event(
+            "login_method_learning_claim",
+            logging.INFO if claimed else logging.WARNING,
+            site=site,
+            method_id=method_id,
+            claimed=claimed,
+            reason=str(reason)[:120],
+        )
+        return claimed
+
+    def release_method_learning(
+        self,
+        site: str,
+        method_id: str,
+        *,
+        owner_id: str,
+        reason: str = "method_learning_not_proven",
+        status: str | None = None,
+    ) -> None:
+        """Release this user's method lease; keep a previously active but broken route paused."""
+        store = self._method_store(site, method_id)
+        metadata = store.metadata(site)
+        if str(metadata.get("relogin_owner") or "") != str(owner_id):
+            return
+        active = store.active(site)
+        next_status = status or ("paused" if active is not None else "unlearned")
+        store.update_metadata(
+            site,
+            login_state=next_status,
+            relogin_owner="",
+            relogin_started_at="",
+            login_state_reason=str(reason)[:160],
+        )
+        obs.event(
+            "login_method_learning_released",
+            logging.INFO,
+            site=site,
+            method_id=method_id,
+            state=next_status,
+        )
+
     def record_method(
         self,
         site: str,
@@ -190,18 +240,30 @@ class LoginPathManager:
         version: int | None,
         session: LoginSession,
         outcome: LoginOutcome,
+        *,
+        owner_id: str | None = None,
     ) -> None:
         """Record outcomes against one method; successful routes are shared only after proof."""
         if not method_id:
             return
         store = self._method_store(site, method_id)
+        metadata = store.metadata(site)
+        current_owner = str(metadata.get("relogin_owner") or "")
+        if current_owner and (owner_id is None or current_owner != str(owner_id)):
+            return
         if outcome.status == "ok" and outcome.path is not None:
             if version is not None and not session.learned_live:
                 new_version = version
             else:
                 new_version = store.save_new(site, outcome.path, activate=True)
             store.record(site, new_version, True)
-            store.update_metadata(site, login_state="ready", login_state_reason="")
+            store.update_metadata(
+                site,
+                login_state="ready",
+                relogin_owner="",
+                relogin_started_at="",
+                login_state_reason="",
+            )
             obs.event(
                 "login_method_route_verified",
                 logging.INFO,
@@ -215,6 +277,8 @@ class LoginPathManager:
                 store.update_metadata(
                     site,
                     login_state="paused",
+                    relogin_owner="",
+                    relogin_started_at="",
                     login_state_reason="repeated_structural_mismatch",
                 )
             obs.event(
@@ -226,13 +290,22 @@ class LoginPathManager:
                 streak=streak,
             )
 
-    def mark_method_manual_only(self, site: str, method_id: str, *, reason: str) -> None:
-        self._method_store(site, method_id).update_metadata(
+    def mark_method_manual_only(
+        self, site: str, method_id: str, *, reason: str, owner_id: str | None = None
+    ) -> None:
+        store = self._method_store(site, method_id)
+        metadata = store.metadata(site)
+        current_owner = str(metadata.get("relogin_owner") or "")
+        if owner_id is not None and current_owner and current_owner != str(owner_id):
+            return
+        store.update_metadata(
             site,
             login_state="manual_only",
             login_state_detector=DETECTOR_VERSION,
             login_state_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             login_state_reason=str(reason)[:160],
+            relogin_owner="",
+            relogin_started_at="",
         )
 
     def state(self, site: str) -> dict[str, Any]:

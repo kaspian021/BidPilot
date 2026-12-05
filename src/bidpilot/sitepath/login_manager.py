@@ -33,8 +33,10 @@ class LoginPathManager:
 
     def _method_store(self, site: str, method_id: str) -> PlaybookStore:
         """Return an isolated version store for exactly one site/method pair."""
-        if not method_id or len(method_id) > 32 or not all(
-            char.isalnum() or char in "_-" for char in method_id
+        if (
+            not method_id
+            or len(method_id) > 32
+            or not all(char.isalnum() or char in "_-" for char in method_id)
         ):
             raise ValueError("invalid login method id")
         return PlaybookStore(
@@ -274,9 +276,7 @@ class LoginPathManager:
         owner_id: str | None = None,
     ) -> bool:
         """Record outcomes against one method; successful routes are shared only after proof."""
-        if not method_id or (
-            outcome.path is not None and outcome.path.active_method_id != method_id
-        ):
+        if not method_id or (outcome.path is not None and outcome.path.active_method_id != method_id):
             return False
         store = self._method_store(site, method_id)
         metadata = store.metadata(site)
@@ -350,8 +350,10 @@ class LoginPathManager:
         active = self.store.active(site)
         routes = self.method_routes(site) if catalog is not None else {}
         has_path = bool(active is not None or routes)
-        status = "ready" if catalog is not None else str(
-            metadata.get("login_state") or ("ready" if active else "unlearned")
+        status = (
+            "ready"
+            if catalog is not None
+            else str(metadata.get("login_state") or ("ready" if active else "unlearned"))
         )
         if catalog is None and active is None and status == "ready":
             status = "unlearned"

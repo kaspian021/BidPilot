@@ -79,6 +79,18 @@ def test_bid_candidate_is_not_active_until_explicit_activation(tmp_path):
     assert store.pending_candidate("ponisha") is None
 
 
+
+def test_candidate_owner_is_required_for_pending_and_activation(tmp_path):
+    store = PlaybookStore(tmp_path)
+    version = store.save_candidate("ponisha", parse_playbook(good()), owner_id="owner-a")
+
+    assert store.pending_candidate("ponisha", owner_id="owner-a")[0] == version
+    assert store.pending_candidate("ponisha", owner_id="owner-b") is None
+    assert not store.activate_candidate("ponisha", version, expected_active=None, owner_id="owner-b")
+    assert store.active("ponisha") is None
+    assert store.activate_candidate("ponisha", version, expected_active=None, owner_id="owner-a")
+    assert store.active("ponisha")[0] == version
+
 def test_discarding_candidate_preserves_previous_active_route(tmp_path):
     store = PlaybookStore(tmp_path)
     active = store.save_new("ponisha", parse_playbook(good()))

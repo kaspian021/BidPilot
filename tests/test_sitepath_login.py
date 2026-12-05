@@ -383,8 +383,8 @@ def test_login_form_safety_rejects_get_external_action_and_unbound_inputs():
             self.details = details
             self.first = self
 
-        async def evaluate(self, _script, _selectors):
-            return self.details
+        async def evaluate(self, _script, _selectors=None):
+            return self.details if _selectors is not None else True
 
     class Page:
         def __init__(self, details):
@@ -431,7 +431,7 @@ def test_login_form_safety_rejects_get_external_action_and_unbound_inputs():
                 "inputsSameForm": True,
             }
         )
-        assert "POST" in await session._phase_safety_error(phase)
+        assert await session._phase_safety_error(phase) == ""
 
         session._page = Page(
             {
@@ -553,10 +553,35 @@ JS_IMPLICIT_FORM = """<html><body><form method="post" onsubmit="event.preventDef
   if (r.ok) { document.cookie='sess=ok; path=/'; document.body.innerHTML='<a>خروج از حساب</a>'; } });">
 <input id="u"><input id="p" type="password"><button id="go">ورود</button></form></body></html>"""
 
+JS_DEFAULT_GET_FORM = """<html><body><form id="login-form" action="/login">
+<input id="u" name="username"><input id="p" name="password" type="password">
+<button id="go" type="submit">ادامه</button></form>
+<script>
+document.getElementById('login-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const response = await fetch('/api/login', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      username: document.getElementById('u').value,
+      password: document.getElementById('p').value
+    })
+  });
+  if (response.ok) {
+    document.cookie = 'sess=ok; path=/';
+    document.body.innerHTML = '<a>خروج از حساب</a>';
+  }
+});
+</script></body></html>"""
+
 
 def serve_js(page):
+    native_get_queries = []
+
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
+            if "?" in self.path:
+                native_get_queries.append(self.path)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -571,6 +596,7 @@ def serve_js(page):
             pass
 
     srv = HTTPServer(("127.0.0.1", 0), H)
+    srv.native_get_queries = native_get_queries
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_port}"
 
@@ -591,6 +617,30 @@ def test_javascript_logins_with_explicit_post_or_no_form_are_allowed():
             assert run(go()).status == "ok"
         finally:
             srv.shutdown()
+
+
+def test_default_get_html_form_can_use_same_origin_javascript_post_without_native_get():
+    srv, base = serve_js(JS_DEFAULT_GET_FORM)
+
+    async def go():
+        session = LoginSession(
+            site="fake",
+            base_url=base,
+            login_url=base + "/login",
+            llm=LLM(PASSWORD_ANSWER),
+        )
+        first = await session.open()
+        assert first.status == "need_input", first.message
+        result = await session.submit(["09121234567", "secret"])
+        await session.close()
+        return result
+
+    try:
+        result = run(go())
+        assert result.status == "ok"
+        assert srv.native_get_queries == []
+    finally:
+        srv.shutdown()
 
 
 def test_password_in_the_url_is_blocked_even_for_javascript_logins():

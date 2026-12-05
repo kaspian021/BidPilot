@@ -102,6 +102,28 @@ def merge_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     return merged
 
 
+class _PlaybookLLMChain:
+    """Try the configured provider chain instead of pinning playbook learning to index zero."""
+
+    def __init__(self, clients: list[tuple[str, Any]]) -> None:
+        self.clients = clients
+
+    async def complete(self, *args: Any, **kwargs: Any) -> Any:
+        last_error: Exception | None = None
+        for provider_id, client in self.clients:
+            try:
+                return await client.complete(*args, **kwargs)
+            except Exception as exc:  # provider limits/outages may permit the next configured key
+                last_error = exc
+                log.warning(
+                    "[PLAYBOOK][LLM-FALLBACK] provider=%s error_type=%s",
+                    provider_id,
+                    type(exc).__name__,
+                )
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("no playbook LLM provider is configured")
+
 class HtmlMarketSource(Source):
     """Fetch projects and post bids on any HTML marketplace."""
 
@@ -1018,17 +1040,25 @@ class HtmlMarketSource(Source):
         return "off" if mode in {"off", "false", "no", "0"} else "auto"
 
     def _playbook_llm(self) -> Any | None:
-        """A client on the *current user's* own key; None when no key/provider is available."""
+        """Create a chain on this user's configured providers; never share API keys."""
         providers = self._discovery_providers()
         if not providers:
             return None
-        try:
-            client = build_client(providers[0], self.config.llm)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("%s: playbook llm unavailable (%s)", self.name, exc)
+        clients: list[tuple[str, Any]] = []
+        for provider in providers:
+            try:
+                client = build_client(provider, self.config.llm)
+            except Exception as exc:  # noqa: BLE001 - try the next configured provider
+                log.warning(
+                    "[PLAYBOOK][LLM-INIT] source=%s provider=%s error_type=%s",
+                    self.name, provider.id, type(exc).__name__
+                )
+                continue
+            self._llm_clients.append(client)
+            clients.append((provider.id, client))
+        if not clients:
             return None
-        self._llm_clients.append(client)
-        return client
+        return clients[0][1] if len(clients) == 1 else _PlaybookLLMChain(clients)
 
     async def submit_bid(
         self,

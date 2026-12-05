@@ -228,3 +228,45 @@ def test_form_ownership_mismatch_is_structural_but_external_action_is_unsafe():
         assert "دامنه" in message
 
     run(go())
+
+
+def test_unknown_blocked_reason_is_structural_not_bad_login(monkeypatch):
+    async def blocked_unrecognized(_page, _llm, *, site=""):
+        return None, False, "blocked:unrecognized"
+
+    monkeypatch.setattr(login_runner.ll, "describe_next_phase", blocked_unrecognized)
+    session = LoginSession(
+        site="example",
+        base_url="https://example.test",
+        path=_otp_path(),
+        llm=object(),
+    )
+    session._page = object()
+
+    async def go():
+        outcome = await session._next_screen(elapsed=2.0)
+        assert outcome is not None
+        assert outcome.status == "structural"
+
+    run(go())
+
+
+def test_explicit_rejected_reason_remains_bad_login(monkeypatch):
+    async def rejected(_page, _llm, *, site=""):
+        return None, False, "blocked:rejected"
+
+    monkeypatch.setattr(login_runner.ll, "describe_next_phase", rejected)
+    session = LoginSession(
+        site="example",
+        base_url="https://example.test",
+        path=_otp_path(),
+        llm=object(),
+    )
+    session._page = object()
+
+    async def go():
+        outcome = await session._next_screen(elapsed=2.0)
+        assert outcome is not None
+        assert outcome.status == "bad_login"
+
+    run(go())

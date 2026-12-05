@@ -344,7 +344,9 @@ async def describe_login_page(
                     if path.methods:
                         valid_methods.append(path.methods[index])
                 elif not path.methods:
-                    raise ValueError(f"selector {missing!r} does not match exactly one visible control on the page")
+                    raise ValueError(
+                        f"selector {missing!r} does not match exactly one visible control on the page"
+                    )
             if path.methods:
                 if not valid_methods:
                     raise ValueError("no login method has controls that match the page")

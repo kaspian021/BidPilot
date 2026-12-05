@@ -313,7 +313,9 @@ async def describe_login_page(
                 site=site,
                 attempt=attempt,
                 methods=len(path.methods) if path.methods else 1,
-                phases=sum(len(method.phases) for method in path.methods) if path.methods else len(path.phases),
+                phases=sum(len(method.phases) for method in path.methods)
+                if path.methods
+                else len(path.phases),
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
             return out

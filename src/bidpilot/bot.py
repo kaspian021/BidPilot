@@ -515,17 +515,27 @@ class BotService:
                 if update.get("callback_query")
                 else ("document" if (update.get("message") or {}).get("document") else "message")
             )
-            txt_preview = str(
-                (update.get("message") or {}).get("text")
-                or update.get("callback_query", {}).get("data")
-                or ""
-            )[:200]
+            incoming_text = str((update.get("message") or {}).get("text") or "")
+            chat_key = str(chat_id)
+            active_flow = self._flows.get(chat_key)
+            active_question = getattr(active_flow, "current", None) if active_flow is not None else None
+            is_secret_flow = getattr(active_question, "kind", "") == "secret"
+            is_login_input = (
+                chat_key in self._login_wizards and bool(incoming_text) and not incoming_text.startswith("/")
+            )
+            is_sensitive_input = is_secret_flow or is_login_input
+            txt_preview = (
+                "<redacted-user-secret>"
+                if is_sensitive_input
+                else str(incoming_text or update.get("callback_query", {}).get("data") or "")[:200]
+            )
             self._log_event(
                 "DEBUG",
                 "update",
                 f"incoming {update_type}",
                 chat_id=str(chat_id),
                 preview=txt_preview,
+                preview_redacted=is_sensitive_input,
                 raw_type=update_type,
             )
         except Exception:
@@ -634,6 +644,17 @@ class BotService:
                     "<i>نکته: برای دعوت دوستان، از <code>/start</code> با لینک دعوت استفاده کن.</i>",
                 )
                 return
+        # Cancellation must reach the conversation owner before onboarding gates.
+        # Admin pending-input cancellation is handled above; site-add has its own state.
+        if text.split(maxsplit=1)[0].lower() == "/cancel":
+            chat_key = str(chat_id)
+            if chat_key in self._site_add_waiting:
+                self._site_add_waiting.discard(chat_key)
+                await self.send(chat_id, "افزودن سایت لغو شد.")
+                return
+            await self.handle_command(chat_key, "/cancel", "")
+            return
+
         # ── Onboarding gate: no dashboard/op before LLM+Profile verified ──
         try:
             chat_str = str(chat_id)
@@ -656,13 +677,6 @@ class BotService:
                     await self.send(
                         chat_str,
                         "⚠️ اول باید مراحل ۱ و ۲ را کامل کنی — کلید هوش مصنوعی و پروفایل.\n/llm را بزن تا کلیدت را ثبت و تأیید کنی.",
-                    )
-                    await self._enforce_onboarding(chat_str)
-                    return
-                if low.startswith("/cancel"):
-                    await self.send(
-                        chat_str,
-                        "⚠️ برای ادامه باید ابتدا مرحله‌ی ۱ و ۲ را کامل کنی. لغو انجام شد ولی دوباره از همین‌جا شروع می‌کنیم.",
                     )
                     await self._enforce_onboarding(chat_str)
                     return
@@ -866,6 +880,30 @@ class BotService:
             )
         except Exception:
             pass
+        # Cancellation has priority over onboarding and active conversations so
+        # /cancel closes the selected-site login wizard and any stale setup flow once.
+        if command.lower() == "/cancel":
+            login_cancelled = await self._cancel_login_wizard(chat_id)
+            flow_cancelled = self._flows.pop(chat_id, None) is not None
+            try:
+                self._log_event(
+                    "INFO",
+                    "conversation",
+                    "user cancelled active flow",
+                    chat_id=str(chat_id),
+                    login_wizard=login_cancelled,
+                    onboarding_flow=flow_cancelled,
+                )
+            except Exception:
+                pass
+            if login_cancelled:
+                await self.send(chat_id, "ورود لغو شد. هر وقت خواستی دوباره /market.")
+            elif flow_cancelled:
+                await self.send(chat_id, "لغو شد. هر وقت خواستی /setup یا /help.")
+            else:
+                await self.send(chat_id, "چیزی در جریان نیست. /help")
+            return
+
         # ── Gate: block all ops until LLM verified (Step 1) ──
         try:
             if is_onboarding_blocked(self.store, chat_id):
@@ -1016,13 +1054,6 @@ class BotService:
                 await self.send(chat_id, "⛔ فقط ادمین.")
                 return
             await self._handle_broadcast(chat_id, rest)
-        elif command == "/cancel":
-            if await self._cancel_login_wizard(chat_id):
-                await self.send(chat_id, "ورود لغو شد. هر وقت خواستی دوباره /market.")
-            elif self._flows.pop(chat_id, None):
-                await self.send(chat_id, "لغو شد. هر وقت خواستی /setup یا /help.")
-            else:
-                await self.send(chat_id, "چیزی در جریان نیست. /help")
         else:
             await self.send(chat_id, "این دستور را نمی‌شناسم.\n\n" + HELP_TEXT)
 
@@ -4526,7 +4557,31 @@ class BotService:
                 pass
         site = wizard.site
         if result.status == "paused":
-            # The shared login path is globally unavailable until a successful re-learn.
+            # The wizard already sent the short user-facing paused notice.
+            return
+        if result.status != "ok" and result.reason == "bad_login":
+            try:
+                from .sitepath.login_manager import get_login_manager
+
+                manager = get_login_manager()
+                state = manager.state(site)
+                if state.get("login_state") == "relearning" and str(state.get("relogin_owner") or "") == str(
+                    chat_id
+                ):
+                    # Release the atomic learning lease but keep the pending path for a retry.
+                    manager.mark_paused(
+                        site,
+                        reason="bad_login_attempts_exhausted",
+                        owner_id=chat_id,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "could not release login-learning lease site=%s error_type=%s", site, type(exc).__name__
+                )
+            await self.send(
+                chat_id,
+                "❌ سایت اطلاعات ورود را نپذیرفت. مشخصات حساب را بررسی کن و بعداً دوباره /market را اجرا کن.",
+            )
             return
         if result.status != "ok":
             try:
@@ -4544,12 +4599,9 @@ class BotService:
                     manager.mark_paused(site, reason=f"login_not_proven:{result.status}", owner_id=chat_id)
                 state = manager.state(site)
                 if state.get("login_state") not in {"ready", "manual_only"}:
-                    await self.send(
-                        chat_id,
-                        f"⏸ مسیر ورود «{escape(site_label(site))}» هنوز با ورود موفق تأیید نشده است؛ "
-                        "سایت برای همه غیرفعال می‌ماند. اطلاعات ورود یا کوکی دستی، جایگزین تأیید مسیر نیست. "
-                        "برای ادامه بعداً /market را بزن.",
-                    )
+                    from .sitepath.login_wizard import _user_facing_failure
+
+                    await self.send(chat_id, "⏸ " + _user_facing_failure(result.reason or "failed"))
                     return
             except Exception:  # noqa: BLE001
                 await self.send(chat_id, "⏸ وضعیت مسیر ورود قابل تأیید نیست؛ سایت برای امنیت متوقف می‌ماند.")
@@ -4567,8 +4619,8 @@ class BotService:
         set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
         await self.send(
             chat_id,
-            f"⚠️ ورود هوشمند «{escape(site_label(site))}» کامل نشد. "
-            "در صورت وجود کپچا یا ورود خارج از دامنه، می‌توانی نشست همین سایت را به‌صورت دستی متصل کنی.",
+            f"⚠️ ورود خودکار «{escape(site_label(site))}» در دسترس نیست. "
+            "پس از ورود مستقیم به همین سایت، نشست شخصی را می‌توانی از این مرحله متصل کنی.",
         )
         await self._start_flow(
             chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)

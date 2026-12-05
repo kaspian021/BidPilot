@@ -8,6 +8,7 @@ import pytest
 
 pytest.importorskip("playwright")
 
+from bidpilot.sitepath.login_learner import snapshot
 from bidpilot.sitepath.login_runner import LoginSession
 from bidpilot.sitepath.login_schema import parse_login_path
 from bidpilot.sitepath.schema import PlaybookError
@@ -214,6 +215,42 @@ def test_schema_rejects_unsafe_and_incomplete():
         with pytest.raises(PlaybookError):
             parse_login_path(bad, site="s")
     assert parse_login_path(base, site="s").method == "password"
+
+
+def test_dom_snapshot_script_runs_in_real_browser_and_never_reads_input_values():
+    srv, base = serve("password")
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [
+                        {"kind": "identifier", "label": "نام کاربری", "selector": "#u"},
+                        {"kind": "password", "label": "رمز عبور", "selector": "#p"},
+                    ],
+                    "submit_selector": "#go",
+                }
+            ],
+        },
+        site="fake",
+    )
+
+    async def go():
+        session = LoginSession(site="fake", base_url=base, path=path)
+        opened = await session.open()
+        assert opened.status == "need_input", opened.message
+        page_snapshot = await snapshot(session._page, site="fake")
+        await session.close()
+        assert '"s":"#u"' in page_snapshot
+        assert '"s":"#p"' in page_snapshot
+        assert '"s":"#go"' in page_snapshot
+        assert "09121234567" not in page_snapshot
+        assert "secret" not in page_snapshot
+
+    try:
+        run(go())
+    finally:
+        srv.shutdown()
 
 
 def test_learn_password_login_then_reuse_without_llm():

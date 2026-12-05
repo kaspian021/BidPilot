@@ -122,6 +122,132 @@ class LoginSession:
         self._secrets: list[str] = []
         self._secret_in_url = False
 
+    @staticmethod
+    def _url_location(url: str) -> tuple[str, str]:
+        """Return only a redacted host/path; never include query, fragment or path tokens."""
+        try:
+            parsed = urlsplit(str(url or ""))
+            path = scrub_sensitive(parsed.path or "/")
+            path = re.sub(r"/[A-Za-z0-9._~-]{32,}(?=/|$)", "/<redacted>", path)
+            return parsed.hostname or "", path
+        except ValueError:
+            return "", ""
+
+    def _attach_browser_diagnostics(self) -> None:
+        """Attach metadata-only Playwright listeners; never log console text, headers or bodies."""
+        if self._page is None:
+            return
+
+        def on_console(message: Any) -> None:
+            try:
+                kind = str(getattr(message, "type", "") or "")
+                if kind not in {"error", "warning"}:
+                    return
+                location = getattr(message, "location", {}) or {}
+                host, path = self._url_location(location.get("url", ""))
+                obs.event(
+                    "login_browser_console",
+                    logging.WARNING if kind == "error" else logging.INFO,
+                    site=self.site,
+                    console_type=kind,
+                    host=host,
+                    path=path,
+                    line=int(location.get("lineNumber") or 0),
+                    column=int(location.get("columnNumber") or 0),
+                )
+            except Exception:  # noqa: BLE001 - diagnostics must never affect login
+                pass
+
+        def on_page_error(error: Exception) -> None:
+            try:
+                host, path = self._url_location(str(getattr(self._page, "url", "") or ""))
+                obs.event(
+                    "login_browser_page_error",
+                    logging.WARNING,
+                    site=self.site,
+                    error_type=type(error).__name__,
+                    host=host,
+                    path=path,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        def on_request_failed(request: Any) -> None:
+            try:
+                resource_type = str(getattr(request, "resource_type", "") or "")
+                if resource_type not in {"document", "script", "stylesheet", "xhr", "fetch"}:
+                    return
+                request_url = str(getattr(request, "url", "") or "")
+                host, path = self._url_location(request_url)
+                is_same_site = same_site(request_url, self.base_url)
+                parsed = urlsplit(request_url)
+                external_auth_candidate = bool(
+                    re.search(
+                        r"(?:^|[.-])(?:accounts?|identity|auth|sso|login)(?:[.-]|$)",
+                        parsed.hostname or "",
+                        re.IGNORECASE,
+                    )
+                    or re.search(
+                        r"/(?:auth|oauth2?|sso|login|log-in|signin|sign-in|token|session|identity|verify|verification|otp)(?:/|$)",
+                        parsed.path,
+                        re.IGNORECASE,
+                    )
+                )
+                obs.event(
+                    "login_browser_request_failed",
+                    logging.WARNING,
+                    site=self.site,
+                    host=host,
+                    path=path,
+                    method=str(getattr(request, "method", "") or ""),
+                    resource_type=resource_type,
+                    same_site=is_same_site,
+                    external_auth_candidate=external_auth_candidate,
+                    monitor_external_auth=self._monitor_external_auth,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        def on_response(response: Any) -> None:
+            try:
+                status = int(getattr(response, "status", 0) or 0)
+                if status < 400:
+                    return
+                request = getattr(response, "request", None)
+                resource_type = str(getattr(request, "resource_type", "") or "")
+                if resource_type not in {"document", "script", "xhr", "fetch"}:
+                    return
+                response_url = str(getattr(response, "url", "") or "")
+                if not same_site(response_url, self.base_url) and not self._monitor_external_auth:
+                    return
+                host, path = self._url_location(response_url)
+                obs.event(
+                    "login_browser_http_error",
+                    logging.WARNING,
+                    site=self.site,
+                    status=status,
+                    host=host,
+                    path=path,
+                    method=str(getattr(request, "method", "") or ""),
+                    resource_type=resource_type,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            self._page.on("console", on_console)
+            self._page.on("pageerror", on_page_error)
+            self._page.on("requestfailed", on_request_failed)
+            self._page.on("response", on_response)
+            obs.event("login_browser_diagnostics_attached", logging.INFO, site=self.site)
+        except Exception as exc:  # noqa: BLE001
+            obs.event(
+                "login_browser_diagnostics_attach_failed",
+                logging.WARNING,
+                site=self.site,
+                error_type=type(exc).__name__,
+            )
+
     def _leaks_secret(self, url: str) -> bool:
         if not self._secrets:
             return False
@@ -335,8 +461,31 @@ class LoginSession:
             await context.route("**/*", self._guard_external_request)
             self._page = await context.new_page()
             self._page.set_default_timeout(12_000)
+            self._attach_browser_diagnostics()
+            browser_version = str(getattr(self._browser, "version", "") or "")
+            obs.event(
+                "login_browser_started",
+                logging.INFO,
+                site=self.site,
+                browser_version=browser_version,
+                locale="fa-IR",
+                javascript_enabled=True,
+                route_guard="same_origin_only",
+            )
             nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
             await bs._settle_page(self._page)
+            document_facts = await ll._page_facts(self._page)
+            try:
+                frame_count = len(self._page.frames)
+            except Exception:
+                frame_count = 0
+            obs.event(
+                "login_browser_document_ready",
+                logging.INFO,
+                site=self.site,
+                frame_count=frame_count,
+                **document_facts,
+            )
             current = urlsplit(str(self._page.url))
             obs.event(
                 "login_navigation_completed",

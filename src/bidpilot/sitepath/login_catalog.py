@@ -10,8 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .schema import _SECRET_LIKE, _TEXT_OK, PlaybookError, check_selector
 
-
-_ID = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _LABEL = re.compile(r"^[^\x00-\x1f<>{}`\\]{2,70}$")
 
 

@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..jsonparse import parse_json_object
 from .. import obs
+from ..jsonparse import parse_json_object
 from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
 from .login_schema import LoginPath, LoginPhase, parse_login_path

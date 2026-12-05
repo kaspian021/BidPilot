@@ -87,11 +87,14 @@ class LoginWizard:
             return await self._finish(WizardResult("paused", reason="relearning_by_other"))
         current_state = state.get("login_state")
         pending = self.manager.pending(self.site) if hasattr(self.manager, "pending") else None
-        # Reuse a provisional path after bad credentials/cancellation; only re-run
-        # the AI analysis when no validated draft exists.
-        force_learn = current_state in {"paused", "relearning", "unlearned"} and pending is None
-        if current_state in {"paused", "unlearned"} and hasattr(self.manager, "mark_relearning"):
-            reason = "initial_login_learning" if current_state == "unlearned" else "retry_after_pause"
+        # Reuse a provisional path after bad credentials/cancellation; re-run live
+        # discovery for manual-only verdicts so stale/false positives can be corrected.
+        force_learn = current_state in {"paused", "relearning", "unlearned", "manual_only"} and pending is None
+        if current_state in {"paused", "unlearned", "manual_only"} and hasattr(self.manager, "mark_relearning"):
+            reason = {
+                "unlearned": "initial_login_learning",
+                "manual_only": "recheck_manual_only",
+            }.get(current_state, "retry_after_pause")
             claimed = self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason=reason)
             if claimed is False:
                 await self.send(

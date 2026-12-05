@@ -233,7 +233,13 @@ async def test_new_shared_method_route_waits_for_site_adapter_confirmation(tmp_p
     from bidpilot import credentials as credentials_module
     from bidpilot.sitepath.login_catalog import LoginMethodCatalog, LoginMethodSummary
     from bidpilot.sitepath.login_manager import LoginPathManager
-    from bidpilot.sitepath.login_schema import LoginInput, LoginMethodOption, LoginPath, LoginPhase, parse_login_path
+    from bidpilot.sitepath.login_schema import (
+        LoginInput,
+        LoginMethodOption,
+        LoginPath,
+        LoginPhase,
+        parse_login_path,
+    )
     from bidpilot.sitepath.store import PlaybookStore
 
     service, _api, _store = make_service(tmp_path, monkeypatch)
@@ -295,7 +301,13 @@ async def test_failed_site_adapter_check_discards_new_method_route(tmp_path, mon
     from bidpilot import credentials as credentials_module
     from bidpilot.sitepath.login_catalog import LoginMethodCatalog, LoginMethodSummary
     from bidpilot.sitepath.login_manager import LoginPathManager
-    from bidpilot.sitepath.login_schema import LoginInput, LoginMethodOption, LoginPath, LoginPhase, parse_login_path
+    from bidpilot.sitepath.login_schema import (
+        LoginInput,
+        LoginMethodOption,
+        LoginPath,
+        LoginPhase,
+        parse_login_path,
+    )
     from bidpilot.sitepath.store import PlaybookStore
 
     service, _api, _store = make_service(tmp_path, monkeypatch)

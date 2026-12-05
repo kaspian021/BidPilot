@@ -23,6 +23,27 @@ MAX_BAD_ATTEMPTS = 3
 Send = Callable[[str], Awaitable[Any]]
 
 
+def _user_facing_failure(status: str) -> str:
+    """Return a short action-oriented Telegram message without internal diagnostics."""
+    return {
+        "captcha": (
+            "برای ورود به این سایت تأیید انسانی لازم است. پس از ورود مستقیم به سایت، "
+            "نشست شخصی را از /market متصل کن."
+        ),
+        "external_auth": (
+            "ورود خودکار این سایت به سرویس هویت بیرونی وابسته است. پس از ورود در خود سایت، "
+            "نشست شخصی را از /market متصل کن."
+        ),
+        "unsafe_form": (
+            "به‌دلیل محدودیت امنیتی، ربات هیچ اطلاعاتی ارسال نکرد. پس از ورود دستی، "
+            "نشست شخصی را از /market متصل کن."
+        ),
+        "structural": "صفحهٔ ورود تغییر کرده و ورود خودکار فعلاً متوقف شده است. بعداً دوباره /market را اجرا کن.",
+        "transient": "بررسی ورود موقتاً کامل نشد. کمی بعد دوباره از /market تلاش کن.",
+        "failed": "ورود خودکار برای این سایت فعلاً آماده نیست. بعداً دوباره /market را اجرا کن.",
+    }.get(status, "ورود خودکار انجام نشد. بعداً دوباره /market را اجرا کن.")
+
+
 @dataclass
 class WizardResult:
     #: ok | fallback | cancelled
@@ -189,6 +210,22 @@ class LoginWizard:
 
     async def _finish(self, result: WizardResult) -> WizardResult:
         self.finished = True
+        try:
+            from .. import obs
+
+            obs.event(
+                "login_wizard_finished",
+                logging.INFO if result.status == "ok" else logging.WARNING,
+                site=self.site,
+                result_status=result.status,
+                reason_code=result.reason if result.reason in {
+                    "ok", "cancelled", "bad_login", "captcha", "external_auth",
+                    "unsafe_form", "structural", "transient", "failed", "snapshot_empty",
+                } else "",
+                phase=self.session.phase if self.session is not None else -1,
+            )
+        except Exception:  # noqa: BLE001
+            pass
         if self.session is not None:
             await self.session.close()
         return result
@@ -196,6 +233,21 @@ class LoginWizard:
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
         self.manager.record(self.site, self.version, self.session, outcome, owner_id=self.requester_id)
+        try:
+            from .. import obs
+
+            obs.event(
+                "login_wizard_outcome",
+                logging.INFO if outcome.status in {"need_input", "choose_method", "ok"} else logging.WARNING,
+                site=self.site,
+                status=outcome.status,
+                phase=self.session.phase,
+                input_count=len(outcome.inputs),
+                has_path=outcome.path is not None,
+                has_cookie=bool(outcome.cookie_header),
+            )
+        except Exception:  # noqa: BLE001
+            pass
         if outcome.status in {"need_input", "choose_method"} and outcome.path is not None:
             state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
             if state.get("login_state") == "relearning" and hasattr(self.manager, "save_pending"):
@@ -206,9 +258,20 @@ class LoginWizard:
                 except Exception as exc:  # noqa: BLE001 - a route must never be shared outside its owner
                     if hasattr(self.manager, "mark_paused"):
                         self.manager.mark_paused(self.site, reason="pending_path_save_failed")
+                    try:
+                        from .. import obs
+
+                        obs.event(
+                            "login_pending_path_save_failed",
+                            logging.ERROR,
+                            site=self.site,
+                            error_type=type(exc).__name__,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                     await self.send(
-                        "⏸ مسیر ورود به‌صورت امن ذخیره نشد؛ سایت فعال نمی‌شود. "
-                        f"جزئیات داخلی: {type(exc).__name__}"
+                        "⏸ اتصال ورود ذخیره نشد و سایت برای امنیت متوقف می‌ماند. "
+                        "بعداً دوباره از /market تلاش کن."
                     )
                     return await self._finish(WizardResult("paused", reason="pending_save_failed"))
         if outcome.status == "structural" and outcome.path is not None:
@@ -225,8 +288,8 @@ class LoginWizard:
                     )
                     return await self._finish(WizardResult("paused", reason="relearning_claimed"))
             await self.send(
-                f"⏳ ساختار صفحهٔ ورود «{escape(self.label)}» با مسیر ذخیره‌شده هماهنگ نیست. "
-                "فعلاً سایت برای همه متوقف شد؛ همین حالا مسیر جدید را تحلیل می‌کنم و پس از ورود موفق دوباره فعال می‌شود."
+                f"⏳ ورود خودکار «{escape(self.label)}» نیاز به به‌روزرسانی دارد. "
+                "فعلاً استفاده از این سایت متوقف است؛ دوباره مسیر ورود را بررسی می‌کنم."
             )
             if self.session is not None:
                 await self.session.close()
@@ -250,9 +313,8 @@ class LoginWizard:
                         owner_id=self.requester_id,
                     )
                 await self.send(
-                    "🔐 فرم ورود با محدودیت امنیتی روبه‌رو است (کپچا، ورود بیرونی یا مقصد فرم ناامن). "
-                    "این محدودیت را دور نمی‌زنیم و رمز را به مقصد دیگری نمی‌فرستیم؛ "
-                    "ورود خودکار برای همه متوقف شد و فقط اتصال نشست شخصی پس از ورود دستی مجاز است."
+                    "🔐 ورود خودکار برای این سایت در دسترس نیست. پس از ورود مستقیم به سایت، "
+                    "می‌توانی نشست شخصی همان سایت را از /market متصل کنی."
                 )
                 return await self._finish(WizardResult("fallback", reason=fresh.status))
             if hasattr(self.manager, "mark_paused"):
@@ -262,9 +324,8 @@ class LoginWizard:
                     owner_id=self.requester_id,
                 )
             await self.send(
-                f"❌ تحلیل دوبارهٔ مسیر ورود «{escape(self.label)}» کامل نشد. "
-                "سایت برای همه غیرفعال می‌ماند تا مسیر جدید با ورود موفق تأیید شود. "
-                "کپچا یا خطای شبکه به‌معنی اشتباه بودن رمز نیست."
+                f"⏸ اتصال خودکار «{escape(self.label)}» هنوز آماده نیست. "
+                "این سایت موقتاً متوقف می‌ماند؛ کمی بعد دوباره از /market تلاش کن."
             )
             return await self._finish(WizardResult("paused", reason=fresh.status))
         if outcome.status == "choose_method":
@@ -314,11 +375,11 @@ class LoginWizard:
             self.bad_attempts += 1
             if self.bad_attempts >= MAX_BAD_ATTEMPTS:
                 await self.send(
-                    "❌ چند بار پشت‌سرهم ورود قبول نشد؛ مطمئن شو اطلاعات حساب درست است و بعداً دوباره امتحان کن."
+                    "❌ سایت اطلاعات ورود را نپذیرفت. تعداد تلاش‌ها به حد مجاز رسید؛ "
+                    "اطلاعات حساب را بررسی کن و بعداً دوباره تلاش کن."
                 )
                 return await self._finish(WizardResult("fallback", reason="bad_login"))
-            note = f"«{escape(outcome.message)}»" if outcome.message else ""
-            await self.send(f"❌ سایت ورود را قبول نکرد {note}\nیک بار دیگر امتحان کنیم.")
+            await self.send("❌ سایت اطلاعات ورود را نپذیرفت. اطلاعات را بررسی کن و دوباره بفرست.")
             self.inputs, self.values = outcome.inputs or self.inputs, []
             await self._ask_next()
             return None
@@ -327,21 +388,27 @@ class LoginWizard:
                 from .. import obs
 
                 obs.event(
-                    "login_blocked", site=self.site, status=outcome.status, detail=str(outcome.message)[:240]
+                    "login_blocked",
+                    logging.WARNING,
+                    site=self.site,
+                    status=outcome.status,
+                    reason_category=outcome.status,
                 )
             except Exception:  # noqa: BLE001
                 pass
-        reasons = {
-            "captcha": "این سایت کپچا دارد؛ ربات آن را دور نمی‌زند.",
-            "external_auth": f"ورود به دامنه یا سرویس بیرونی وابسته است: {escape(outcome.message)}",
-            "unsafe_form": f"فرم ورود از نظر امنیتی تأیید نشد: {escape(outcome.message)}",
-            "structural": "ساختار صفحهٔ ورود تغییر کرده و مسیر دوباره بررسی می‌شود.",
-            "transient": f"الان به صفحهٔ ورود دسترسی نداشتم ({escape(outcome.message)}).",
-        }
-        await self.send(
-            "⚠️ "
-            + reasons.get(outcome.status, f"ورود خودکار نشد: {escape(outcome.message)}")
-            + "\nاگر ورود به کپچا یا سرویس بیرونی وابسته است، پس از ورود دستی فقط نشست همین سایت را متصل کن؛ "
-            "این کار مسیر خودکار ورود را تأیید نمی‌کند."
-        )
+        try:
+            from .. import obs
+
+            obs.event(
+                "login_wizard_user_notice",
+                logging.INFO,
+                site=self.site,
+                status=outcome.status,
+                notice_code=outcome.status if outcome.status in {
+                    "captcha", "external_auth", "unsafe_form", "structural", "transient", "failed",
+                } else "generic",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await self.send("⚠️ " + _user_facing_failure(outcome.status))
         return await self._finish(WizardResult("fallback", reason=outcome.status))

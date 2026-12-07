@@ -460,7 +460,20 @@ class HtmlMarketSource(Source):
         if not html:
             return False, "صفحه‌ی بررسی باز نشد: " + "؛ ".join(errors[:2])
 
-        lowered = (html or "").casefold()
+        marker_soup = BeautifulSoup(html or "", "lxml")
+        for element in marker_soup(["script", "style", "noscript", "template"]):
+            element.decompose()
+        hidden_selectors = (
+            "[hidden]",
+            '[aria-hidden="true"]',
+            '[style*="display:none"]',
+            '[style*="display: none"]',
+            '[style*="visibility:hidden"]',
+            '[style*="visibility: hidden"]',
+        )
+        for element in marker_soup.select(", ".join(hidden_selectors)):
+            element.decompose()
+        lowered = " ".join(marker_soup.get_text(" ", strip=True).casefold().split())
         logged_in = [str(m).casefold() for m in (auth.get("logged_in_markers") or []) if m]
         login_only = [str(m).casefold() for m in (auth.get("login_markers") or []) if m]
         has_logged_in_marker = bool(logged_in and any(marker in lowered for marker in logged_in))

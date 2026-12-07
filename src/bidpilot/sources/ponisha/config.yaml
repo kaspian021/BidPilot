@@ -210,6 +210,9 @@ auth:
   check_path: "/dashboard"
   logged_in_markers: ['خروج', 'داشبورد', 'پروفایل من', 'پنل کاربری', 'حساب کاربری']
   login_markers: ['ورود به حساب', 'فراموشی رمز', 'بازیابی رمز']
+  # A public HTTP 200 on /dashboard or /search/projects is not proof of login.
+  # Only accept a session when one of the explicit account markers above appears.
+  require_auth_markers: true
 
   login_path: "/login"
   submit_path: "/login"

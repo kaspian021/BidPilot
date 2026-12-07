@@ -1059,7 +1059,8 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             "مشاهده‌ی پروژه",
         )
     }
-    for heading in soup.find_all(["h1", "h2"]):
+    primary_headings = soup.find_all("h1") or soup.find_all("h2")
+    for heading in primary_headings:
         candidate = clean_text(heading.get_text(" ", strip=True))
         normalized = _normalized_marker(candidate)
         if len(candidate) < 8 or len(candidate) > 180 or normalized in generic_headings:

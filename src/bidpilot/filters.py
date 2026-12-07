@@ -187,9 +187,7 @@ class ProjectFilter:
         # description, skills or category to this URL. Do not use any of those
         # page-wide fields for early exclusion; the site-specific detail parser
         # will replace them before the unchanged final filter runs.
-        untrusted_ai_page = (
-            raw.get("discovered_by") == "ai" and raw.get("description_source") == "page_text"
-        )
+        untrusted_ai_page = raw.get("discovered_by") == "ai" and raw.get("description_source") == "page_text"
         title = project.title
         description = project.description
         skills = project.skills

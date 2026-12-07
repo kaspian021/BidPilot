@@ -86,7 +86,7 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
     source.client = client
     source._login_route_gate = lambda: (True, "")
 
-    ok, detail = await source.verify_session()
+    ok, detail = await HtmlMarketSource.verify_session(source)
 
     assert ok is False
     assert "نشانه‌ی مشخص ورود" in detail

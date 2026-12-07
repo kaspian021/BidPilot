@@ -175,8 +175,10 @@ def test_listing_filter_defers_only_untrusted_ai_page_text_exclusions():
     project = Project(
         source="ponisha",
         external_id="ai-page-text",
-        title="ساخت API با FastAPI",
+        title="هک اکانت در پروژه پیشنهادی کناری",
         description="شرح کل صفحه شامل محتوای یک پروژه کناری درباره هک است.",
+        skills=["هک"],
+        category="هک",
         raw={"discovered_by": "ai", "description_source": "page_text"},
     )
 

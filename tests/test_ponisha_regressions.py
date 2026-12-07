@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from bidpilot.credentials import SiteCredentials
+from bidpilot.models import Project
+from bidpilot.sources.html_market import HtmlMarketSource
+from bidpilot.sources.html_parser import enrich_from_detail
+from bidpilot.sources.ponisha.adapter import load_default_settings
+
+
+def test_ponisha_detail_scope_replaces_ai_title_and_contaminated_description():
+    html = """
+    <html><body>
+      <main>
+        <span>باز</span>
+        <h1>سیستم ترجمه فارسی به انگلیسی با API هوش مصنوعی</h1>
+        <p>زمان باقی‌مانده برای ارسال پیشنهاد</p>
+        <div class="description">
+          یک سیستم برای ترجمه متن از فارسی به انگلیسی با استفاده از API هوش مصنوعی می‌خواهم.
+          انتخاب سرویس و مدل مناسب بر عهده مجری است.
+        </div>
+        <h3>مهارت‌های مورد نیاز</h3>
+        <span>هوش مصنوعی (AI)</span>
+      </main>
+      <aside>
+        <h2>تولید دو ویدئوی تبلیغاتی 30 ثانیه‌ای با هوش مصنوعی</h2>
+        <a href="/project/765111/video">پروژه مرتبط</a>
+        <a href="/project/765112/video">پروژه مرتبط دیگر</a>
+        <p>این پروژه درباره هک و موضوعات نامرتبط است.</p>
+      </aside>
+    </body></html>
+    """
+    wrong_page_description = "شرح پروژه‌ی دیگر که شامل واژه‌ی هک است. " * 80
+    project = Project(
+        source="ponisha",
+        external_id="765499",
+        title="تولید دو ویدئوی تبلیغاتی 30 ثانیه‌ای با هوش مصنوعی",
+        url="https://ponisha.ir/project/765499/system",
+        description=wrong_page_description,
+        raw={"discovered_by": "ai", "description_source": "page_text"},
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "detail_fields": {"description": [".description"], "budget": [], "skills": []},
+        "description_fallback": {
+            "start_markers": ["زمان باقی‌مانده برای ارسال پیشنهاد"],
+            "end_markers": ["مهارت‌های مورد نیاز"],
+        },
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.title == "سیستم ترجمه فارسی به انگلیسی با API هوش مصنوعی"
+    assert "ترجمه متن از فارسی به انگلیسی" in enriched.description
+    assert "هک" not in enriched.description
+    assert "تولید دو ویدئوی تبلیغاتی" not in enriched.description
+    assert enriched.raw["detail_page_text_chars"] > len(enriched.description)
+
+
+@pytest.mark.asyncio
+async def test_ponisha_public_http_200_without_account_markers_is_not_login():
+    settings = load_default_settings()
+    auth = dict(settings["auth"])
+    assert auth["require_auth_markers"] is True
+
+    source = object.__new__(HtmlMarketSource)
+    source.name = "ponisha"
+    source.settings = {"auth": auth}
+    source.credentials = SiteCredentials(site="ponisha", method="cookie", cookie="session=stale")
+
+    class Client:
+        async def get(self, path):
+            return SimpleNamespace(
+                status_code=200,
+                url=f"https://ponisha.ir{path}",
+                text="<html><body><main>فهرست عمومی پروژه‌ها</main></body></html>",
+            )
+
+    async def client():
+        return Client()
+
+    source.client = client
+    source._login_route_gate = lambda: (True, "")
+
+    ok, detail = await source.verify_session()
+
+    assert ok is False
+    assert "نشانه‌ی مشخص ورود" in detail

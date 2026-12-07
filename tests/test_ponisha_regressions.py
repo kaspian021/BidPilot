@@ -135,6 +135,44 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
     assert "صفحه‌ی ورود" in detail
 
 
+@pytest.mark.asyncio
+async def test_missing_ponisha_detail_response_discards_untrusted_listing_fields():
+    source = object.__new__(HtmlMarketSource)
+    source.settings = {
+        "list": {"detail_mode": "on_demand"},
+        "detail": {"require_project_scope_for_details": True},
+    }
+    source._prune_detail_cache = lambda: None
+
+    async def missing_detail(project, settings):
+        return project
+
+    source._enrich_one = missing_detail
+    project = Project(
+        source="ponisha",
+        external_id="missing-detail",
+        title="ساخت API با FastAPI",
+        description="شرح کل صفحه شامل هک و پروژه‌های پیشنهادی کناری است.",
+        budget=Budget(min=10_000_000),
+        skills=["هک", "FastAPI"],
+        category="دسته نامعتبر",
+        employer="کارفرمای کناری",
+        employer_deadline="۲ روز",
+        raw={"discovered_by": "ai", "description_source": "page_text"},
+    )
+
+    enriched = await HtmlMarketSource.enrich_project(source, project)
+
+    assert enriched.description == ""
+    assert enriched.budget is None
+    assert enriched.skills == []
+    assert enriched.category is None
+    assert enriched.employer is None
+    assert enriched.employer_deadline == ""
+    assert enriched.raw["detail_scope_required"] is True
+    assert enriched.raw["detail_scope_found"] is False
+
+
 def test_other_marketplaces_keep_the_legacy_page_description_fallback():
     html = """
     <html><body><main>

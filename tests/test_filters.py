@@ -127,7 +127,6 @@ def test_budget_range_and_excluded_words_still_work():
     assert flt.evaluate(make_project("ساخت اپ با Flutter", budget=Budget(min=2_000_000))).allowed
 
 
-
 def test_pre_enrichment_filter_defers_detail_rules_but_keeps_exclusions():
     from bidpilot.filters import without_detail_constraints
 

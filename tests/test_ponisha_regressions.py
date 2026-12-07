@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from bidpilot.credentials import SiteCredentials
-from bidpilot.models import Project
+from bidpilot.models import Budget, Project
 from bidpilot.sources.html_market import HtmlMarketSource
 from bidpilot.sources.html_parser import enrich_from_detail
 from bidpilot.sources.ponisha.adapter import load_default_settings
@@ -61,6 +61,8 @@ def test_ponisha_detail_scope_replaces_ai_title_and_contaminated_description():
     assert "هک" not in enriched.description
     assert "تولید دو ویدئوی تبلیغاتی" not in enriched.description
     assert enriched.raw["detail_page_text_chars"] > len(enriched.description)
+    assert enriched.raw["detail_scope_required"] is True
+    assert enriched.raw["detail_scope_found"] is True
 
 
 @pytest.mark.asyncio
@@ -173,6 +175,13 @@ def test_ponisha_does_not_import_unscoped_related_project_details():
         source="ponisha",
         external_id="77",
         title="پروژه اصلی که عنوانش در این صفحه نیست",
+        description="شرح آلوده از کل صفحه که شامل هک و پروژه‌های کناری است.",
+        budget=Budget(min=50_000_000, max=60_000_000),
+        skills=["هک", "React"],
+        category="پروژه کناری",
+        employer="کارفرمای کناری",
+        employer_deadline="۲ روز",
+        raw={"discovered_by": "ai", "description_source": "page_text"},
     )
     settings = {
         "require_project_scope_for_budget": True,
@@ -195,3 +204,8 @@ def test_ponisha_does_not_import_unscoped_related_project_details():
     assert enriched.description == ""
     assert enriched.skills == []
     assert enriched.budget is None
+    assert enriched.category is None
+    assert enriched.employer is None
+    assert enriched.employer_deadline == ""
+    assert enriched.raw["detail_scope_required"] is True
+    assert enriched.raw["detail_scope_found"] is False

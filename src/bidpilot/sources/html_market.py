@@ -466,10 +466,12 @@ class HtmlMarketSource(Source):
         has_logged_in_marker = bool(logged_in and any(marker in lowered for marker in logged_in))
         has_login_marker = bool(login_only and any(marker in lowered for marker in login_only))
 
-        if has_logged_in_marker:
-            return True, "وارد حساب کاربری شدیم ✅"
+        # A login-page marker takes precedence when a response contains both
+        # (for example, a public page with cached or hidden account-menu markup).
         if has_login_marker:
             return False, "سایت صفحه‌ی ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن."
+        if has_logged_in_marker:
+            return True, "وارد حساب کاربری شدیم ✅"
         if _looks_like_login_page(html, auth):
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
         if auth.get("require_auth_markers"):

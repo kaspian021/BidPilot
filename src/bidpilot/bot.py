@@ -3634,7 +3634,7 @@ class BotService:
                         for project in projects:
                             if proposals >= limit:
                                 break
-                            decision = pre_filter_preview.evaluate(project)
+                            decision = pre_filter_preview.evaluate(project, listing_stage=True)
                             if not decision:
                                 key = decision.reason.split("—")[0].strip()[:90]
                                 rejected[key] = rejected.get(key, 0) + 1
@@ -3766,7 +3766,7 @@ class BotService:
             for project in projects:
                 if proposals >= limit:
                     break
-                decision = pre_filter_preview.evaluate(project)
+                decision = pre_filter_preview.evaluate(project, listing_stage=True)
                 if not decision:
                     key = decision.reason.split("—")[0].strip()[:90]
                     rejected[key] = rejected.get(key, 0) + 1

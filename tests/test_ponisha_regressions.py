@@ -111,6 +111,24 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
 
     assert ok is True
 
+    class ConflictingClient:
+        async def get(self, path):
+            return SimpleNamespace(
+                status_code=200,
+                url=f"https://ponisha.ir{path}",
+                text="<html><body>ورود به حساب · خروج از حساب</body></html>",
+            )
+
+    async def conflicting_client():
+        return ConflictingClient()
+
+    source.client = conflicting_client
+
+    ok, detail = await HtmlMarketSource.verify_session(source)
+
+    assert ok is False
+    assert "صفحه‌ی ورود" in detail
+
 
 def test_other_marketplaces_keep_the_legacy_page_description_fallback():
     html = """

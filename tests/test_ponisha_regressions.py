@@ -66,10 +66,11 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
     auth = dict(settings["auth"])
     assert auth["require_auth_markers"] is True
 
-    source = object.__new__(HtmlMarketSource)
-    source.name = "ponisha"
-    source.settings = {"auth": auth}
-    source.credentials = SiteCredentials(site="ponisha", method="cookie", cookie="session=stale")
+    source = SimpleNamespace(
+        name="ponisha",
+        settings={"auth": auth},
+        credentials=SiteCredentials(site="ponisha", method="cookie", cookie="session=stale"),
+    )
 
     class Client:
         async def get(self, path):

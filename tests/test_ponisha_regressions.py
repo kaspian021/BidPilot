@@ -44,6 +44,9 @@ def test_ponisha_detail_scope_replaces_ai_title_and_contaminated_description():
     )
     settings = {
         "require_project_scope_for_budget": True,
+        "require_project_scope_for_description": True,
+        "prefer_detail_heading": True,
+        "prefer_scoped_description_fallback": True,
         "detail_fields": {"description": [".description"], "budget": [], "skills": []},
         "description_fallback": {
             "start_markers": ["زمان باقی‌مانده برای ارسال پیشنهاد"],
@@ -107,3 +110,29 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
     ok, detail = await HtmlMarketSource.verify_session(source)
 
     assert ok is True
+
+
+def test_other_marketplaces_keep_the_legacy_page_description_fallback():
+    html = """
+    <html><body><main>
+      <p>شرح پروژه:</p>
+      <p>این شرح کامل برای سازگاری با بازارهایی است که محدوده‌ی عنوان ندارند.</p>
+      <h3>مهارت‌های مورد نیاز</h3>
+    </main></body></html>
+    """
+    project = Project(
+        source="legacy-market",
+        external_id="42",
+        title="A detail page without a matching heading",
+    )
+    settings = {
+        "detail_fields": {"description": []},
+        "description_fallback": {
+            "start_markers": ["شرح پروژه:"],
+            "end_markers": ["مهارت‌های مورد نیاز"],
+        },
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert "این شرح کامل برای سازگاری" in enriched.description

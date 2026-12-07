@@ -198,19 +198,13 @@ class ProjectFilter:
             skills = []
             category = ""
 
-        if (
-            not listing_stage
-            and raw.get("detail_scope_required")
-            and not raw.get("detail_scope_found")
-        ):
+        if not listing_stage and raw.get("detail_scope_required") and not raw.get("detail_scope_found"):
             return FilterDecision(
                 False,
                 "محدودهٔ همین پروژه در صفحهٔ جزئیات تأیید نشد؛ برای جلوگیری از استفاده از اطلاعات پروژه‌های کناری رد شد.",
             )
 
-        haystack = normalise_keyword(
-            f"{title}\n{description}\n{' '.join(skills)}\n{category or ''}"
-        )
+        haystack = normalise_keyword(f"{title}\n{description}\n{' '.join(skills)}\n{category or ''}")
 
         if cfg.include_keywords and not has_any(haystack, cfg.include_keywords):
             return FilterDecision(False, "هیچ‌کدام از کلیدواژه‌های مورد علاقه در پروژه نیست.")

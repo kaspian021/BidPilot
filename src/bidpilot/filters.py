@@ -179,10 +179,30 @@ class ProjectFilter:
         self.skill_keywords = configured or derive_skill_keywords(profile_skills or [], profile_role)
 
     # ------------------------------------------------------------------ rules
-    def evaluate(self, project: Project) -> FilterDecision:
+    def evaluate(self, project: Project, *, listing_stage: bool = False) -> FilterDecision:
         cfg = self.config
+        raw = project.raw or {}
+
+        # A discovery model may flatten the entire detail page into "description",
+        # including unrelated recommendations. During the cheap listing pass only,
+        # ignore that unscoped text; the full exclusion filter still runs after the
+        # marketplace adapter has extracted the actual project detail.
+        description = project.description
+        if (
+            listing_stage
+            and raw.get("discovered_by") == "ai"
+            and raw.get("description_source") == "page_text"
+        ):
+            description = ""
+
+        if not listing_stage and raw.get("detail_scope_required") and not raw.get("detail_scope_found"):
+            return FilterDecision(
+                False,
+                "محدودهٔ همین پروژه در صفحهٔ جزئیات تأیید نشد؛ برای جلوگیری از استفاده از اطلاعات پروژه‌های کناری رد شد.",
+            )
+
         haystack = normalise_keyword(
-            f"{project.title}\n{project.description}\n{' '.join(project.skills)}\n{project.category or ''}"
+            f"{project.title}\n{description}\n{' '.join(project.skills)}\n{project.category or ''}"
         )
 
         if cfg.include_keywords and not has_any(haystack, cfg.include_keywords):

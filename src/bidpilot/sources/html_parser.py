@@ -1209,23 +1209,36 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
                 description[:12_000],
             )
 
+    require_detail_scope = bool(settings.get("require_project_scope_for_details"))
     update: dict[str, Any] = {}
     if settings.get("prefer_detail_heading") and detail_title != project.title and scope is not None:
         update["title"] = detail_title
-    # A title-scoped detail description is authoritative even when shorter than
-    # the contaminated full-page text returned by AI discovery.
-    if description and (
-        (scope is not None and prefer_scoped_fallback) or len(description) > len(project.description)
-    ):
-        update["description"] = description
-    if budget and budget.is_known:
-        update["budget"] = budget
-    if skills:
+
+    if require_detail_scope:
+        # Never retain AI-extracted whole-page text or metadata when this exact
+        # project's DOM scope could not be established. The final filter also
+        # receives an explicit fail-closed marker below.
+        update["description"] = description if scope is not None else ""
+        update["budget"] = budget if budget and budget.is_known else None
         update["skills"] = skills[:12]
-    if category:
-        update["category"] = category
-    if employer:
-        update["employer"] = employer
+        update["category"] = category or None
+        update["employer"] = employer or None
+    else:
+        # A title-scoped detail description is authoritative even when shorter
+        # than the contaminated full-page text returned by AI discovery.
+        if description and (
+            (scope is not None and prefer_scoped_fallback) or len(description) > len(project.description)
+        ):
+            update["description"] = description
+        if budget and budget.is_known:
+            update["budget"] = budget
+        if skills:
+            update["skills"] = skills[:12]
+        if category:
+            update["category"] = category
+        if employer:
+            update["employer"] = employer
+
     # Preserve evidence about what was (or was not) found, so the final project
     # record explains why a bid was skipped even after a detail-page attempt.
     raw = dict(project.raw or {})
@@ -1238,9 +1251,15 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             "detail_page_text_chars": len(page_text),
         }
     )
+    if require_detail_scope:
+        raw["detail_scope_required"] = True
+        raw["detail_scope_found"] = scope is not None
     update["raw"] = raw
-    deadline = project.employer_deadline or _find_employer_deadline(scoped_root)
-    if deadline:
+    detail_deadline = _find_employer_deadline(scoped_root)
+    deadline = detail_deadline if require_detail_scope else project.employer_deadline or detail_deadline
+    if require_detail_scope:
+        update["employer_deadline"] = deadline
+    elif deadline:
         update["employer_deadline"] = deadline
 
     if not update:

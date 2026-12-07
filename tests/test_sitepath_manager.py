@@ -88,7 +88,6 @@ def test_structural_failure_learns_once_and_shares_with_concurrent_users(tmp_pat
     assert h.legacy_calls == before and h.learn_calls == 1
 
 
-
 def test_learned_candidate_is_not_shared_until_site_confirms_submission(tmp_path):
     first_result = res(False, path=False, message="ثبت پیشنهاد تأیید نشد")
     h = Harness(tmp_path, [first_result], [LearnOutcome(playbook=pb(), reason="learned")])

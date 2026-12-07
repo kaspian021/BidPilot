@@ -179,11 +179,32 @@ class ProjectFilter:
         self.skill_keywords = configured or derive_skill_keywords(profile_skills or [], profile_role)
 
     # ------------------------------------------------------------------ rules
-    def evaluate(self, project: Project) -> FilterDecision:
+    def evaluate(self, project: Project, *, listing_stage: bool = False) -> FilterDecision:
         cfg = self.config
-        haystack = normalise_keyword(
-            f"{project.title}\n{project.description}\n{' '.join(project.skills)}\n{project.category or ''}"
-        )
+        raw = project.raw or {}
+
+        # AI page-text extraction can assign a neighboring project's title,
+        # description, skills or category to this URL. Do not use any of those
+        # page-wide fields for early exclusion; the site-specific detail parser
+        # will replace them before the unchanged final filter runs.
+        untrusted_ai_page = raw.get("discovered_by") == "ai" and raw.get("description_source") == "page_text"
+        title = project.title
+        description = project.description
+        skills = project.skills
+        category = project.category
+        if listing_stage and untrusted_ai_page:
+            title = ""
+            description = ""
+            skills = []
+            category = ""
+
+        if not listing_stage and raw.get("detail_scope_required") and not raw.get("detail_scope_found"):
+            return FilterDecision(
+                False,
+                "محدودهٔ همین پروژه در صفحهٔ جزئیات تأیید نشد؛ برای جلوگیری از استفاده از اطلاعات پروژه‌های کناری رد شد.",
+            )
+
+        haystack = normalise_keyword(f"{title}\n{description}\n{' '.join(skills)}\n{category or ''}")
 
         if cfg.include_keywords and not has_any(haystack, cfg.include_keywords):
             return FilterDecision(False, "هیچ‌کدام از کلیدواژه‌های مورد علاقه در پروژه نیست.")

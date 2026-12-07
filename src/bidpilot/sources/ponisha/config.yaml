@@ -111,8 +111,11 @@ list:
 
 detail:
   path: "/project/{external_id}"
-  # برای بودجه، اگر محدوده‌ی همین پروژه از صفحه جدا نشود، از قیمت‌های سایر پروژه‌ها استفاده نکن.
+  # برای بودجه و شرح، اگر محدوده‌ی همین پروژه از صفحه جدا نشود، اطلاعات کل صفحه را به آن نسبت نده.
   require_project_scope_for_budget: true
+  require_project_scope_for_details: true
+  prefer_detail_heading: true
+  prefer_scoped_description_fallback: true
   detail_fields:
     description:
       - "#project-description"
@@ -208,8 +211,11 @@ auth:
   # --- checking the saved session (used by /test and after setup) -------------
   # صفحه‌ای که فقط کاربر لاگین‌شده می‌بیند؛ اگر پیدا نشد، صفحه‌ی اصلی امتحان می‌شود.
   check_path: "/dashboard"
-  logged_in_markers: ['خروج', 'داشبورد', 'پروفایل من', 'پنل کاربری', 'حساب کاربری']
+  logged_in_markers: ['خروج از حساب', 'خروج', 'ویرایش پروفایل', 'پروفایل من']
   login_markers: ['ورود به حساب', 'فراموشی رمز', 'بازیابی رمز']
+  # A public HTTP 200 on /dashboard or /search/projects is not proof of login.
+  # Only accept a session when one of the explicit account markers above appears.
+  require_auth_markers: true
 
   login_path: "/login"
   submit_path: "/login"

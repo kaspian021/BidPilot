@@ -1044,11 +1044,56 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     """Merge detail-page data (full description, exact budget, skills) into a project."""
     soup = BeautifulSoup(html, "lxml")
     detail: dict[str, list[str]] = settings.get("detail_fields", {}) or {}
-    scope = _project_scope(soup, project.title)
-    scoped_root: Tag | BeautifulSoup = scope if scope is not None else soup
+
+    # Some discovery agents can mistake a related-project card for the current
+    # title. Sites that enable this option use the primary detail-page heading
+    # as the source of truth; other adapters retain their previous title logic.
+    detail_title = project.title
+    if settings.get("prefer_detail_heading"):
+        generic_headings = {
+            _normalized_marker(value)
+            for value in (
+                "باز",
+                "پروژه",
+                "جزئیات پروژه",
+                "مشاهده پروژه",
+                "مشاهده‌ی پروژه",
+            )
+        }
+        primary_headings = soup.find_all("h1") or soup.find_all("h2")
+        for heading in primary_headings:
+            candidate = clean_text(heading.get_text(" ", strip=True))
+            normalized = _normalized_marker(candidate)
+            if len(candidate) < 8 or len(candidate) > 180 or normalized in generic_headings:
+                continue
+            detail_title = candidate
+            break
+
+    scope = _project_scope(soup, detail_title)
+    require_project_scope_for_details = bool(settings.get("require_project_scope_for_details"))
+    scoped_root: Tag | BeautifulSoup = (
+        scope
+        if scope is not None
+        else BeautifulSoup("", "lxml")
+        if require_project_scope_for_details
+        else soup
+    )
     require_project_scope = bool(settings.get("require_project_scope_for_budget"))
 
     description = _text(scoped_root, detail.get("description"))
+    fallback_cfg = settings.get("description_fallback") or {}
+    scoped_text = clean_text(scope.get_text(" ", strip=True)) if scope is not None else ""
+    prefer_scoped_fallback = bool(settings.get("prefer_scoped_description_fallback"))
+    if scope is not None and prefer_scoped_fallback:
+        # A site-specific start/end boundary is more trustworthy than a broad
+        # ".description" container that may also wrap recommendations/widgets.
+        bounded_description = _extract_between_markers(
+            scoped_text,
+            fallback_cfg.get("start_markers"),
+            fallback_cfg.get("end_markers"),
+        )
+        if bounded_description:
+            description = bounded_description
     # On Ponisha, do not trust broad price/budget selectors across the entire page
     # if we could not isolate this project's own DOM section.
     budget_selector_text = (
@@ -1061,7 +1106,22 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     category = _text(scoped_root, detail.get("category"))
     employer = _text(scoped_root, detail.get("employer"))
     page_text = clean_text(soup.get_text(" ", strip=True))[:20_000]
+    if not description:
+        if require_project_scope_for_details and scope is None:
+            fallback_text = ""
+        elif scope is not None and prefer_scoped_fallback:
+            fallback_text = scoped_text
+        else:
+            # Backward-compatible fallback for adapters that intentionally parse
+            # description markers from the full detail page.
+            fallback_text = page_text
+        description = _extract_between_markers(
+            fallback_text,
+            fallback_cfg.get("start_markers"),
+            fallback_cfg.get("end_markers"),
+        )
 
+    budget_title = detail_title if settings.get("prefer_detail_heading") else project.title
     budget = None if _is_non_project_budget_evidence(budget_text) else _parse_amount(budget_text)
     budget_origin = "detail_selector" if budget is not None and budget.is_known else "detail_selector_miss"
     budget_source_evidence = ""
@@ -1087,7 +1147,7 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             header_cfg = settings.get("description_fallback") or {}
             found, amount_text, origin, source_evidence = _find_project_header_budget(
                 soup,
-                project.title,
+                budget_title,
                 end_markers=header_cfg.get("end_markers"),
                 diagnostics=bool(settings.get("_diagnostics")),
             )
@@ -1099,13 +1159,6 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             else:
                 budget_origin = "not_found" if scope is not None or not require_project_scope else origin
 
-    if not description:
-        fallback_cfg = settings.get("description_fallback") or {}
-        description = _extract_between_markers(
-            page_text,
-            fallback_cfg.get("start_markers"),
-            fallback_cfg.get("end_markers"),
-        )
     # The bounded page-text description can include the neighboring budget/date
     # widget. Remove that exact DOM text node so proposal text remains only the brief.
     if description and budget_source_evidence and budget_source_evidence in description:
@@ -1156,17 +1209,36 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
                 description[:12_000],
             )
 
+    require_detail_scope = bool(settings.get("require_project_scope_for_details"))
     update: dict[str, Any] = {}
-    if description and len(description) > len(project.description):
-        update["description"] = description
-    if budget and budget.is_known:
-        update["budget"] = budget
-    if skills:
+    if settings.get("prefer_detail_heading") and detail_title != project.title and scope is not None:
+        update["title"] = detail_title
+
+    if require_detail_scope:
+        # Never retain AI-extracted whole-page text or metadata when this exact
+        # project's DOM scope could not be established. The final filter also
+        # receives an explicit fail-closed marker below.
+        update["description"] = description if scope is not None else ""
+        update["budget"] = budget if budget and budget.is_known else None
         update["skills"] = skills[:12]
-    if category:
-        update["category"] = category
-    if employer:
-        update["employer"] = employer
+        update["category"] = category or None
+        update["employer"] = employer or None
+    else:
+        # A title-scoped detail description is authoritative even when shorter
+        # than the contaminated full-page text returned by AI discovery.
+        if description and (
+            (scope is not None and prefer_scoped_fallback) or len(description) > len(project.description)
+        ):
+            update["description"] = description
+        if budget and budget.is_known:
+            update["budget"] = budget
+        if skills:
+            update["skills"] = skills[:12]
+        if category:
+            update["category"] = category
+        if employer:
+            update["employer"] = employer
+
     # Preserve evidence about what was (or was not) found, so the final project
     # record explains why a bid was skipped even after a detail-page attempt.
     raw = dict(project.raw or {})
@@ -1179,9 +1251,15 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             "detail_page_text_chars": len(page_text),
         }
     )
+    if require_detail_scope:
+        raw["detail_scope_required"] = True
+        raw["detail_scope_found"] = scope is not None
     update["raw"] = raw
-    deadline = project.employer_deadline or _find_employer_deadline(scoped_root)
-    if deadline:
+    detail_deadline = _find_employer_deadline(scoped_root)
+    deadline = detail_deadline if require_detail_scope else project.employer_deadline or detail_deadline
+    if require_detail_scope:
+        update["employer_deadline"] = deadline
+    elif deadline:
         update["employer_deadline"] = deadline
 
     if not update:

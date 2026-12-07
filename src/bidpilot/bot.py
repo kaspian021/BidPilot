@@ -3530,6 +3530,7 @@ class BotService:
             await self.send(
                 chat_id, "✅ یک پیش‌نمایش واقعی از پیشنهاد ساخته شد؛ حالا /run در حالت واقعی باز است."
             )
+
     async def _generate_preview(self, limit: int = 1, chat_id: str | None = None) -> list[str]:
         """Build a throw-away Application and generate real proposals (per-user LLM)."""
         from .app import build_application
@@ -3633,7 +3634,7 @@ class BotService:
                         for project in projects:
                             if proposals >= limit:
                                 break
-                            decision = pre_filter_preview.evaluate(project)
+                            decision = pre_filter_preview.evaluate(project, listing_stage=True)
                             if not decision:
                                 key = decision.reason.split("—")[0].strip()[:90]
                                 rejected[key] = rejected.get(key, 0) + 1
@@ -3765,7 +3766,7 @@ class BotService:
             for project in projects:
                 if proposals >= limit:
                     break
-                decision = pre_filter_preview.evaluate(project)
+                decision = pre_filter_preview.evaluate(project, listing_stage=True)
                 if not decision:
                     key = decision.reason.split("—")[0].strip()[:90]
                     rejected[key] = rejected.get(key, 0) + 1

@@ -460,16 +460,31 @@ class HtmlMarketSource(Source):
         if not html:
             return False, "صفحه‌ی بررسی باز نشد: " + "؛ ".join(errors[:2])
 
-        lowered = (html or "").casefold()
+        marker_soup = BeautifulSoup(html or "", "lxml")
+        for element in marker_soup(["script", "style", "noscript", "template"]):
+            element.decompose()
+        hidden_selectors = (
+            "[hidden]",
+            '[aria-hidden="true"]',
+            '[style*="display:none"]',
+            '[style*="display: none"]',
+            '[style*="visibility:hidden"]',
+            '[style*="visibility: hidden"]',
+        )
+        for element in marker_soup.select(", ".join(hidden_selectors)):
+            element.decompose()
+        lowered = " ".join(marker_soup.get_text(" ", strip=True).casefold().split())
         logged_in = [str(m).casefold() for m in (auth.get("logged_in_markers") or []) if m]
         login_only = [str(m).casefold() for m in (auth.get("login_markers") or []) if m]
         has_logged_in_marker = bool(logged_in and any(marker in lowered for marker in logged_in))
         has_login_marker = bool(login_only and any(marker in lowered for marker in login_only))
 
-        if has_logged_in_marker:
-            return True, "وارد حساب کاربری شدیم ✅"
+        # A login-page marker takes precedence when a response contains both
+        # (for example, a public page with cached or hidden account-menu markup).
         if has_login_marker:
             return False, "سایت صفحه‌ی ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن."
+        if has_logged_in_marker:
+            return True, "وارد حساب کاربری شدیم ✅"
         if _looks_like_login_page(html, auth):
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
         if auth.get("require_auth_markers"):
@@ -967,10 +982,33 @@ class HtmlMarketSource(Source):
 
     async def enrich_project(self, project: Project) -> Project:
         """On-demand detail fetch for one project that passed the filters."""
+        detail_cfg = self._detail_settings()
         if self.detail_mode() == "off":
-            return project
-        self._prune_detail_cache()
-        return await self._enrich_one(project, self._detail_settings())
+            enriched = project
+        else:
+            self._prune_detail_cache()
+            enriched = await self._enrich_one(project, detail_cfg)
+
+        if detail_cfg.get("require_project_scope_for_details"):
+            raw = dict(enriched.raw or {})
+            if not raw.get("detail_scope_found"):
+                # Missing/unavailable detail HTML is also an unverified scope:
+                # discard AI page-wide fields rather than letting them reach the
+                # final filter or proposal generator as if they were project data.
+                raw["detail_scope_required"] = True
+                raw["detail_scope_found"] = False
+                return enriched.model_copy(
+                    update={
+                        "description": "",
+                        "budget": None,
+                        "skills": [],
+                        "category": None,
+                        "employer": None,
+                        "employer_deadline": "",
+                        "raw": raw,
+                    }
+                )
+        return enriched
 
     async def _attach_details(self, projects: list[Project], concurrency: int) -> list[Project]:
         """Eager mode: detail page for every card (legacy; prefer on_demand)."""

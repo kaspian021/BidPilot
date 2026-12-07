@@ -127,7 +127,6 @@ def test_budget_range_and_excluded_words_still_work():
     assert flt.evaluate(make_project("ساخت اپ با Flutter", budget=Budget(min=2_000_000))).allowed
 
 
-
 def test_pre_enrichment_filter_defers_detail_rules_but_keeps_exclusions():
     from bidpilot.filters import without_detail_constraints
 
@@ -164,6 +163,52 @@ def test_pre_enrichment_filter_defers_detail_rules_but_keeps_exclusions():
         .evaluate(enriched)
         .allowed
     )
+
+
+def test_listing_filter_defers_only_untrusted_ai_page_text_exclusions():
+    config = FiltersConfig(
+        exclude_keywords=["هک"],
+        require_budget=False,
+        require_skill_match=False,
+    )
+    flt = ProjectFilter(config)
+    project = Project(
+        source="ponisha",
+        external_id="ai-page-text",
+        title="هک اکانت در پروژه پیشنهادی کناری",
+        description="شرح کل صفحه شامل محتوای یک پروژه کناری درباره هک است.",
+        skills=["هک"],
+        category="هک",
+        raw={"discovered_by": "ai", "description_source": "page_text"},
+    )
+
+    assert flt.evaluate(project, listing_stage=True).allowed
+    assert not flt.evaluate(project).allowed
+
+    selector_project = project.model_copy(
+        update={
+            "raw": {
+                "discovered_by": "selectors",
+                "description_source": "html_selector",
+            }
+        }
+    )
+    assert not flt.evaluate(selector_project, listing_stage=True).allowed
+
+
+def test_unverified_required_detail_scope_fails_closed_even_without_filters():
+    project = Project(
+        source="ponisha",
+        external_id="missing-detail-scope",
+        title="پروژه عمومی",
+        raw={"detail_scope_required": True, "detail_scope_found": False},
+    )
+    flt = ProjectFilter(FiltersConfig(require_budget=False, require_skill_match=False))
+
+    decision = flt.evaluate(project)
+
+    assert not decision.allowed
+    assert "محدوده" in decision.reason
 
 
 def test_empty_profile_blocks_everything_until_it_is_filled():

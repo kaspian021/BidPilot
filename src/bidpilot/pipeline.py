@@ -363,7 +363,10 @@ class BidPipeline:
     ) -> BidPlan | None:
         """Evaluate one filter stage; return a SKIPPED plan when the project is out."""
         active_filter = evaluator or self.project_filter
-        decision = active_filter.evaluate(project)
+        decision = active_filter.evaluate(
+            project,
+            listing_stage=evaluator is self.pre_enrich_filter,
+        )
         log.debug(
             "[PIPELINE][FILTER] source=%s id=%s title=%r allowed=%s reason=%r "
             "require_budget=%s require_skill_match=%s profile_skills=%r stage=%s",

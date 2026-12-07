@@ -151,10 +151,11 @@ async def test_untrusted_ai_page_text_reaches_detail_enrichment_before_exclusion
                 "projects": [
                     {
                         "external_id": "ai-page-text",
-                        "title": "ساخت API با FastAPI",
+                        "title": "هک اکانت در پروژه پیشنهادی کناری",
                         "description": "شرح کل صفحه شامل پروژه‌های کناری درباره هک است.",
                         "budget": {"min": 1_000_000, "max": 2_000_000},
-                        "skills": ["FastAPI"],
+                        "skills": ["هک"],
+                        "category": "هک",
                         "raw": {
                             "discovered_by": "ai",
                             "description_source": "page_text",
@@ -172,8 +173,10 @@ async def test_untrusted_ai_page_text_reaches_detail_enrichment_before_exclusion
         enriched_ids.append(project.external_id)
         return project.model_copy(
             update={
+                "title": "ساخت API با FastAPI",
                 "description": "ساخت API با FastAPI و اتصال به پایگاه داده",
                 "skills": ["FastAPI"],
+                "category": "برنامه‌نویسی",
             }
         )
 

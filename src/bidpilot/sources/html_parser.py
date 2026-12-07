@@ -1050,11 +1050,14 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     # page's first real heading and bind all extraction to that heading's scope.
     detail_title = project.title
     generic_headings = {
-        "باز",
-        "پروژه",
-        "جزئیات پروژه",
-        "مشاهده پروژه",
-        "مشاهده‌ی پروژه",
+        _normalized_marker(value)
+        for value in (
+            "باز",
+            "پروژه",
+            "جزئیات پروژه",
+            "مشاهده پروژه",
+            "مشاهده‌ی پروژه",
+        )
     }
     for heading in soup.find_all(["h1", "h2"]):
         candidate = clean_text(heading.get_text(" ", strip=True))

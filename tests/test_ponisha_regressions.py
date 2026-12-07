@@ -44,7 +44,7 @@ def test_ponisha_detail_scope_replaces_ai_title_and_contaminated_description():
     )
     settings = {
         "require_project_scope_for_budget": True,
-        "require_project_scope_for_description": True,
+        "require_project_scope_for_details": True,
         "prefer_detail_heading": True,
         "prefer_scoped_description_fallback": True,
         "detail_fields": {"description": [".description"], "budget": [], "skills": []},
@@ -136,3 +136,41 @@ def test_other_marketplaces_keep_the_legacy_page_description_fallback():
     enriched = enrich_from_detail(html, project, settings)
 
     assert "این شرح کامل برای سازگاری" in enriched.description
+
+
+def test_ponisha_does_not_import_unscoped_related_project_details():
+    html = """
+    <html><body>
+      <aside>
+        <div class="description">شرح پروژه‌ی پیشنهادی کناری</div>
+        <span class="skill">React</span>
+        <span class="budget">50,000,000 تومان</span>
+      </aside>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="77",
+        title="پروژه اصلی که عنوانش در این صفحه نیست",
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "prefer_detail_heading": True,
+        "prefer_scoped_description_fallback": True,
+        "detail_fields": {
+            "description": [".description"],
+            "budget": [".budget"],
+            "skills": [".skill"],
+        },
+        "description_fallback": {
+            "start_markers": ["شروع شرح"],
+            "end_markers": ["مهارت‌های مورد نیاز"],
+        },
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.description == ""
+    assert enriched.skills == []
+    assert enriched.budget is None

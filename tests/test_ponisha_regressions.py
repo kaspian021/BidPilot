@@ -77,7 +77,7 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
             return SimpleNamespace(
                 status_code=200,
                 url=f"https://ponisha.ir{path}",
-                text="<html><body><main>فهرست عمومی پروژه‌ها</main></body></html>",
+                text="<html><body><main>فهرست عمومی پروژه‌ها</main><a>حساب کاربری</a></body></html>",
             )
 
     async def client():
@@ -90,3 +90,20 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
 
     assert ok is False
     assert "نشانه‌ی مشخص ورود" in detail
+
+    class AuthenticatedClient:
+        async def get(self, path):
+            return SimpleNamespace(
+                status_code=200,
+                url=f"https://ponisha.ir{path}",
+                text="<html><body><nav>پروفایل من · خروج از حساب</nav></body></html>",
+            )
+
+    async def authenticated_client():
+        return AuthenticatedClient()
+
+    source.client = authenticated_client
+
+    ok, detail = await HtmlMarketSource.verify_session(source)
+
+    assert ok is True

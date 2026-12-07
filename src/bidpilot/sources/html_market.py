@@ -982,10 +982,33 @@ class HtmlMarketSource(Source):
 
     async def enrich_project(self, project: Project) -> Project:
         """On-demand detail fetch for one project that passed the filters."""
+        detail_cfg = self._detail_settings()
         if self.detail_mode() == "off":
-            return project
-        self._prune_detail_cache()
-        return await self._enrich_one(project, self._detail_settings())
+            enriched = project
+        else:
+            self._prune_detail_cache()
+            enriched = await self._enrich_one(project, detail_cfg)
+
+        if detail_cfg.get("require_project_scope_for_details"):
+            raw = dict(enriched.raw or {})
+            if not raw.get("detail_scope_found"):
+                # Missing/unavailable detail HTML is also an unverified scope:
+                # discard AI page-wide fields rather than letting them reach the
+                # final filter or proposal generator as if they were project data.
+                raw["detail_scope_required"] = True
+                raw["detail_scope_found"] = False
+                return enriched.model_copy(
+                    update={
+                        "description": "",
+                        "budget": None,
+                        "skills": [],
+                        "category": None,
+                        "employer": None,
+                        "employer_deadline": "",
+                        "raw": raw,
+                    }
+                )
+        return enriched
 
     async def _attach_details(self, projects: list[Project], concurrency: int) -> list[Project]:
         """Eager mode: detail page for every card (legacy; prefer on_demand)."""

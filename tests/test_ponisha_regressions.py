@@ -80,7 +80,10 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
             return SimpleNamespace(
                 status_code=200,
                 url=f"https://ponisha.ir{path}",
-                text="<html><body><main>فهرست عمومی پروژه‌ها</main><a>حساب کاربری</a></body></html>",
+                text=(
+                    "<html><body><main>فهرست عمومی پروژه‌ها</main><a>حساب کاربری</a>"
+                    "<nav hidden>خروج از حساب</nav></body></html>"
+                ),
             )
 
     async def client():

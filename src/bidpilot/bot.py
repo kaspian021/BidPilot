@@ -3530,6 +3530,7 @@ class BotService:
             await self.send(
                 chat_id, "✅ یک پیش‌نمایش واقعی از پیشنهاد ساخته شد؛ حالا /run در حالت واقعی باز است."
             )
+
     async def _generate_preview(self, limit: int = 1, chat_id: str | None = None) -> list[str]:
         """Build a throw-away Application and generate real proposals (per-user LLM)."""
         from .app import build_application

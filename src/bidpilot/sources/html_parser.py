@@ -1215,8 +1215,7 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     # A title-scoped detail description is authoritative even when shorter than
     # the contaminated full-page text returned by AI discovery.
     if description and (
-        (scope is not None and prefer_scoped_fallback)
-        or len(description) > len(project.description)
+        (scope is not None and prefer_scoped_fallback) or len(description) > len(project.description)
     ):
         update["description"] = description
     if budget and budget.is_known:

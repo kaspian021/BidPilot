@@ -1044,11 +1044,43 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     """Merge detail-page data (full description, exact budget, skills) into a project."""
     soup = BeautifulSoup(html, "lxml")
     detail: dict[str, list[str]] = settings.get("detail_fields", {}) or {}
-    scope = _project_scope(soup, project.title)
+
+    # AI discovery may return a title from a related-project card because the
+    # whole visible page contains several projects. On a detail URL, prefer the
+    # page's first real heading and bind all extraction to that heading's scope.
+    detail_title = project.title
+    generic_headings = {
+        "باز",
+        "پروژه",
+        "جزئیات پروژه",
+        "مشاهده پروژه",
+        "مشاهده‌ی پروژه",
+    }
+    for heading in soup.find_all(["h1", "h2"]):
+        candidate = clean_text(heading.get_text(" ", strip=True))
+        normalized = _normalized_marker(candidate)
+        if len(candidate) < 8 or len(candidate) > 180 or normalized in generic_headings:
+            continue
+        detail_title = candidate
+        break
+
+    scope = _project_scope(soup, detail_title)
     scoped_root: Tag | BeautifulSoup = scope if scope is not None else soup
     require_project_scope = bool(settings.get("require_project_scope_for_budget"))
 
     description = _text(scoped_root, detail.get("description"))
+    fallback_cfg = settings.get("description_fallback") or {}
+    scoped_text = clean_text(scope.get_text(" ", strip=True)) if scope is not None else ""
+    if scope is not None:
+        # A site-specific start/end boundary is more trustworthy than a broad
+        # ".description" container that may also wrap recommendations/widgets.
+        bounded_description = _extract_between_markers(
+            scoped_text,
+            fallback_cfg.get("start_markers"),
+            fallback_cfg.get("end_markers"),
+        )
+        if bounded_description:
+            description = bounded_description
     # On Ponisha, do not trust broad price/budget selectors across the entire page
     # if we could not isolate this project's own DOM section.
     budget_selector_text = (
@@ -1087,7 +1119,7 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             header_cfg = settings.get("description_fallback") or {}
             found, amount_text, origin, source_evidence = _find_project_header_budget(
                 soup,
-                project.title,
+                detail_title,
                 end_markers=header_cfg.get("end_markers"),
                 diagnostics=bool(settings.get("_diagnostics")),
             )
@@ -1099,13 +1131,6 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             else:
                 budget_origin = "not_found" if scope is not None or not require_project_scope else origin
 
-    if not description:
-        fallback_cfg = settings.get("description_fallback") or {}
-        description = _extract_between_markers(
-            page_text,
-            fallback_cfg.get("start_markers"),
-            fallback_cfg.get("end_markers"),
-        )
     # The bounded page-text description can include the neighboring budget/date
     # widget. Remove that exact DOM text node so proposal text remains only the brief.
     if description and budget_source_evidence and budget_source_evidence in description:
@@ -1157,7 +1182,11 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             )
 
     update: dict[str, Any] = {}
-    if description and len(description) > len(project.description):
+    if detail_title != project.title and scope is not None:
+        update["title"] = detail_title
+    # A title-scoped detail description is authoritative even when shorter than
+    # the contaminated full-page text returned by AI discovery.
+    if description and (scope is not None or len(description) > len(project.description)):
         update["description"] = description
     if budget and budget.is_known:
         update["budget"] = budget

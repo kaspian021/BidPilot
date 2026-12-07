@@ -113,7 +113,7 @@ detail:
   path: "/project/{external_id}"
   # برای بودجه و شرح، اگر محدوده‌ی همین پروژه از صفحه جدا نشود، اطلاعات کل صفحه را به آن نسبت نده.
   require_project_scope_for_budget: true
-  require_project_scope_for_description: true
+  require_project_scope_for_details: true
   prefer_detail_heading: true
   prefer_scoped_description_fallback: true
   detail_fields:

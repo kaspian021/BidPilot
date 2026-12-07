@@ -1045,28 +1045,29 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     soup = BeautifulSoup(html, "lxml")
     detail: dict[str, list[str]] = settings.get("detail_fields", {}) or {}
 
-    # AI discovery may return a title from a related-project card because the
-    # whole visible page contains several projects. On a detail URL, prefer the
-    # page's first real heading and bind all extraction to that heading's scope.
+    # Some discovery agents can mistake a related-project card for the current
+    # title. Sites that enable this option use the primary detail-page heading
+    # as the source of truth; other adapters retain their previous title logic.
     detail_title = project.title
-    generic_headings = {
-        _normalized_marker(value)
-        for value in (
-            "باز",
-            "پروژه",
-            "جزئیات پروژه",
-            "مشاهده پروژه",
-            "مشاهده‌ی پروژه",
-        )
-    }
-    primary_headings = soup.find_all("h1") or soup.find_all("h2")
-    for heading in primary_headings:
-        candidate = clean_text(heading.get_text(" ", strip=True))
-        normalized = _normalized_marker(candidate)
-        if len(candidate) < 8 or len(candidate) > 180 or normalized in generic_headings:
-            continue
-        detail_title = candidate
-        break
+    if settings.get("prefer_detail_heading"):
+        generic_headings = {
+            _normalized_marker(value)
+            for value in (
+                "باز",
+                "پروژه",
+                "جزئیات پروژه",
+                "مشاهده پروژه",
+                "مشاهده‌ی پروژه",
+            )
+        }
+        primary_headings = soup.find_all("h1") or soup.find_all("h2")
+        for heading in primary_headings:
+            candidate = clean_text(heading.get_text(" ", strip=True))
+            normalized = _normalized_marker(candidate)
+            if len(candidate) < 8 or len(candidate) > 180 or normalized in generic_headings:
+                continue
+            detail_title = candidate
+            break
 
     scope = _project_scope(soup, detail_title)
     scoped_root: Tag | BeautifulSoup = scope if scope is not None else soup
@@ -1075,7 +1076,8 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     description = _text(scoped_root, detail.get("description"))
     fallback_cfg = settings.get("description_fallback") or {}
     scoped_text = clean_text(scope.get_text(" ", strip=True)) if scope is not None else ""
-    if scope is not None:
+    prefer_scoped_fallback = bool(settings.get("prefer_scoped_description_fallback"))
+    if scope is not None and prefer_scoped_fallback:
         # A site-specific start/end boundary is more trustworthy than a broad
         # ".description" container that may also wrap recommendations/widgets.
         bounded_description = _extract_between_markers(
@@ -1097,7 +1099,22 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     category = _text(scoped_root, detail.get("category"))
     employer = _text(scoped_root, detail.get("employer"))
     page_text = clean_text(soup.get_text(" ", strip=True))[:20_000]
+    if not description:
+        if settings.get("require_project_scope_for_description") and scope is None:
+            fallback_text = ""
+        elif scope is not None and prefer_scoped_fallback:
+            fallback_text = scoped_text
+        else:
+            # Backward-compatible fallback for adapters that intentionally parse
+            # description markers from the full detail page.
+            fallback_text = page_text
+        description = _extract_between_markers(
+            fallback_text,
+            fallback_cfg.get("start_markers"),
+            fallback_cfg.get("end_markers"),
+        )
 
+    budget_title = detail_title if settings.get("prefer_detail_heading") else project.title
     budget = None if _is_non_project_budget_evidence(budget_text) else _parse_amount(budget_text)
     budget_origin = "detail_selector" if budget is not None and budget.is_known else "detail_selector_miss"
     budget_source_evidence = ""
@@ -1123,7 +1140,7 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             header_cfg = settings.get("description_fallback") or {}
             found, amount_text, origin, source_evidence = _find_project_header_budget(
                 soup,
-                detail_title,
+                budget_title,
                 end_markers=header_cfg.get("end_markers"),
                 diagnostics=bool(settings.get("_diagnostics")),
             )
@@ -1186,11 +1203,14 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             )
 
     update: dict[str, Any] = {}
-    if detail_title != project.title and scope is not None:
+    if settings.get("prefer_detail_heading") and detail_title != project.title and scope is not None:
         update["title"] = detail_title
     # A title-scoped detail description is authoritative even when shorter than
     # the contaminated full-page text returned by AI discovery.
-    if description and (scope is not None or len(description) > len(project.description)):
+    if description and (
+        (scope is not None and prefer_scoped_fallback)
+        or len(description) > len(project.description)
+    ):
         update["description"] = description
     if budget and budget.is_known:
         update["budget"] = budget

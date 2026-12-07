@@ -1070,7 +1070,14 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             break
 
     scope = _project_scope(soup, detail_title)
-    scoped_root: Tag | BeautifulSoup = scope if scope is not None else soup
+    require_project_scope_for_details = bool(settings.get("require_project_scope_for_details"))
+    scoped_root: Tag | BeautifulSoup = (
+        scope
+        if scope is not None
+        else BeautifulSoup("", "lxml")
+        if require_project_scope_for_details
+        else soup
+    )
     require_project_scope = bool(settings.get("require_project_scope_for_budget"))
 
     description = _text(scoped_root, detail.get("description"))
@@ -1100,7 +1107,7 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     employer = _text(scoped_root, detail.get("employer"))
     page_text = clean_text(soup.get_text(" ", strip=True))[:20_000]
     if not description:
-        if settings.get("require_project_scope_for_description") and scope is None:
+        if require_project_scope_for_details and scope is None:
             fallback_text = ""
         elif scope is not None and prefer_scoped_fallback:
             fallback_text = scoped_text

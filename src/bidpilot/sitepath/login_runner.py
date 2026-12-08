@@ -245,9 +245,14 @@ class LoginSession:
     def _event(self, name: str, level: int = logging.INFO, **fields: Any) -> None:
         """Emit trace-correlated events with the exact Python call site."""
         fields.setdefault("site", self.site)
-        fields.setdefault("trace_id", self.trace_id)
-        if self._submit_id:
-            fields.setdefault("submit_id", self._submit_id)
+        trace_id = getattr(self, "trace_id", None)
+        if not trace_id:
+            trace_id = obs.new_id("lg-")
+            self.trace_id = trace_id
+        fields.setdefault("trace_id", trace_id)
+        submit_id = getattr(self, "_submit_id", "")
+        if submit_id:
+            fields.setdefault("submit_id", submit_id)
         try:
             caller = sys._getframe(1)
             fields.setdefault("source_file", __file__.rsplit("/", 1)[-1].rsplit("\\", 1)[-1])
@@ -1312,7 +1317,7 @@ class LoginSession:
                     logging.ERROR,
                     site=self.site,
                     stage="before_submit_click",
-                    error_type=error_type, **self._exception_fields(exc),
+                    **self._exception_fields(exc),
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                 )
                 return LoginOutcome(
@@ -1341,7 +1346,7 @@ class LoginSession:
                 "login_submit_click_interrupted",
                 logging.WARNING if click_may_have_fired else logging.ERROR,
                 site=self.site,
-                error_type=error_type, **self._exception_fields(exc),
+                **self._exception_fields(exc),
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 request_count=self._submit_request_count,
                 request_method=self._submit_request_method,

@@ -64,7 +64,7 @@ async def test_post_setup_never_uses_another_sites_global_credentials(tmp_path, 
     assert not calls
 
 
-async def test_post_setup_passes_the_exact_site_selected_for_login(tmp_path, monkeypatch):
+async def test_post_setup_verifies_the_exact_selected_site_without_shared_route(tmp_path, monkeypatch):
     service, _api, store = make_service(tmp_path, monkeypatch)
     set_user(store, "777", "credentials.ponisha.cookie", "sid=ponisha-session")
     set_user(store, "777", "credentials.ponisha.method", "cookie")
@@ -75,8 +75,9 @@ async def test_post_setup_passes_the_exact_site_selected_for_login(tmp_path, mon
         return SiteCheck("ponisha", "پونیشا", True, "ورود تأیید شد", method="cookie")
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
-    # Credentials alone are not enough: this fixture deliberately has no proven shared route.
-    assert not await service._post_setup("777", site="ponisha")
+    # The live DOM detector is available for this registered site; only the
+    # adapter's per-user session check decides whether the account is ready.
+    assert await service._post_setup("777", site="ponisha")
     assert calls and calls[0]["site"] == "ponisha"
 
 
@@ -226,7 +227,7 @@ async def test_manual_only_marketplace_rechecks_live_login_before_cookie_fallbac
     assert not any("کوکی نشست" in text for text in api.texts)
 
 
-async def test_new_shared_method_route_waits_for_site_adapter_confirmation(tmp_path, monkeypatch):
+async def test_adaptive_login_does_not_persist_a_shared_method_route(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from bidpilot import credentials as credentials_module
@@ -290,11 +291,12 @@ async def test_new_shared_method_route_waits_for_site_adapter_confirmation(tmp_p
 
     monkeypatch.setattr(bot_module, "check_site", confirmed_check)
     assert await service._post_setup("777", site="ponisha", login_wizard=wizard)
-    assert manager.stored_method("ponisha", "password") is not None
+    assert manager.stored_method("ponisha", "password") is None
+    assert manager.method_state("ponisha", "password") == "unlearned"
     assert wizard.method_lease_claimed is False
 
 
-async def test_failed_site_adapter_check_discards_new_method_route(tmp_path, monkeypatch):
+async def test_failed_adapter_check_never_persists_a_route_or_keeps_a_lease(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from bidpilot import credentials as credentials_module

@@ -1557,8 +1557,11 @@ class LoginSession:
             host, path = self._url_location(str(page.url))
             self._auth_evidence(
                 "first_party_auth_cookie_changed" if cookie_changed else "no_positive_auth_evidence",
-                host=host, path=path, baseline_cookie_count=len(baseline or {}),
-                current_auth_cookie_count=len(current), changed_cookie_count=changed_count,
+                host=host,
+                path=path,
+                baseline_cookie_count=len(baseline or {}),
+                current_auth_cookie_count=len(current),
+                changed_cookie_count=changed_count,
             )
             return cookie_changed
         except Exception as exc:  # noqa: BLE001 - navigating

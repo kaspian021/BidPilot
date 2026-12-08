@@ -58,7 +58,7 @@ def _text(item: dict[str, Any]) -> str:
 
 
 def _is_input(item: dict[str, Any]) -> bool:
-    if item.get("t") not in {"input", "textarea", "select"}:
+    if item.get("t") not in {"input", "textarea"}:
         return False
     kind = str(item.get("type") or "").casefold()
     return kind not in {"hidden", "submit", "button", "reset", "image", "checkbox", "radio", "file"}
@@ -79,8 +79,6 @@ def _input_kind(item: dict[str, Any], *, has_password: bool, has_otp: bool, iden
         if not identifier_seen:
             return "identifier"
         return "extra"
-    if item.get("t") == "select" and not identifier_seen:
-        return "identifier"
     if item.get("t") == "textarea" and not identifier_seen:
         return "identifier"
     return None
@@ -97,8 +95,6 @@ def _button_score(item: dict[str, Any]) -> int:
         return 100
     if _SUBMIT.search(text):
         return 80
-    if item.get("t") == "button" or item.get("role") == "button":
-        return 20
     return -1
 
 
@@ -168,7 +164,7 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
 
         ranked_buttons = sorted(buttons, key=_button_score, reverse=True)
         submit = ranked_buttons[0]
-        if _button_score(submit) < 20:
+        if _button_score(submit) < 80:
             continue
         submit_selector = str(submit["s"])
         button_text = _text(submit)

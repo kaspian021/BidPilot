@@ -541,6 +541,17 @@ def test_browser_diagnostics_log_blocked_external_scripts_without_url_secrets(mo
         method = "GET"
         url = "https://cdn.example.test/assets/" + ("a" * 48) + ".js?token=private-query-token"
 
+    class NotificationConsole:
+        type = "error"
+        location = {
+            "url": "https://market.example.test/notification/get-notification-data",
+            "lineNumber": 0,
+            "columnNumber": 0,
+        }
+
+    handlers["console"](NotificationConsole())
+    assert not any(item[0] == "login_browser_console" for item in captured)
+
     handlers["requestfailed"](FailedRequest())
     matches = [item for item in captured if item[0] == "login_browser_request_failed"]
     assert matches

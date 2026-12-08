@@ -275,7 +275,10 @@ def test_unrecognized_expected_next_phase_is_transient_not_bad_login():
         assert outcome is not None
         assert outcome.status == "transient"
 
-    run(go())def test_next_phase_llm_failure_is_transient_not_bad_login(monkeypatch):
+    run(go())
+
+
+def test_next_phase_llm_failure_is_transient_not_bad_login(monkeypatch):
     async def llm_failure(_page, _llm, *, site=""):
         return None, False, "llm_error:TimeoutError"
 

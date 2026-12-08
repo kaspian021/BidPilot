@@ -1,9 +1,10 @@
-"""Perform a login in a real browser, one screen at a time, with values the user typed.
+"""Perform an interactive login in a real browser with user-supplied values.
 
-The session keeps one Chromium open between screens (e.g. phone number -> SMS code); each
-new input screen gets a fresh ``timeout_s`` response window. Passwords/codes are used only to fill the form: never logged,
-never stored. The result is the site's session cookie header, which the bot saves through
-its normal (encrypted, verified) credential path.
+The adaptive flow detects the current screen locally and keeps one browser context
+open across phases (for example phone number -> password -> SMS code). Selectors
+and input values remain in that session; values are never logged or persisted as
+shared site metadata. A resulting first-party cookie header is saved only to the
+user's own encrypted credentials after the marketplace adapter verifies it.
 """
 
 from __future__ import annotations
@@ -1273,9 +1274,9 @@ class LoginSession:
         assert self._page is not None
         host = urlsplit(self.base_url).hostname or ""
         cookies = await self._page.context.cookies()
-        # The adapter, not cookie-name guessing, is the authority on whether the
-        # resulting session can access the marketplace. Export all first-party
-        # cookies so sites with custom session-cookie names continue to work.
+        # The site adapter is the authority on whether the session works. Export
+        # first-party auth-candidate cookies, allowing custom names while excluding
+        # known CSRF, analytics, consent and preference cookies.
         eligible = [
             cookie
             for cookie in cookies

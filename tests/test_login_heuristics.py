@@ -142,9 +142,7 @@ def test_selected_method_is_converted_to_a_valid_ephemeral_login_path(monkeypatc
     monkeypatch.setattr(login_learner, "has_captcha", no_captcha)
     method = LoginMethodSummary(id="password", label="ورود با رمز عبور")
 
-    outcome = asyncio.run(
-        heuristics.describe_selected_login_method(Page(), NeverCallLLM(), "market", method)
-    )
+    outcome = asyncio.run(heuristics.describe_selected_login_method(Page(), NeverCallLLM(), "market", method))
 
     assert outcome.path is not None
     assert outcome.path.active_method_id == "password"
@@ -176,9 +174,7 @@ def test_next_phase_is_detected_from_live_dom_without_model(monkeypatch):
 
     monkeypatch.setattr(heuristics, "_visible_items", visible)
 
-    phase, more, reason = asyncio.run(
-        heuristics.describe_next_phase(Page(), NeverCallLLM(), site="market")
-    )
+    phase, more, reason = asyncio.run(heuristics.describe_next_phase(Page(), NeverCallLLM(), site="market"))
 
     assert reason == "ok"
     assert more is False

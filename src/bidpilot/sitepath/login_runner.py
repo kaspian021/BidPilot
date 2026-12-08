@@ -79,6 +79,7 @@ def _cookie_matches(domain: str, host: str) -> bool:
     d, h = _bare(domain.lstrip(".")), _bare(host)
     return bool(d) and (d == h or h.endswith("." + d))
 
+
 _NON_AUTH_COOKIE_NAME = re.compile(
     r"(?:csrf|xsrf|analytics|^_ga(?:$|_)|^_gid$|^_fbp$|"
     r"consent|preference|locale|language|theme|cookie.?notice|tracking)",
@@ -292,9 +293,7 @@ class LoginSession:
 
         parsed = urlsplit(url)
         query_values = [
-            value
-            for values in parse_qs(parsed.query, keep_blank_values=True).values()
-            for value in values
+            value for values in parse_qs(parsed.query, keep_blank_values=True).values() for value in values
         ]
         raw_query_values = [
             unquote(raw_value)
@@ -614,9 +613,7 @@ class LoginSession:
                 # stale per-site selector catalogue are required.
                 self.catalog = await ll.discover_login_methods(self._page, None, self.site)
                 if self.catalog is None:
-                    return LoginOutcome(
-                        "transient", "فرم ورود از کنترل‌های قابل مشاهده قابل تشخیص نیست."
-                    )
+                    return LoginOutcome("transient", "فرم ورود از کنترل‌های قابل مشاهده قابل تشخیص نیست.")
                 current_path = urlsplit(str(self._page.url)).path or "/login"
                 if self.catalog.login_path != current_path:
                     refreshed = await ll.discover_login_methods(self._page, None, self.site)
@@ -1095,8 +1092,7 @@ class LoginSession:
                 if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
             }
             cookie_changed = any(
-                key not in self._initial_cookie_snapshot
-                or self._initial_cookie_snapshot.get(key) != value
+                key not in self._initial_cookie_snapshot or self._initial_cookie_snapshot.get(key) != value
                 for key, value in current.items()
             )
             # The downstream adapter performs the authoritative session check.
@@ -1287,7 +1283,9 @@ class LoginSession:
         ]
         # Prefer root-path cookies when duplicate names exist; the downstream HTTP
         # adapter accepts a Cookie header rather than a browser cookie database.
-        eligible.sort(key=lambda cookie: (str(cookie.get("path") or "/") != "/", len(str(cookie.get("path") or "/"))))
+        eligible.sort(
+            key=lambda cookie: (str(cookie.get("path") or "/") != "/", len(str(cookie.get("path") or "/")))
+        )
         jar_by_name: dict[str, str] = {}
         for cookie in eligible:
             jar_by_name.setdefault(str(cookie["name"]), f"{cookie['name']}={cookie['value']}")
@@ -1298,8 +1296,7 @@ class LoginSession:
                 logging.WARNING,
                 site=self.site,
                 same_site_cookie_count=sum(
-                    bool(cookie.get("name"))
-                    and _cookie_matches(str(cookie.get("domain", "")), host)
+                    bool(cookie.get("name")) and _cookie_matches(str(cookie.get("domain", "")), host)
                     for cookie in cookies
                 ),
                 auth_candidate_cookie_count=sum(_is_auth_cookie(cookie, host) for cookie in cookies),

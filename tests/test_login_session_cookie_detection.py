@@ -84,4 +84,4 @@ async def test_success_does_not_mistake_csrf_cookie_for_authenticated_session():
     outcome = await session._success()
 
     assert outcome.status == "failed"
-    assert "قابل تشخیص نبود" in outcome.message
+    assert "کوکی قابل‌استفاده" in outcome.message

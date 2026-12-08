@@ -195,7 +195,9 @@ class LoginWizard:
                 input_kind=current.kind,
                 reason="session_expired",
             )
-            await self.send("⌛ مهلت ورود تمام شده؛ برای جلوگیری از استفاده از نشست منقضی، دوباره /market را اجرا کن.")
+            await self.send(
+                "⌛ مهلت ورود تمام شده؛ برای جلوگیری از استفاده از نشست منقضی، دوباره /market را اجرا کن."
+            )
             return await self._finish(WizardResult("fallback", reason="transient"))
         renew_deadline = getattr(self.session, "touch_deadline", None)
         if callable(renew_deadline):

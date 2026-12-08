@@ -1076,12 +1076,11 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         )
         analysis = analysis.model_copy(update={"bid_ready": bid_ready, "bid_validation_note": bid_note})
         login_url = urljoin(base_url + "/", analysis.login_path.lstrip("/"))
+        # Confirm the advertised same-origin login endpoint is reachable, but do
+        # not require server-rendered form HTML here. SPAs often render controls
+        # only after JavaScript starts; the runtime browser detector validates the
+        # actual user-facing form when that user connects their own account.
         login_html = await _fetch_public_html(client, login_url, base_url)
-        _login_title, login_snapshot, login_links = _page_snapshot(login_url, login_html)
-        login_text = str(login_snapshot.get("text") or "")
-        login_evidence = login_snapshot.get("controls") or login_links
-        if not login_evidence and not _LOGIN_WORDS.search(login_text):
-            raise ValueError("صفحه ورود تشخیص‌داده‌شده نشانه قابل مشاهده‌ای از فرآیند ورود ندارد.")
         login_profile = await _analyze_login_profile(login_html, login_url, llm, site="pending")
         analysis = analysis.model_copy(update={"login_profile": login_profile})
     except Exception as exc:

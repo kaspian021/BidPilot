@@ -186,6 +186,9 @@ class LoginSession:
         # Compare the real first-party cookie jar before/after authentication. Cookie
         # names are site-defined and must not be used as an auth-classification rule.
         self._initial_cookie_snapshot: dict[tuple[str, str, str], str] = {}
+        # A separate baseline is captured immediately before each submit phase so
+        # a pre-auth cookie issued during an earlier OTP step cannot prove this one.
+        self._submit_cookie_snapshot: dict[tuple[str, str, str], str] | None = None
 
     @staticmethod
     def _url_location(url: str) -> tuple[str, str]:
@@ -1107,6 +1110,28 @@ class LoginSession:
             self._submit_navigation_seen = False
             self._last_next_phase_probe_elapsed = float("-inf")
             self._same_form_after_submit_logged = False
+            # Snapshot only auth-candidate cookies immediately before this
+            # phase's click; earlier phases may have set temporary challenge state.
+            try:
+                current_cookies = await page.context.cookies()
+                self._submit_cookie_snapshot = {
+                    (
+                        str(cookie.get("domain") or "").casefold(),
+                        str(cookie.get("path") or "/"),
+                        str(cookie.get("name") or ""),
+                    ): str(cookie.get("value") or "")
+                    for cookie in current_cookies
+                    if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
+                }
+            except Exception as exc:  # noqa: BLE001 - fail closed on cookie evidence
+                self._submit_cookie_snapshot = None
+                obs.event(
+                    "login_submit_cookie_snapshot_failed",
+                    logging.INFO,
+                    site=self.site,
+                    phase=self.phase,
+                    error_type=type(exc).__name__,
+                )
             url_before_click = str(page.url)
             self._monitor_external_auth = True
             submit_click_started = True
@@ -1259,8 +1284,9 @@ class LoginSession:
                 for cookie in cookies
                 if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
             }
-            cookie_changed = any(
-                key not in self._initial_cookie_snapshot or self._initial_cookie_snapshot.get(key) != value
+            baseline = self._submit_cookie_snapshot
+            cookie_changed = baseline is not None and any(
+                key not in baseline or baseline.get(key) != value
                 for key, value in current.items()
             )
             return cookie_changed

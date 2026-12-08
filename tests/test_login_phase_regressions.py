@@ -180,7 +180,10 @@ def test_next_phase_uses_fresh_visible_dom_without_llm(monkeypatch):
         assert phase.inputs[0].selector == "#code"
         assert phase.submit_selector == "#verify"
 
-    run(go())def test_next_phase_rejects_non_unique_selectors_from_dom_snapshot(monkeypatch):
+    run(go())
+
+
+def test_next_phase_rejects_non_unique_selectors_from_dom_snapshot(monkeypatch):
     from bidpilot.sitepath import login_heuristics
 
     items = [
@@ -213,7 +216,10 @@ def test_next_phase_uses_fresh_visible_dom_without_llm(monkeypatch):
         assert phase is None
         assert reason == "no_next_phase"
 
-    run(go())def test_generic_visible_error_does_not_produce_bad_login(monkeypatch):
+    run(go())
+
+
+def test_generic_visible_error_does_not_produce_bad_login(monkeypatch):
     session = LoginSession(
         site="example",
         base_url="https://example.test",

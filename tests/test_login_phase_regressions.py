@@ -891,7 +891,7 @@ class _LoginEvidencePage:
 def test_redirect_without_auth_marker_or_changed_cookie_is_not_login_success():
     session = LoginSession(site="example", base_url="https://example.test", path=_otp_path())
     cookie = {"domain": "example.test", "path": "/", "name": "auth-session", "value": "same"}
-    session._initial_cookie_snapshot = {("example.test", "/", "auth-session"): "same"}
+    session._submit_cookie_snapshot = {("example.test", "/", "auth-session"): "same"}
     session._page = _LoginEvidencePage(
         url="https://example.test/dashboard",
         body="داشبورد",
@@ -903,7 +903,7 @@ def test_redirect_without_auth_marker_or_changed_cookie_is_not_login_success():
 
 def test_changed_first_party_auth_cookie_is_positive_login_candidate():
     session = LoginSession(site="example", base_url="https://example.test", path=_otp_path())
-    session._initial_cookie_snapshot = {("example.test", "/", "auth-session"): "old"}
+    session._submit_cookie_snapshot = {("example.test", "/", "auth-session"): "old"}
     session._page = _LoginEvidencePage(
         url="https://example.test/dashboard",
         body="داشبورد",
@@ -916,7 +916,7 @@ def test_changed_first_party_auth_cookie_is_positive_login_candidate():
 def test_explicit_logout_marker_is_positive_login_evidence_without_cookie_change():
     path = _otp_path().model_copy(update={"logged_in_markers": ["خروج از حساب"]})
     session = LoginSession(site="example", base_url="https://example.test", path=path)
-    session._initial_cookie_snapshot = {("example.test", "/", "auth-session"): "same"}
+    session._submit_cookie_snapshot = {("example.test", "/", "auth-session"): "same"}
     session._page = _LoginEvidencePage(
         url="https://example.test/dashboard",
         body="داشبورد | خروج از حساب",

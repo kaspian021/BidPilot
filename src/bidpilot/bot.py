@@ -750,7 +750,10 @@ class BotService:
             _, index, choice_index = (data.split(":") + ["", "", ""])[:3]
             flow = self._flows.get(chat)
             if not flow or str(flow.index) != index:
-                await self.send(chat_id, "این گزینه مربوط به پرسش فعلی نیست. /cancel و دوباره تلاش کن.")
+                await self.send(
+                    chat_id,
+                    "این دکمه مربوط به مرحلهٔ قبلی است و دیگر فعال نیست؛ برای شروع دوباره /market را بزن.",
+                )
                 return
             question = flow.current
             if question is None:

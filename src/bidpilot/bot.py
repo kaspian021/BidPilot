@@ -4703,30 +4703,32 @@ class BotService:
             # The wizard already sent the short user-facing paused notice.
             return
         if result.status != "ok" and result.reason == "bad_login":
-            try:
-                from .sitepath.login_manager import get_login_manager
+            if not getattr(wizard.session, "catalog_mode", False):
+                try:
+                    from .sitepath.login_manager import get_login_manager
 
-                manager = get_login_manager()
-                state = manager.state(site)
-                if state.get("login_state") == "relearning" and str(state.get("relogin_owner") or "") == str(
-                    chat_id
-                ):
-                    # Release the atomic learning lease but keep the pending path for a retry.
-                    manager.mark_paused(
+                    manager = get_login_manager()
+                    state = manager.state(site)
+                    if state.get("login_state") == "relearning" and str(
+                        state.get("relogin_owner") or ""
+                    ) == str(chat_id):
+                        manager.mark_paused(
+                            site,
+                            reason="bad_login_attempts_exhausted",
+                            owner_id=chat_id,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "could not release login-learning lease site=%s error_type=%s",
                         site,
-                        reason="bad_login_attempts_exhausted",
-                        owner_id=chat_id,
+                        type(exc).__name__,
                     )
-            except Exception as exc:  # noqa: BLE001
-                log.warning(
-                    "could not release login-learning lease site=%s error_type=%s", site, type(exc).__name__
-                )
             await self.send(
                 chat_id,
                 "❌ سایت اطلاعات ورود را نپذیرفت. مشخصات حساب را بررسی کن و بعداً دوباره /market را اجرا کن.",
             )
             return
-        if result.status != "ok":
+        if result.status != "ok" and not getattr(wizard.session, "catalog_mode", False):
             try:
                 from .sitepath.login_manager import get_login_manager
 
@@ -4743,13 +4745,11 @@ class BotService:
                         )
                     else:
                         manager.mark_manual_only(
-                            site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
+                            site, reason=f"manual_login_required:{result.reason}", owner_id=chat_id
                         )
                 elif state.get("login_state") == "relearning" and str(
                     state.get("relogin_owner") or ""
                 ) == str(chat_id):
-                    # This lease protects only first-time catalogue discovery. A failed
-                    # individual method must not pause other verified methods for the site.
                     manager.mark_paused(
                         site, reason=f"catalogue_not_proven:{result.status}", owner_id=chat_id
                     )
@@ -4774,12 +4774,12 @@ class BotService:
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id, site=site, login_wizard=wizard)
             return
-        # A transient discovery failure (for example an exhausted model quota) must
-        # not silently force the user into cookie entry. Offer explicit, clickable choices.
+        # A local DOM detector may fail closed for an unfamiliar form, CAPTCHA
+        # or external identity provider. Offer the explicit user-owned session path.
         await self.send(
             chat_id,
-            f"⚠️ تحلیل ورود خودکار «{escape(site_label(site))}» کامل نشد. "
-            "می‌توانی تحلیل را دوباره اجرا کنی یا نشست فعلی خودت را متصل کنی. "
+            f"⚠️ ورود خودکار «{escape(site_label(site))}» از این صفحه قابل انجام نبود. "
+            "می‌توانی پس از ورود مستقیم به سایت، نشست شخصی خودت را متصل کنی. "
             "کوکی فقط پس از بررسی آداپتور همین سایت پذیرفته می‌شود.",
             reply_markup={
                 "inline_keyboard": [

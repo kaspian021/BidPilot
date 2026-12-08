@@ -1228,9 +1228,16 @@ class LoginSession:
         )
         if (self.path.expects_more or discover_unpredicted_phase) and elapsed > 1.5:
             if len(self.path.phases) >= 3:
+                obs.event(
+                    "login_runtime_phase_limit_reached",
+                    logging.WARNING,
+                    site=self.site,
+                    phase_count=len(self.path.phases),
+                    source="live_dom",
+                )
                 return LoginOutcome(
-                    "structural",
-                    "مسیر ورود بیش از سقف سه مرحلهٔ پشتیبانی‌شده ادامه دارد؛ مسیر باید دوباره تحلیل شود.",
+                    "transient",
+                    "این سایت بیش از سه مرحلهٔ ورود دارد و این نوع ورود فعلاً به‌صورت خودکار پشتیبانی نمی‌شود.",
                     path=self.path,
                 )
             phase, more, reason = await ll.describe_next_phase(page, None, site=self.site)
@@ -1240,40 +1247,18 @@ class LoginSession:
                 if next_selectors == current_selectors:
                     return None
             if phase is None:
-                if reason.startswith("blocked:rejected"):
-                    # The model's interpretation is not evidence that credentials were
-                    # rejected. Explicit rejection notices were already checked above.
-                    # Without a matching visible notice, keep the result unconfirmed.
-                    obs.event(
-                        "login_next_phase_rejection_unverified",
-                        logging.WARNING,
-                        site=self.site,
-                        phase=self.phase,
-                        reason_code="model_claim_without_visible_auth_notice",
-                    )
-                    return LoginOutcome(
-                        "transient",
-                        "سایت نتیجهٔ ورود را تأیید نکرد؛ اطلاعات واردشده لزوماً اشتباه نیست.",
-                        path=self.path,
-                    )
-                if reason.startswith("blocked:"):
-                    return LoginOutcome(
-                        "structural",
-                        "پس از ارسال، مرحلهٔ ورود بعدی به‌صورت ایمن قابل‌شناسایی نبود؛ مسیر باید دوباره تحلیل شود.",
-                        path=self.path,
-                    )
-                if reason.startswith("llm_error:"):
-                    return LoginOutcome(
-                        "transient",
-                        "تحلیل مرحلهٔ بعدی موقتاً در دسترس نبود؛ وضعیت ورود قطعی نیست.",
-                        path=self.path,
-                    )
-                # The path explicitly expected another phase, but two bounded attempts
-                # could not identify it from unique, observed selectors. Treat this as
-                # route drift: never ask the user to retry stale inputs on the old screen.
+                obs.event(
+                    "login_runtime_next_phase_unrecognized",
+                    logging.WARNING,
+                    site=self.site,
+                    phase=self.phase,
+                    reason_code=reason or "no_next_phase",
+                    source="live_dom",
+                )
                 return LoginOutcome(
-                    "structural",
-                    "مرحلهٔ بعدی ورود از روی کنترل‌های قابل‌مشاهده قابل‌شناسایی نبود؛ مسیر باید دوباره تحلیل شود.",
+                    "transient",
+                    "فرم مرحلهٔ بعدی ورود از روی کنترل‌های قابل‌مشاهده با اطمینان قابل‌شناسایی نیست؛ "
+                    "برای جلوگیری از ارسال اشتباه اطلاعات، ورود خودکار این صفحه متوقف شد.",
                     path=self.path,
                 )
             safety_status, safety_error = await self._phase_safety_check(phase)

@@ -85,69 +85,18 @@ class LoginWizard:
 
     # ------------------------------------------------------------------ start
     async def start(self) -> WizardResult | None:
-        state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
-        owner = str(state.get("relogin_owner") or "")
-        if state.get("login_state") == "relearning" and owner and owner != self.requester_id:
-            if self.send_hourglass is not None:
-                await self.send_hourglass()
-            await self.send(
-                f"مسیر ورود «{escape(self.label)}» در حال به‌روزرسانی توسط کاربر دیگری است؛ "
-                "تا پایان آزمون از این سایت استفاده نمی‌کنیم."
-            )
-            return await self._finish(WizardResult("paused", reason="relearning_by_other"))
-        current_state = state.get("login_state")
-        pending = self.manager.pending(self.site) if hasattr(self.manager, "pending") else None
-        # Reuse a provisional path after bad credentials/cancellation; re-run live
-        # discovery for manual-only verdicts so stale/false positives can be corrected.
-        force_learn = (
-            current_state in {"paused", "relearning", "unlearned", "manual_only"} and pending is None
-        )
-        if current_state in {"paused", "unlearned", "manual_only"} and hasattr(
-            self.manager, "mark_relearning"
-        ):
-            reason = {
-                "unlearned": "initial_login_learning",
-                "manual_only": "recheck_manual_only",
-            }.get(current_state, "retry_after_pause")
-            claimed = self.manager.mark_relearning(self.site, owner_id=self.requester_id, reason=reason)
-            if claimed is False:
-                await self.send(
-                    "⏳ کاربر دیگری همین حالا تحلیل ورود این سایت را آغاز کرده است؛ تا پایان آزمون صبر کن."
-                )
-                return await self._finish(WizardResult("paused", reason="relearning_claimed"))
-        elif current_state == "relearning" and not owner and hasattr(self.manager, "mark_relearning"):
-            claimed = self.manager.mark_relearning(
-                self.site, owner_id=self.requester_id, reason="recover_unowned_lease"
-            )
-            if claimed is False:
-                await self.send("⏳ تحلیل ورود این سایت در حال انجام است؛ این سایت فعلاً متوقف می‌ماند.")
-                return await self._finish(WizardResult("paused", reason="relearning_claimed"))
-        known = (
-            self.manager.stored(self.site) is not None
-            or (
-                current_state == "unlearned"
-                and hasattr(self.manager, "registered_profile")
-                and self.manager.registered_profile(self.site) is not None
-            )
-        ) and not force_learn
-        # If registration already analysed this custom site's public login page,
-        # the wizard reuses that draft but still proves it with a real user login.
-        seeded = (
-            current_state == "unlearned"
-            and hasattr(self.manager, "registered_profile")
-            and self.manager.registered_profile(self.site) is not None
-        )
+        """Open the current login page and inspect its visible form without an LLM."""
         await self.send(
-            f"🔎 {'در حال آماده‌سازی مسیر تحلیل‌شده' if seeded else 'در حال آماده‌سازی ورود' if known else 'در حال بررسی صفحهٔ ورود'} «{escape(self.label)}» …\n"
-            f"<i>{'مسیر اولیه هنگام ثبت سایت تحلیل شده؛ اکنون ورود واقعی را آزمایش می‌کنیم.' if seeded else 'چند ثانیه' if known else 'برای اولین بار چند دقیقه طول می‌کشد؛ بعد از این برای همه سریع است'}.</i>"
+            f"🔎 صفحه ورود «{escape(self.label)}» را باز می‌کنم و فرم واقعی همین سایت را بررسی می‌کنم…\n"
+            "<i>تشخیص فرم به‌صورت محلی انجام می‌شود و برای ورود عادی منتظر تحلیل هوش مصنوعی نمی‌مانیم.</i>"
         )
         self.session, self.version = self.manager.new_session(
             site=self.site,
             base_url=self.base_url,
             login_url=self.login_url,
-            llm=self.llm,
+            llm=None,
             user_agent=self.user_agent,
-            force_learn=force_learn,
+            force_learn=False,
             catalog_mode=True,
         )
         outcome = await self.session.open()
@@ -158,7 +107,11 @@ class LoginWizard:
         """Called with each message of the user while the wizard is active."""
         if self.finished or self.session is None or (not self.inputs and not self.method_options):
             return None
-        state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
+        state = (
+            self.manager.state(self.site)
+            if not getattr(self.session, "catalog_mode", False) and hasattr(self.manager, "state")
+            else {}
+        )
         owner = str(state.get("relogin_owner") or "")
         if state.get("login_state") == "relearning" and owner and owner != self.requester_id:
             await self.send(
@@ -184,13 +137,13 @@ class LoginWizard:
                 self.method_options = []
                 return await self._finish(WizardResult("fallback", reason="manual_cookie"))
             catalog_mode = getattr(self.session, "catalog_mode", False)
-            if catalog_mode and self.manager.method_state(self.site, selected.id) == "manual_only":
+            if not catalog_mode and self.manager.method_state(self.site, selected.id) == "manual_only":
                 await self.send(
                     "🔐 این روش فعلاً برای ورود خودکار قابل استفاده نیست. "
                     "یک روش دیگر را انتخاب کن؛ در غیر این صورت می‌توانی نشست شخصی را پس از ورود مستقیم از /market متصل کنی."
                 )
                 return None
-            if catalog_mode and self.manager.stored_method(self.site, selected.id) is None:
+            if not catalog_mode and self.manager.stored_method(self.site, selected.id) is None:
                 claimed = self.manager.claim_method_learning(
                     self.site,
                     selected.id,
@@ -306,22 +259,10 @@ class LoginWizard:
 
     async def _handle(self, outcome: LoginOutcome) -> WizardResult | None:
         assert self.session is not None
-        if getattr(self.session, "catalog_mode", False):
-            if outcome.catalog is not None:
-                self._release_method_lease("catalogue_refreshed")
-                if self.session.selected_method_id:
-                    self.session.selected_method_id = ""
-                self.manager.save_catalog(self.site, outcome.catalog, owner_id=self.requester_id)
-            elif outcome.status == "structural" and self.session.selected_method_id:
-                self.manager.record_method(
-                    self.site,
-                    self.session.selected_method_id,
-                    getattr(self.session, "selected_version", None),
-                    self.session,
-                    outcome,
-                )
-        else:
+        if not getattr(self.session, "catalog_mode", False):
             self.manager.record(self.site, self.version, self.session, outcome, owner_id=self.requester_id)
+        # Adaptive login routes are intentionally ephemeral: no site-wide
+        # selectors, catalogue snapshots or per-method route files are persisted.
         try:
             from .. import obs
 
@@ -337,7 +278,11 @@ class LoginWizard:
             )
         except Exception:  # noqa: BLE001
             pass
-        if outcome.status in {"need_input", "choose_method"} and outcome.path is not None:
+        if (
+            not getattr(self.session, "catalog_mode", False)
+            and outcome.status in {"need_input", "choose_method"}
+            and outcome.path is not None
+        ):
             state = self.manager.state(self.site) if hasattr(self.manager, "state") else {}
             if state.get("login_state") == "relearning" and hasattr(self.manager, "save_pending"):
                 try:
@@ -366,7 +311,7 @@ class LoginWizard:
         if (
             outcome.status == "structural"
             and outcome.path is not None
-            and getattr(self.session, "catalog_mode", False)
+            and not getattr(self.session, "catalog_mode", False)
             and self.session.selected_method_id
         ):
             if not self.method_lease_claimed:
@@ -456,7 +401,7 @@ class LoginWizard:
                 self.method_options.append(_CookieMethodOption())
             lines = [
                 f"🔐 <b>روش‌های ورود شناسایی‌شده برای «{escape(self.label)}»</b>",
-                "روش‌ها در فهرست سراسری همین سایت ثبت شده‌اند. یکی را انتخاب کن:",
+                "روش‌ها از فرم زنده همین صفحه تشخیص داده شده‌اند. یکی را انتخاب کن:",
             ]
             recommended_id = (
                 self.session.catalog.recommended_method_id
@@ -491,8 +436,7 @@ class LoginWizard:
                 lines.append(f"⭐ دلیل پیشنهاد: {escape(self.session.catalog.recommendation_reason)}")
             lines.append("برای انتخاب، روی دکمهٔ روش موردنظر بزن؛ برای لغو /cancel.")
             lines.append(
-                "پس از انتخاب، جزئیات همان روش تحلیل می‌شود؛ مسیر آن فقط بعد از ورود موفق و تأییدشده "
-                "برای همهٔ کاربران ذخیره خواهد شد."
+                "پس از انتخاب، همان فرم با قواعد محلی بررسی می‌شود؛ هیچ رمز یا نشست کاربری در مسیر مشترک سایت ذخیره نمی‌شود."
             )
             if self.send_options is not None:
                 await self.send_options("\n".join(lines), {"inline_keyboard": keyboard})

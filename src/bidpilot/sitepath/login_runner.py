@@ -266,12 +266,26 @@ class LoginSession:
             )
 
     def _leaks_secret(self, url: str) -> bool:
+        """Detect credentials in URL components without matching short values by substring."""
         if not self._secrets:
             return False
-        from urllib.parse import unquote_plus
+        from urllib.parse import parse_qs, unquote_plus
 
-        haystack = unquote_plus(url)
-        return any(secret in haystack or secret in url for secret in self._secrets)
+        parsed = urlsplit(url)
+        query_values = [
+            value
+            for values in parse_qs(parsed.query, keep_blank_values=True).values()
+            for value in values
+        ]
+        path_segments = [unquote_plus(part) for part in parsed.path.split("/") if part]
+        exact_values = {*query_values, *path_segments}
+        decoded_query = unquote_plus(parsed.query)
+        return any(
+            secret in exact_values
+            or (len(secret) >= 4 and secret in decoded_query)
+            for secret in self._secrets
+            if secret
+        )
 
     async def _guard_external_request(self, route: Any) -> None:
         """Block third-party requests; only classify actual navigation/auth traffic."""
@@ -916,7 +930,7 @@ class LoginSession:
                     detail=scrub_sensitive(safety_error)[:160],
                 )
                 return LoginOutcome(safety_status, safety_error, path=self.path)
-            self._secrets = [v for v in values if len(v) >= 4]
+            self._secrets = [v for v in values if v]
             self._secret_in_url = False
             for item, value in zip(phase.inputs, values, strict=True):
                 control = page.locator(item.selector).first
@@ -1038,20 +1052,6 @@ class LoginSession:
                 re.IGNORECASE,
             )
             if current_path == login_path or auth_route:
-                return False
-            # A fresh login/password/OTP control is also a next step, even when
-            # the website puts all steps under an uninformative URL.
-            try:
-                fresh_auth_controls = await page.locator(
-                    'input[type="password"],'
-                    'input[autocomplete*="one-time-code" i],'
-                    'input[name*="otp" i],'
-                    'input[name*="verification" i],'
-                    'input[name*="password" i]'
-                ).count()
-            except Exception:
-                fresh_auth_controls = 0
-            if fresh_auth_controls:
                 return False
             # The downstream adapter is the final authority. A same-site
             # redirect to a page without authentication controls is enough to

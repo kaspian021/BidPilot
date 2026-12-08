@@ -835,7 +835,6 @@ def test_submit_timeout_without_request_or_navigation_fails_closed(monkeypatch):
     run(go())
 
 
-
 class _LoginEvidenceLocator:
     first = None
 

@@ -10,7 +10,6 @@ attempt instead of maintaining per-site selector playbooks.
 from __future__ import annotations
 
 import json
-import logging
 import re
 from collections import defaultdict
 from typing import Any
@@ -18,9 +17,7 @@ from urllib.parse import urljoin, urlsplit
 
 from .. import obs
 from .login_catalog import LoginMethodCatalog, LoginMethodSummary, parse_login_catalog
-from .login_schema import LoginInput, LoginMethodOption, LoginPath, LoginPhase, parse_login_path
-
-log = logging.getLogger(__name__)
+from .login_schema import LoginInput, LoginMethodOption, LoginPhase, parse_login_path
 
 _OTP = re.compile(
     r"(?:otp|one[\s_-]?time|verification|verify|security[\s_-]?code|"
@@ -121,7 +118,8 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
     """Build safe phases for visible form groups, preferring explicit submit controls."""
     groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for item in items:
-        if _is_input(item) or item.get("t") in {"button", "a"} or item.get("role") == "button":
+        is_submit_input = item.get("t") == "input" and str(item.get("type") or "").casefold() in {"submit", "image"}
+        if _is_input(item) or is_submit_input or item.get("t") in {"button", "a"} or item.get("role") == "button":
             groups[int(item.get("f", -1))].append(item)
 
     candidates: list[tuple[LoginPhase, str, str, str]] = []

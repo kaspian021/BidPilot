@@ -456,7 +456,7 @@ class LoginSession:
             "login_open_started",
             logging.INFO,
             site=self.site,
-            route_source="stored" if self.path is not None else "ai_discovery",
+            route_source="stored" if self.path is not None else "live_dom",
             host=target.hostname or "",
             path=target.path or "",
         )
@@ -583,6 +583,10 @@ class LoginSession:
                     self.catalog = refreshed
                 # Only the method catalogue is returned here. Detailed selectors and
                 # input phases are learned after the user selects one specific method.
+                if len(self.catalog.methods) == 1:
+                    # Avoid an unnecessary extra Telegram round-trip when only one
+                    # safe login method is currently visible.
+                    return await self.select_catalog_method(self.catalog.methods[0].id)
                 return LoginOutcome(
                     "choose_method",
                     "روش‌های ورود این سایت شناسایی شدند.",
@@ -1048,11 +1052,16 @@ class LoginSession:
                 if cookie.get("name")
                 and _cookie_matches(str(cookie.get("domain", "")), urlsplit(self.base_url).hostname or "")
             }
-            return any(
+            cookie_changed = any(
                 key not in self._initial_cookie_snapshot
                 or self._initial_cookie_snapshot.get(key) != value
                 for key, value in current.items()
             )
+            # The downstream adapter performs the authoritative session check.
+            # A same-site redirect away from the login screen with its form gone
+            # is sufficient evidence to try that check even when the site reuses
+            # an unchanged session-cookie value.
+            return cookie_changed or current_path != login_path
         except Exception:  # noqa: BLE001 - navigating
             return False
 
@@ -1060,6 +1069,12 @@ class LoginSession:
         assert self.path is not None and self._page is not None
         page, start = self._page, time.monotonic()
         while (elapsed := time.monotonic() - start) < _SETTLE_S:
+            if self._secret_in_url:
+                return LoginOutcome(
+                    "unsafe_form",
+                    "سایت می‌خواست اطلاعات ورود را در آدرس صفحه ارسال کند؛ درخواست پیش از خروج از مرورگر مسدود شد.",
+                    path=self.path,
+                )
             await asyncio.sleep(0.5)
             # Never submit or continue credentials on an external identity provider.
             if not same_site(str(page.url), self.base_url) or self._external_request_blocked:

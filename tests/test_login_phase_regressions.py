@@ -864,6 +864,8 @@ class _LoginEvidencePage:
         self.context = _LoginEvidenceContext(cookies or [])
 
     async def evaluate(self, script, *args):
+        self.last_script = script
+        self.last_args = args
         if args:
             return {
                 "submit_present": True,
@@ -949,5 +951,6 @@ def test_submit_state_diagnostics_are_redacted_and_report_captcha_readiness(monk
     assert "selector" not in fields
     assert "password" not in fields
     assert "value" not in fields
-
-    script = next(arg for arg in [None] if arg is not None) if False else None
+    assert page.last_args == ("#continue",)
+    assert ".value" not in page.last_script
+    assert "innerText" not in page.last_script

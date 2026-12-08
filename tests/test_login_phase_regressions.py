@@ -550,6 +550,25 @@ def test_browser_diagnostics_log_blocked_external_scripts_without_url_secrets(mo
     assert fields["resource_type"] == "script"
     assert "<redacted>" in fields["path"]
     assert "private-query-token" not in repr(captured)
+
+    class SubmitRequest:
+        resource_type = "xhr"
+        method = "POST"
+        url = "https://market.example.test/api/login?state=private-query-token"
+
+        def is_navigation_request(self):
+            return False
+
+    session._monitor_external_auth = True
+    handlers["request"](SubmitRequest())
+    submit_events = [item for item in captured if item[0] == "login_browser_submit_request"]
+    assert len(submit_events) == 1
+    submit_fields = submit_events[0][2]
+    assert submit_fields["method"] == "POST"
+    assert submit_fields["path"] == "/api/login"
+    assert submit_fields["resource_type"] == "xhr"
+    assert "private-query-token" not in repr(submit_events)
+    assert session._submit_request_count == 1
     assert ("login_browser_diagnostics_attached", logging.INFO, {"site": "market"}) in captured
 
 

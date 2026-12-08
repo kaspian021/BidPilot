@@ -215,7 +215,7 @@ def test_first_custom_site_login_reuses_registration_analysis_as_inactive_seed(t
     assert not manager.is_available(site)
 
 
-def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
+def test_live_login_engine_is_available_without_persisting_a_shared_route(tmp_path):
     from bidpilot.sitepath.login_manager import LoginPathManager
     from bidpilot.sitepath.login_runner import LoginOutcome
     from bidpilot.sitepath.login_schema import parse_login_path
@@ -234,11 +234,12 @@ def test_login_route_stays_provisional_until_a_real_login_succeeds(tmp_path):
     )
     manager = LoginPathManager(PlaybookStore(tmp_path, suffix=".login", parser=parse_login_path))
 
-    # First AI analysis is persisted as a draft but never used for other users/bids.
+    # The live DOM engine is available as soon as the marketplace is registered;
+    # the user's ephemeral form selectors are never required in the shared store.
+    assert manager.is_available("ponisha")
     version = manager.save_pending("ponisha", parsed, owner_id="777")
     assert manager.store.active("ponisha") is None
     assert manager.pending("ponisha")[0] == version
-    assert not manager.is_available("ponisha")
     assert manager.state("ponisha")["login_state"] == "relearning"
 
     # A wrong password must not activate or discard the sanitized draft.

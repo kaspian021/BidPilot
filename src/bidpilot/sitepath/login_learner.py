@@ -18,7 +18,7 @@ from .. import obs
 from ..jsonparse import parse_json_object
 from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
-from .login_catalog import LoginMethodCatalog, LoginMethodSummary, parse_login_catalog
+from .login_catalog import LoginMethodCatalog, LoginMethodSummary
 from .login_schema import LoginMethodOption, LoginPath, LoginPhase, parse_login_path
 from .schema import PlaybookError
 

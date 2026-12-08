@@ -31,7 +31,7 @@ _IDENTIFIER = re.compile(
     re.IGNORECASE,
 )
 _SUBMIT = re.compile(
-    r"(?:sign[\s_-]?in|log[\s_-]?in|continue|next|submit|verify|send|"
+    r"(?:sign[\s_-]?in|log[\s_-]?in|continue|next|submit|verify|send|ثبت|تکمیل|"
     r"ورود|ادامه|مرحله\s*بعد|تأیید|تایید|ارسال|دریافت\s*کد)",
     re.IGNORECASE,
 )
@@ -119,7 +119,12 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
             groups[int(item.get("f", -1))].append(item)
 
     candidates: list[tuple[LoginPhase, str, str, str]] = []
-    for _form_index, group in groups.items():
+    has_form_controls = any(index >= 0 and any(_is_input(item) for item in group) for index, group in groups.items())
+    for form_index, group in groups.items():
+        # Do not combine unrelated, unowned widgets when the page already
+        # exposes a real credential form.
+        if form_index < 0 and has_form_controls:
+            continue
         fields = [item for item in group if _is_input(item) and item.get("s")]
         buttons = [item for item in group if _button_score(item) >= 0 and item.get("s")]
         if not fields or not buttons:

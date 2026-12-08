@@ -1003,6 +1003,7 @@ class LoginSession:
                 "زمان انتظار پاسخ تمام شد؛ برای امنیت نشست ورود بسته شد. دوباره /market را اجرا کن.",
             )
         page, phase = self._page, self.path.phases[self.phase]
+        submit_click_started = False
         obs.event(
             "login_submit_started",
             logging.INFO,
@@ -1104,9 +1105,25 @@ class LoginSession:
             self._same_form_after_submit_logged = False
             url_before_click = str(page.url)
             self._monitor_external_auth = True
+            submit_click_started = True
             await page.locator(phase.submit_selector).first.click(timeout=_LOGIN_CLICK_TIMEOUT_MS)
         except Exception as exc:  # noqa: BLE001 - preserve outcomes if the click already caused navigation
             error_type = type(exc).__name__
+            if not submit_click_started:
+                self._monitor_external_auth = False
+                obs.event(
+                    "login_submit_exception",
+                    logging.ERROR,
+                    site=self.site,
+                    stage="before_submit_click",
+                    error_type=error_type,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
+                return LoginOutcome(
+                    "structural",
+                    f"آماده‌سازی فرم ورود کامل نشد ({error_type}).",
+                    path=self.path,
+                )
             url_after_click = str(getattr(page, "url", "") or "")
             url_changed = bool(url_after_click and url_after_click != locals().get("url_before_click", url_after_click))
             submit_visible = False

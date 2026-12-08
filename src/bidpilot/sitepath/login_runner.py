@@ -996,13 +996,6 @@ class LoginSession:
         try:
             body = str(await page.evaluate("() => (document.body ? document.body.innerText : '')"))
             folded = " ".join(body.casefold().split())
-            login_only = any(
-                marker.casefold() in folded
-                for marker in ("ورود به حساب", "ورود به سایت", "sign in", "log in", "login")
-            )
-            if login_only:
-                return False
-
             # Model-suggested markers are only candidates; each must occur in the
             # real response. Generic markers are a conservative fallback for sites
             # whose login page did not expose a post-login label before authentication.

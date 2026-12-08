@@ -236,32 +236,17 @@ def test_custom_site_is_invisible_until_admin_approval(tmp_path):
     assert [x["site_id"] for x in registry.approved()] == [pending["site_id"]]
 
 
-def test_pending_custom_site_binds_login_profile_to_stable_site_id(tmp_path):
-    from bidpilot.sitepath.login_schema import parse_login_path
-
-    profile = parse_login_path(
-        {
-            "login_path": "/login",
-            "phases": [
-                {
-                    "inputs": [{"kind": "identifier", "label": "ایمیل", "selector": "#email"}],
-                    "submit_selector": "#submit",
-                }
-            ],
-            "logged_in_markers": ["خروج از حساب"],
-        },
-        site="pending",
-    )
+def test_pending_custom_site_does_not_persist_a_login_playbook(tmp_path):
     registry = SiteRegistryStore(tmp_path)
     record = registry.create_pending(
         "https://marketplace-with-login-profile.example.org",
-        good_analysis(login_profile=profile),
+        good_analysis(),
         requested_by="123",
     )
     saved = SiteAnalysis.model_validate(record["analysis"])
-    assert saved.login_profile is not None
-    assert saved.login_profile.site == record["site_id"]
-    assert saved.login_profile.site != "pending"
+    # The login form is rendered and detected independently for each user's
+    # browser session. Shared site records contain no CSS selectors or phases.
+    assert saved.login_profile is None
 
 
 def test_rejected_site_never_enters_approved_registry(tmp_path):

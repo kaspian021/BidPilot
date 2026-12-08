@@ -1798,3 +1798,47 @@ class LoginSession:
         )
         jar_by_name: dict[str, str] = {}
         for cookie in eligible:
+            jar_by_name.setdefault(str(cookie["name"]), f"{cookie['name']}={cookie['value']}")
+        jar = list(jar_by_name.values())
+        if not jar:
+            self._event(
+                "login_session_cookie_not_identified",
+                logging.WARNING,
+                site=self.site,
+                same_site_cookie_count=sum(
+                    bool(cookie.get("name")) and _cookie_matches(str(cookie.get("domain", "")), host)
+                    for cookie in cookies
+                ),
+                auth_candidate_cookie_count=sum(_is_auth_cookie(cookie, host) for cookie in cookies),
+                reason_code="no_first_party_cookies_for_http_adapter",
+            )
+            return LoginOutcome(
+                "failed",
+                "ورود مرورگر انجام شد، اما سایت نشست کوکی قابل‌استفاده برای اتصال به آداپتور صادر نکرد؛ "
+                "این نوع ورود فعلاً از مسیر HTTP ربات قابل استفاده نیست.",
+                path=self.path,
+            )
+        self._event(
+            "login_session_cookies_captured",
+            logging.INFO,
+            site=self.site,
+            cookie_count=len(jar),
+            cookie_names=sorted(jar_by_name)[:30],
+            selection="same_site_cookie_jar",
+        )
+        if self.path.methods and self.path.active_method_id:
+            completed = [
+                option.model_copy(
+                    update={
+                        "phases": self.path.phases,
+                        "logged_in_markers": self.path.logged_in_markers,
+                        "user_note": self.path.user_note,
+                        "expects_more": False,
+                    }
+                )
+                if option.id == self.path.active_method_id
+                else option
+                for option in self.path.methods
+            ]
+            self.path = self.path.model_copy(update={"methods": completed, "expects_more": False})
+        return LoginOutcome("ok", "ورود انجام شد.", cookie_header="; ".join(jar), path=self.path)

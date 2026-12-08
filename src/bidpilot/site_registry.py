@@ -26,7 +26,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .jsonparse import parse_json_object
-from .sitepath.login_schema import LoginPath, parse_login_path
+from .sitepath.login_schema import LoginPath
 from .sitepath.schema import check_selector
 
 log = logging.getLogger(__name__)

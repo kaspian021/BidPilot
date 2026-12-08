@@ -93,7 +93,7 @@ def _is_auth_cookie(cookie: dict[str, Any], host: str) -> bool:
         and not _NON_AUTH_COOKIE_NAME.search(name)
         and _cookie_matches(str(cookie.get("domain") or ""), host)
         and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
-        and not any(char in value for char in ("\\r", "\\n", ";"))
+        and not any(char in value for char in ("\r", "\n", ";"))
     )
 
 
@@ -1072,8 +1072,8 @@ class LoginSession:
             if current_path == login_path or auth_route:
                 return False
             # The downstream adapter is the final authority. A same-site
-            # redirect to a page without authentication controls is enough to
-            # attempt its live session verification, regardless of cookie names.
+            # redirect plus a changed first-party non-CSRF cookie is enough to
+            # attempt live session verification, regardless of the cookie's name.
             cookies = await page.context.cookies()
             current = {
                 (

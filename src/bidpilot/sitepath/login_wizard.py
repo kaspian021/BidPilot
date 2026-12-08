@@ -137,26 +137,9 @@ class LoginWizard:
                 self.method_options = []
                 return await self._finish(WizardResult("fallback", reason="manual_cookie"))
             catalog_mode = getattr(self.session, "catalog_mode", False)
-            if not catalog_mode and self.manager.method_state(self.site, selected.id) == "manual_only":
-                await self.send(
-                    "🔐 این روش فعلاً برای ورود خودکار قابل استفاده نیست. "
-                    "یک روش دیگر را انتخاب کن؛ در غیر این صورت می‌توانی نشست شخصی را پس از ورود مستقیم از /market متصل کنی."
-                )
-                return None
-            if not catalog_mode and self.manager.stored_method(self.site, selected.id) is None:
-                claimed = self.manager.claim_method_learning(
-                    self.site,
-                    selected.id,
-                    owner_id=self.requester_id,
-                    reason="first_route_validation",
-                )
-                if not claimed:
-                    await self.send(
-                        "⏳ مسیر این روش ورود اکنون توسط کاربر دیگری در حال بررسی است. "
-                        "لطفاً پس از پایان بررسی دوباره همین روش را انتخاب کن."
-                    )
-                    return None
-                self.method_lease_claimed = True
+            # The adaptive flow does not persist method-level route states or
+            # acquire a global learning lease. Every attempt inspects its own
+            # live page, so users can connect the same site concurrently.
             self.method_options = []
             await self.send(f"✅ روش «{escape(selected.label)}» انتخاب شد.")
             if catalog_mode:

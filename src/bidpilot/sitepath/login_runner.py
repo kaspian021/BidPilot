@@ -76,10 +76,14 @@ _RECAPTCHA_EXTERNAL_PATHS = {
     "www.google.com": ("/recaptcha/api.js", "/recaptcha/api2/"),
     # Google's regional/privacy-hosted reCAPTCHA deployment uses the same paths.
     "www.recaptcha.net": ("/recaptcha/api.js", "/recaptcha/api2/"),
-    # Versioned JS/CSS assets loaded by the official reCAPTCHA loader.
-    "www.gstatic.com": ("/recaptcha/releases/",),
+    # Versioned scripts/styles and challenge images served by the official CAPTCHA.
+    "www.gstatic.com": ("/recaptcha/releases/", "/recaptcha/api2/"),
+    # reCAPTCHA's visible challenge uses the Roboto font from Google's font CDN.
+    "fonts.gstatic.com": ("/s/roboto/",),
 }
-_RECAPTCHA_RESOURCE_TYPES = {"document", "script", "stylesheet", "image", "font", "xhr", "fetch"}
+# The gstatic challenge runtime may be classified by Chromium as "other" (for
+# example, when a script is loaded through a worker/importScripts request).
+_RECAPTCHA_RESOURCE_TYPES = {"document", "script", "stylesheet", "image", "font", "xhr", "fetch", "other"}
 
 
 def _is_allowed_recaptcha_resource(url: str, resource_type: str) -> bool:
@@ -100,6 +104,8 @@ def _is_allowed_recaptcha_resource(url: str, resource_type: str) -> bool:
     except ValueError:
         return False
     prefixes = _RECAPTCHA_EXTERNAL_PATHS.get(host, ())
+    if host == "fonts.gstatic.com" and resource_type != "font":
+        return False
     return any(path.startswith(prefix) if prefix.endswith("/") else path == prefix for prefix in prefixes)
 
 

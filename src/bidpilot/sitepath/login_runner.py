@@ -459,7 +459,7 @@ class LoginSession:
                 "login_browser_diagnostics_attach_failed",
                 logging.WARNING,
                 site=self.site,
-                error_type=type(exc).__name__,
+                **self._exception_fields(exc),
             )
 
     def _leaks_secret(self, url: str) -> bool:
@@ -809,7 +809,7 @@ class LoginSession:
                     "login_initial_cookie_snapshot_failed",
                     logging.INFO,
                     site=self.site,
-                    error_type=type(exc).__name__,
+                    **self._exception_fields(exc),
                 )
             document_facts = await ll._page_facts(self._page)
             try:
@@ -914,7 +914,7 @@ class LoginSession:
                         "login_stored_route_check_error",
                         logging.ERROR,
                         site=self.site,
-                        error_type=type(exc).__name__,
+                        **self._exception_fields(exc),
                     )
                     return LoginOutcome(
                         "structural",
@@ -1114,7 +1114,7 @@ class LoginSession:
                 logging.WARNING,
                 site=self.site,
                 method_id=method.id,
-                error_type=type(exc).__name__,
+                **self._exception_fields(exc),
             )
             return LoginOutcome("transient", "انتخاب و تحلیل این روش موقتاً کامل نشد.")
 
@@ -1295,7 +1295,7 @@ class LoginSession:
                     logging.INFO,
                     site=self.site,
                     phase=self.phase,
-                    error_type=type(exc).__name__,
+                    **self._exception_fields(exc),
                 )
             url_before_click = str(page.url)
             self._event("login_submit_click_started", logging.INFO, host=urlsplit(url_before_click).hostname or "", path=urlsplit(url_before_click).path or "", stage="submit_click")
@@ -1312,7 +1312,7 @@ class LoginSession:
                     logging.ERROR,
                     site=self.site,
                     stage="before_submit_click",
-                    error_type=error_type,
+                    error_type=error_type, **self._exception_fields(exc),
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                 )
                 return LoginOutcome(
@@ -1341,7 +1341,7 @@ class LoginSession:
                 "login_submit_click_interrupted",
                 logging.WARNING if click_may_have_fired else logging.ERROR,
                 site=self.site,
-                error_type=error_type,
+                error_type=error_type, **self._exception_fields(exc),
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 request_count=self._submit_request_count,
                 request_method=self._submit_request_method,
@@ -1550,7 +1550,7 @@ class LoginSession:
                 logging.INFO,
                 site=self.site,
                 phase=self.phase,
-                error_type=type(exc).__name__,
+                **self._exception_fields(exc),
             )
 
     async def _after_submit(self) -> LoginOutcome:
@@ -1677,7 +1677,7 @@ class LoginSession:
                 "login_next_phase_probe_error",
                 logging.INFO,
                 site=self.site,
-                error_type=type(exc).__name__,
+                **self._exception_fields(exc),
             )
             return False
 

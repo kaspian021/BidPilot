@@ -580,7 +580,11 @@ def test_browser_diagnostics_log_blocked_external_scripts_without_url_secrets(mo
     assert submit_fields["resource_type"] == "xhr"
     assert "private-query-token" not in repr(submit_events)
     assert session._submit_request_count == 1
-    assert ("login_browser_diagnostics_attached", logging.INFO, {"site": "market"}) in captured
+    attached_events = [item for item in captured if item[0] == "login_browser_diagnostics_attached"]
+    assert len(attached_events) == 1
+    assert attached_events[0][1] == logging.INFO
+    assert attached_events[0][2]["site"] == "market"
+    assert attached_events[0][2]["trace_id"].startswith("lg-")
 
 
 def test_same_site_allows_only_configured_host_and_first_party_subdomains():
@@ -953,3 +957,101 @@ def test_submit_state_diagnostics_are_redacted_and_report_captcha_readiness(monk
     assert page.last_args == ("#continue",)
     assert ".value" not in page.last_script
     assert "innerText" not in page.last_script
+
+
+def test_external_request_guard_allows_only_official_recaptcha_resources(monkeypatch):
+    class Request:
+        method = "GET"
+
+        def __init__(self, url, resource_type):
+            self.url = url
+            self.resource_type = resource_type
+
+        def is_navigation_request(self):
+            return self.resource_type == "document"
+
+    class Route:
+        def __init__(self, url, resource_type):
+            self.request = Request(url, resource_type)
+            self.continued = False
+            self.aborted = False
+
+        async def continue_(self):
+            self.continued = True
+
+        async def abort(self):
+            self.aborted = True
+
+    session = LoginSession(site="parscoders", base_url="https://parscoders.com", path=None)
+    session._monitor_external_auth = True
+    captured = []
+
+    def record_event(name, level, **fields):
+        captured.append((name, level, fields))
+
+    monkeypatch.setattr(login_runner.obs, "event", record_event)
+
+    allowed = [
+        Route("https://www.google.com/recaptcha/api.js?render=public-site-key", "script"),
+        Route("https://www.gstatic.com/recaptcha/releases/abc123/recaptcha__fa.js", "script"),
+        Route("https://www.google.com/recaptcha/api2/anchor?ar=1", "document"),
+    ]
+    blocked = [
+        Route("https://www.google.com/unrelated.js", "script"),
+        Route("https://www.google.com/recaptcha/api.js.evil", "script"),
+        Route("https://www.google.com/recaptcha/api.js", "websocket"),
+        Route("https://accounts.google.com/o/oauth2/v2/auth", "document"),
+        Route("https://identity-provider.test/login", "document"),
+    ]
+
+    async def go():
+        for route in allowed:
+            await session._guard_external_request(route)
+            assert route.continued is True
+            assert route.aborted is False
+            assert session._external_request_blocked is False
+
+        for route in blocked:
+            session._external_request_blocked = False
+            await session._guard_external_request(route)
+            assert route.aborted is True
+            assert route.continued is False
+
+        # A reCAPTCHA dependency is not treated as an external identity provider.
+        assert session._external_request_blocked is True  # last blocked identity URL
+        allow_events = [item for item in captured if item[0] == "login_browser_recaptcha_request_allowed"]
+        assert len(allow_events) == len(allowed)
+        assert all("query" not in item[2] for item in allow_events)
+        assert "public-site-key" not in repr(allow_events)
+        assert "ar=1" not in repr(allow_events)
+
+    run(go())
+
+
+def test_recaptcha_allowlist_rejects_non_https_and_untrusted_hosts():
+    assert not login_runner._is_allowed_recaptcha_resource("http://www.google.com/recaptcha/api.js", "script")
+    assert not login_runner._is_allowed_recaptcha_resource(
+        "https://evil.google.com/recaptcha/api.js", "script"
+    )
+    assert not login_runner._is_allowed_recaptcha_resource(
+        "https://www.google.com/evil/recaptcha/api.js", "script"
+    )
+    assert not login_runner._is_allowed_recaptcha_resource(
+        "https://www.google.com/recaptcha/api.js.evil", "script"
+    )
+    assert not login_runner._is_allowed_recaptcha_resource(
+        "https://www.gstatic.com/other/script.js", "script"
+    )
+
+
+def test_login_session_events_include_trace_id_and_python_callsite(caplog):
+    session = LoginSession(site="example", base_url="https://example.test")
+    caplog.set_level(logging.INFO, logger="bidpilot.event")
+
+    session._event("login_trace_diagnostic_test", logging.INFO, stage="unit_test")
+
+    assert session.trace_id.startswith("lg-")
+    assert f"trace_id={session.trace_id}" in caplog.text
+    assert "source_file=login_runner.py" in caplog.text
+    assert "source_function=test_login_session_events_include_trace_id_and_python_callsite" in caplog.text
+    assert "source_line=" in caplog.text

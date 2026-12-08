@@ -231,3 +231,11 @@ def test_short_otp_values_are_blocked_in_query_urls_without_substring_false_posi
     assert session._leaks_secret("https://market.example/login?password=pa%2Bss")
     assert not session._leaks_secret("https://market.example/static/labels.css?version=12345")
     assert not session._leaks_secret("https://market.example/search?query=about")
+
+
+def test_auth_diagnostics_ignore_parscoders_background_notifications():
+    from bidpilot.sitepath.login_runner import _is_auth_diagnostic_url
+
+    assert not _is_auth_diagnostic_url("https://parscoders.com/notification/get-notification-data")
+    assert _is_auth_diagnostic_url("https://parscoders.com/login")
+    assert _is_auth_diagnostic_url("https://api.ponisha.ir/api/v1/auth/login")

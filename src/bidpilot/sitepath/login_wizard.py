@@ -43,7 +43,8 @@ def _user_facing_failure(status: str) -> str:
             "نشست شخصی را از /market متصل کن."
         ),
         "unsafe_form": (
-            "به‌دلیل محدودیت امنیتی، ربات هیچ اطلاعاتی ارسال نکرد. پس از ورود دستی، "
+            "سایت تلاش کرد اطلاعات ورود را از طریق نشانی URL ارسال کند یا فرم مقصد امنی نداشت؛ "
+            "BidPilot برای جلوگیری از نشت اطلاعات، درخواست را متوقف کرد. پس از ورود مستقیم به سایت، "
             "نشست شخصی را از /market متصل کن."
         ),
         "structural": "صفحهٔ ورود تغییر کرده و ورود خودکار فعلاً متوقف شده است. بعداً دوباره /market را اجرا کن.",
@@ -102,6 +103,15 @@ class LoginWizard:
         outcome = await self.session.open()
         return await self._handle(outcome)
 
+    def _event(self, name: str, level: int, **fields: Any) -> None:
+        """Emit privacy-safe login interaction telemetry."""
+        try:
+            from .. import obs
+
+            obs.event(name, level, site=self.site, **fields)
+        except Exception:  # noqa: BLE001 - diagnostics must never affect login
+            pass
+
     # --------------------------------------------------------------- messages
     async def on_text(self, text: str, message_id: Any = None) -> WizardResult | None:
         """Called with each message of the user while the wizard is active."""
@@ -121,6 +131,15 @@ class LoginWizard:
             await self.cancel()
             return WizardResult("paused", reason="relearning_by_other")
         if self.method_options:
+            if bool(getattr(self.session, "expired", False)):
+                self._event(
+                    "login_input_rejected",
+                    logging.WARNING,
+                    input_kind="method_selection",
+                    reason="session_expired",
+                )
+                await self.send("⌛ زمان انتخاب روش ورود تمام شد؛ لطفاً /market را دوباره اجرا کن.")
+                return await self._finish(WizardResult("fallback", reason="transient"))
             choice = text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
             selected = next(
                 (item for item in self.method_options if item.id == choice),
@@ -158,6 +177,31 @@ class LoginWizard:
         if not value:
             await self.send("مقدار خالی است؛ دوباره بفرست یا /cancel.")
             return None
+        input_index = len(self.values)
+        self._event(
+            "login_input_received",
+            logging.INFO,
+            phase=int(getattr(self.session, "phase", 0)),
+            input_index=input_index,
+            input_kind=current.kind,
+            message_id_present=message_id is not None,
+        )
+        if bool(getattr(self.session, "expired", False)):
+            self._event(
+                "login_input_rejected",
+                logging.WARNING,
+                phase=int(getattr(self.session, "phase", 0)),
+                input_index=input_index,
+                input_kind=current.kind,
+                reason="session_expired",
+            )
+            await self.send(
+                "⌛ مهلت ورود تمام شده؛ برای جلوگیری از استفاده از نشست منقضی، دوباره /market را اجرا کن."
+            )
+            return await self._finish(WizardResult("fallback", reason="transient"))
+        renew_deadline = getattr(self.session, "touch_deadline", None)
+        if callable(renew_deadline):
+            renew_deadline()
         self.values.append(value)
         if len(self.values) < len(self.inputs):
             await self._ask_next()
@@ -201,6 +245,13 @@ class LoginWizard:
             lines.append("🔒 همین‌که پیامت را خواندم از چت پاکش می‌کنم و جایی ذخیره نمی‌شود.")
         lines.append("برای انصراف: /cancel")
         await self.send("\n".join(lines))
+        self._event(
+            "login_input_prompt_sent",
+            logging.INFO,
+            phase=int(getattr(self.session, "phase", 0)),
+            input_index=len(self.values),
+            input_kind=item.kind,
+        )
 
     async def _finish(self, result: WizardResult) -> WizardResult:
         self.finished = True
@@ -383,6 +434,9 @@ class LoginWizard:
             )
             return await self._finish(WizardResult("paused", reason=fresh.status))
         if outcome.status == "choose_method":
+            renew_deadline = getattr(self.session, "touch_deadline", None)
+            if callable(renew_deadline):
+                renew_deadline()
             self.method_options = list(outcome.options)
             if getattr(self.session, "catalog_mode", False):
                 self.method_options.append(_CookieMethodOption())

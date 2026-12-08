@@ -47,6 +47,26 @@ def _is_explicit_auth_rejection(notice: str) -> bool:
     return any(re.search(pattern, folded, re.IGNORECASE) for pattern in _AUTH_REJECTION_PATTERNS)
 
 
+def _is_auth_diagnostic_url(url: str) -> bool:
+    """Identify likely authentication endpoints without retaining URL query data."""
+    try:
+        parsed = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    return bool(
+        re.search(
+            r"(?:^|[.-])(?:accounts?|identity|auth|sso|login)(?:[.-]|$)",
+            parsed.hostname or "",
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"/(?:auth|oauth2?|sso|login|log-in|signin|sign-in|token|session|identity|verify|verification|otp)(?:/|$)",
+            parsed.path,
+            re.IGNORECASE,
+        )
+    )
+
+
 def _bare(host: str) -> str:
     host = (host or "").casefold()
     return host[4:] if host.startswith("www.") else host
@@ -126,7 +146,7 @@ class LoginSession:
         path: LoginPath | None = None,
         llm: Any | None = None,
         user_agent: str = "",
-        timeout_s: float = 240.0,
+        timeout_s: float = 900.0,
         hint: str = "",
         catalog_mode: bool = False,
         catalog: LoginMethodCatalog | None = None,
@@ -255,6 +275,16 @@ class LoginSession:
                 if resource_type not in {"document", "script", "xhr", "fetch"}:
                     return
                 response_url = str(getattr(response, "url", "") or "")
+                method = str(getattr(request, "method", "") or "").upper()
+                auth_endpoint = _is_auth_diagnostic_url(response_url)
+                # Login pages often poll unrelated widgets/notifications. Their
+                # 401s are not authentication failures and otherwise drown out
+                # useful diagnostics. Keep document/script errors, auth endpoints,
+                # and non-read requests made while the user is submitting login.
+                if resource_type in {"xhr", "fetch"} and not (
+                    auth_endpoint or (self._monitor_external_auth and method not in {"GET", "HEAD"})
+                ):
+                    return
                 if not same_site(response_url, self.base_url) and not self._monitor_external_auth:
                     return
                 host, path = self._url_location(response_url)
@@ -265,7 +295,7 @@ class LoginSession:
                     status=status,
                     host=host,
                     path=path,
-                    method=str(getattr(request, "method", "") or ""),
+                    method=method,
                     resource_type=resource_type,
                 )
             except Exception:  # noqa: BLE001
@@ -320,7 +350,19 @@ class LoginSession:
         request_url = str(getattr(request, "url", "") or "")
         if self._leaks_secret(request_url):
             # A password or code in a query string would end up in history and server logs.
+            # Log only the redacted destination metadata, never the URL or secret.
             self._secret_in_url = True
+            host, path = self._url_location(request_url)
+            obs.event(
+                "login_secret_url_blocked",
+                logging.WARNING,
+                site=self.site,
+                host=host,
+                path=path,
+                method=str(getattr(request, "method", "") or ""),
+                resource_type=str(getattr(request, "resource_type", "") or ""),
+                phase=self.phase,
+            )
             await route.abort()
             return
         if not same_site(request_url, self.base_url):
@@ -479,6 +521,10 @@ class LoginSession:
     @property
     def expired(self) -> bool:
         return time.monotonic() > self.deadline
+
+    def touch_deadline(self) -> None:
+        """Extend the interactive wait window after a valid user response."""
+        self.deadline = time.monotonic() + self.timeout_s
 
     async def close(self) -> None:
         for closer in (getattr(self._browser, "close", None), getattr(self._pw, "stop", None)):
@@ -896,7 +942,19 @@ class LoginSession:
         if self._page is None or self.path is None:
             return LoginOutcome("failed", "نشست ورود بسته شده است؛ دوباره شروع کن.")
         if self.expired:
-            return LoginOutcome("failed", "زمان این ورود تمام شد؛ دوباره شروع کن.")
+            obs.event(
+                "login_submit_rejected",
+                logging.WARNING,
+                site=self.site,
+                reason="session_expired",
+                phase=self.phase,
+                input_count=len(self.path.phases[self.phase].inputs),
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            return LoginOutcome(
+                "transient",
+                "زمان انتظار پاسخ تمام شد؛ برای امنیت نشست ورود بسته شد. دوباره /market را اجرا کن.",
+            )
         page, phase = self._page, self.path.phases[self.phase]
         obs.event(
             "login_submit_started",

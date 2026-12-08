@@ -659,7 +659,6 @@ def test_each_new_input_screen_refreshes_the_user_response_deadline(monkeypatch)
     assert session.deadline == 590.0
 
 
-
 def test_same_login_form_is_logged_once_and_dom_probe_is_rate_limited(monkeypatch):
     from bidpilot.sitepath.login_schema import parse_login_path
 

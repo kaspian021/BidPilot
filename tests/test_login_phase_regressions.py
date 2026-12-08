@@ -580,7 +580,11 @@ def test_browser_diagnostics_log_blocked_external_scripts_without_url_secrets(mo
     assert submit_fields["resource_type"] == "xhr"
     assert "private-query-token" not in repr(submit_events)
     assert session._submit_request_count == 1
-    assert ("login_browser_diagnostics_attached", logging.INFO, {"site": "market"}) in captured
+    attached_events = [item for item in captured if item[0] == "login_browser_diagnostics_attached"]
+    assert len(attached_events) == 1
+    assert attached_events[0][1] == logging.INFO
+    assert attached_events[0][2]["site"] == "market"
+    assert attached_events[0][2]["trace_id"].startswith("lg-")
 
 
 def test_same_site_allows_only_configured_host_and_first_party_subdomains():

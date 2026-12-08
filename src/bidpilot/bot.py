@@ -4375,7 +4375,7 @@ class BotService:
         login_methods_text = (
             "\n".join(login_method_lines)
             if login_method_lines
-            else "روش امنی برای ورود خودکار در صفحهٔ عمومی قابل تأیید نبود؛ اولین اتصال باید دستی/تعاملی بررسی شود."
+            else "روش ورود هنگام اتصال حساب و با بررسی زندهٔ فرم سایت تشخیص داده می‌شود."
         )
         detail = (
             "🧪 <b>تحلیل سایت کامل شد — منتظر تأیید مدیر</b>\n"
@@ -4384,10 +4384,9 @@ class BotService:
             f"شناسه: <code>{escape(site_id)}</code>\n"
             f"اطمینان AI: {float(analysis.confidence):.0%}\n"
             f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
-            "روش‌های ورود شناسایی‌شده (پیش‌نویس):\n"
+            "روش ورود: تشخیص زنده هنگام اتصال حساب\n"
             + login_methods_text
-            + "\nفقط فیلدها و انتخابگرهای عمومی تحلیل شده‌اند؛ رمز یا کد دریافت نشده است. "
-            "مسیر تا ورود موفق کاربر فعال نمی‌شود.\n"
+            + "\nدر مرحله ثبت سایت هیچ رمز یا کد ورودی دریافت نمی‌شود؛ فرم واقعی هنگام اتصال حساب بررسی خواهد شد.\n"
             + f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
             f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
             f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
@@ -4903,7 +4902,7 @@ class BotService:
             )
             await self.send(
                 chat_id,
-                "بررسی نهایی نشست این سایت کامل نشد؛ مسیر ورود مشترک تأیید نشد و دوباره از /market تلاش کن.",
+                "بررسی نهایی نشست این سایت کامل نشد؛ دوباره از /market تلاش کن.",
             )
             return False
         await self.send(chat_id, check.message())
@@ -4947,9 +4946,8 @@ class BotService:
         if not get_login_manager().is_available(site_name):
             await self.send(
                 chat_id,
-                f"✅ نشست حساب «{escape(site_label(site_name))}» تأیید شد، اما مسیر ورود هوشمند این سایت هنوز "
-                "با یک ورود واقعی ثبت نشده است. برای جلوگیری از ورود اشتباه، ارسال پیشنهاد فعلاً غیرفعال می‌ماند. "
-                "دوباره /market را بزن تا مسیر اختصاصی همین سایت تحلیل و تأیید شود.",
+                f"✅ نشست حساب «{escape(site_label(site_name))}» تأیید شد، اما موتور ورود برای این سایت در دسترس نیست. "
+                "تا ثبت و فعال‌سازی سایت، ارسال پیشنهاد متوقف می‌ماند.",
             )
             return False
         await self.send(

@@ -27,6 +27,8 @@ from .login_schema import LoginInput, LoginPath
 log = logging.getLogger(__name__)
 
 _SETTLE_S = 12.0
+_LOGIN_CLICK_TIMEOUT_MS = 10_000
+_NEXT_PHASE_PROBE_INTERVAL_S = 2.0
 _AUTH_REJECTION_PATTERNS = (
     r"(?:رمز|گذرواژه).{0,35}(?:اشتباه|نادرست|نامعتبر)",
     r"(?:اشتباه|نادرست|نامعتبر).{0,35}(?:رمز|گذرواژه)",
@@ -168,6 +170,12 @@ class LoginSession:
         self._browser: Any = None
         self._page: Any = None
         self._external_request_blocked = False
+        self._submit_request_count = 0
+        self._submit_request_method = ""
+        self._submit_request_path = ""
+        self._submit_navigation_seen = False
+        self._last_next_phase_probe_elapsed = float("-inf")
+        self._same_form_after_submit_logged = False
         # During initial page load, third-party analytics/iframes are blocked but
         # must not be mistaken for an external identity provider. We only watch
         # for external auth traffic while the user is actually submitting a form.
@@ -227,6 +235,44 @@ class LoginSession:
                     path=path,
                 )
             except Exception:  # noqa: BLE001
+                pass
+
+        def on_request(request: Any) -> None:
+            """Record first-party traffic caused by an explicit submit, without payloads."""
+            if not self._monitor_external_auth:
+                return
+            try:
+                request_url = str(getattr(request, "url", "") or "")
+                if not same_site(request_url, self.base_url):
+                    return
+                method = str(getattr(request, "method", "") or "").upper()
+                resource_type = str(getattr(request, "resource_type", "") or "")
+                is_navigation = False
+                try:
+                    is_navigation = bool(request.is_navigation_request()) and (
+                        self._page is not None and request.frame == self._page.main_frame
+                    )
+                except Exception:  # noqa: BLE001 - detached frames are not main navigation
+                    pass
+                if method in {"GET", "HEAD"} and not is_navigation:
+                    return
+                host, path = self._url_location(request_url)
+                self._submit_request_count += 1
+                self._submit_request_method = method
+                self._submit_request_path = path
+                self._submit_navigation_seen = self._submit_navigation_seen or is_navigation
+                obs.event(
+                    "login_browser_submit_request",
+                    logging.INFO,
+                    site=self.site,
+                    host=host,
+                    path=path,
+                    method=method,
+                    resource_type=resource_type,
+                    main_frame_navigation=is_navigation,
+                    phase=self.phase,
+                )
+            except Exception:  # noqa: BLE001 - diagnostics must never affect login
                 pass
 
         def on_request_failed(request: Any) -> None:
@@ -304,6 +350,7 @@ class LoginSession:
         try:
             self._page.on("console", on_console)
             self._page.on("pageerror", on_page_error)
+            self._page.on("request", on_request)
             self._page.on("requestfailed", on_request_failed)
             self._page.on("response", on_response)
             obs.event("login_browser_diagnostics_attached", logging.INFO, site=self.site)
@@ -1049,20 +1096,54 @@ class LoginSession:
             # Only traffic triggered by the actual form submission is considered an
             # external-auth dependency. Page-load trackers were already blocked above.
             self._external_request_blocked = False
+            self._submit_request_count = 0
+            self._submit_request_method = ""
+            self._submit_request_path = ""
+            self._submit_navigation_seen = False
+            self._last_next_phase_probe_elapsed = float("-inf")
+            self._same_form_after_submit_logged = False
+            url_before_click = str(page.url)
             self._monitor_external_auth = True
-            await page.locator(phase.submit_selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
-        except Exception as exc:  # noqa: BLE001 - an element of the stored path is gone
-            self._monitor_external_auth = False
+            await page.locator(phase.submit_selector).first.click(timeout=_LOGIN_CLICK_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001 - preserve outcomes if the click already caused navigation
+            error_type = type(exc).__name__
+            url_after_click = str(getattr(page, "url", "") or "")
+            url_changed = bool(url_after_click and url_after_click != locals().get("url_before_click", url_after_click))
+            submit_visible = False
+            try:
+                submit_locator = page.locator(phase.submit_selector).first
+                submit_visible = bool(await submit_locator.count() and await submit_locator.is_visible())
+            except Exception:  # noqa: BLE001 - a navigation may detach the previous form
+                pass
+            click_may_have_fired = bool(
+                error_type == "TimeoutError"
+                and (
+                    self._submit_request_count > 0
+                    or self._submit_navigation_seen
+                    or url_changed
+                    or not submit_visible
+                )
+            )
             obs.event(
-                "login_submit_exception",
-                logging.ERROR,
+                "login_submit_click_interrupted",
+                logging.WARNING if click_may_have_fired else logging.ERROR,
                 site=self.site,
-                error_type=type(exc).__name__,
+                error_type=error_type,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
+                request_count=self._submit_request_count,
+                request_method=self._submit_request_method,
+                request_path=self._submit_request_path,
+                url_changed=url_changed,
+                submit_still_visible=submit_visible,
+                continuing_to_observe=click_may_have_fired,
             )
-            return LoginOutcome(
-                "structural", f"فرم ورود مطابق مسیر ذخیره‌شده پیدا نشد ({type(exc).__name__}).", path=self.path
-            )
+            if not click_may_have_fired:
+                self._monitor_external_auth = False
+                return LoginOutcome(
+                    "structural",
+                    f"دکمهٔ ارسال فرم ورود قابل کلیک نبود ({error_type}).",
+                    path=self.path,
+                )
         try:
             outcome = await self._after_submit()
             obs.event(
@@ -1073,6 +1154,10 @@ class LoginSession:
                 phase=self.phase,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 next_input_count=len(outcome.inputs),
+                request_count=self._submit_request_count,
+                request_method=self._submit_request_method,
+                request_path=self._submit_request_path,
+                navigation_seen=self._submit_navigation_seen,
             )
             if self._secret_in_url:
                 obs.event("login_submit_blocked", logging.ERROR, site=self.site, reason="secret_in_url")
@@ -1204,12 +1289,20 @@ class LoginSession:
             nxt = await self._next_screen(elapsed)
             if nxt is not None:
                 return nxt
+        reason_code = (
+            "first_party_submit_request_no_auth_transition"
+            if self._submit_request_count
+            else "no_first_party_submit_request_observed"
+        )
         obs.event(
             "login_submit_unconfirmed",
             logging.WARNING,
             site=self.site,
             phase=self.phase,
-            reason_code="no_positive_login_or_explicit_rejection",
+            reason_code=reason_code,
+            request_count=self._submit_request_count,
+            request_method=self._submit_request_method,
+            request_path=self._submit_request_path,
         )
         return LoginOutcome(
             "transient",
@@ -1277,6 +1370,9 @@ class LoginSession:
             return None
         if elapsed <= 1.5:
             return None
+        if elapsed - self._last_next_phase_probe_elapsed < _NEXT_PHASE_PROBE_INTERVAL_S:
+            return None
+        self._last_next_phase_probe_elapsed = elapsed
 
         # Inspect the live form after every submit. Comparing semantic field
         # signatures (selector + kind) also detects SPAs that reuse the same
@@ -1288,7 +1384,26 @@ class LoginSession:
             ]
             next_signature = [(item.selector, item.kind, item.label) for item in phase.inputs]
             if next_signature == current_signature:
+                if not self._same_form_after_submit_logged:
+                    obs.event(
+                        "login_runtime_same_form_after_submit",
+                        logging.INFO,
+                        site=self.site,
+                        phase=self.phase,
+                        input_count=len(phase.inputs),
+                        request_count=self._submit_request_count,
+                    )
+                    self._same_form_after_submit_logged = True
                 return None
+            obs.event(
+                "login_runtime_next_phase_detected",
+                logging.INFO,
+                site=self.site,
+                phase=self.phase + 1,
+                input_count=len(phase.inputs),
+                input_kinds=[item.kind for item in phase.inputs],
+                llm_used=False,
+            )
             if len(self.path.phases) >= 3:
                 obs.event(
                     "login_runtime_phase_limit_reached",

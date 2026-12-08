@@ -412,8 +412,17 @@ class LoginPathManager:
 
             get_source_class(site)
             return True
-        except Exception:  # noqa: BLE001 - unknown/unregistered sites fail closed
-            return False
+        except Exception:  # noqa: BLE001 - retain compatibility for standalone legacy playbooks
+            state = self.state(site)
+            if state.get("login_state") == "manual_only":
+                return True
+            if self.catalog(site) is not None:
+                return bool(self.method_routes(site))
+            return bool(
+                state.get("has_path")
+                and state.get("login_state") == "ready"
+                and self.stored(site) is not None
+            )
 
     def pending(self, site: str) -> tuple[int, LoginPath] | None:
         """A sanitized but unproven route; usable only to attempt login, never for bidding."""

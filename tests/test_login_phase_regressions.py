@@ -955,7 +955,6 @@ def test_submit_state_diagnostics_are_redacted_and_report_captcha_readiness(monk
     assert "innerText" not in page.last_script
 
 
-
 def test_external_request_guard_allows_only_official_recaptcha_resources(monkeypatch):
     class Request:
         method = "GET"
@@ -1026,9 +1025,7 @@ def test_external_request_guard_allows_only_official_recaptcha_resources(monkeyp
 
 
 def test_recaptcha_allowlist_rejects_non_https_and_untrusted_hosts():
-    assert not login_runner._is_allowed_recaptcha_resource(
-        "http://www.google.com/recaptcha/api.js", "script"
-    )
+    assert not login_runner._is_allowed_recaptcha_resource("http://www.google.com/recaptcha/api.js", "script")
     assert not login_runner._is_allowed_recaptcha_resource(
         "https://evil.google.com/recaptcha/api.js", "script"
     )

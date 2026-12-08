@@ -80,7 +80,12 @@ def test_does_not_combine_controls_from_different_forms():
         {"t": "button", "type": "submit", "x": "ورود", "s": "#submit", "f": 1},
     ]
 
-    assert heuristics._phase_candidates(items) == []
+    candidates = heuristics._phase_candidates(items)
+    assert len(candidates) == 1
+    phase, _method_id, _fields, _button = candidates[0]
+    # The password-only form is a valid isolated follow-up screen, but the
+    # identifier from form 0 must never be merged into form 1.
+    assert [item.selector for item in phase.inputs] == ["#password"]
 
 
 def test_discovers_alternative_sms_tab_without_llm(monkeypatch):

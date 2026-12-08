@@ -152,6 +152,55 @@ def test_telegram_failure_notice_never_contains_internal_diagnostic_text():
         assert "selector" not in notice.lower()
 
 
+
+
+def test_spa_reused_input_is_detected_when_its_semantic_kind_changes(monkeypatch):
+    from bidpilot.sitepath.login_runner import LoginSession
+    from bidpilot.sitepath.login_schema import LoginPhase, parse_login_path
+
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "expects_more": False,
+            "phases": [
+                {
+                    "inputs": [
+                        {"kind": "identifier", "label": "شماره موبایل", "selector": "#step-input"}
+                    ],
+                    "submit_selector": "#continue",
+                }
+            ],
+        },
+        site="example",
+    )
+    next_phase = LoginPhase(
+        inputs=[{"kind": "otp", "label": "کد تأیید", "selector": "#step-input"}],
+        submit_selector="#verify",
+    )
+    session = LoginSession(site="example", base_url="https://example.test", path=path, llm=None)
+    session._page = object()
+
+    async def describe(_page, _llm, *, site=""):
+        assert site == "example"
+        return next_phase, False, "ok"
+
+    async def safety(_phase):
+        return "", ""
+
+    monkeypatch.setattr(login_runner.ll, "describe_next_phase", describe)
+    monkeypatch.setattr(session, "_phase_safety_check", safety)
+
+    async def go():
+        outcome = await session._next_screen(elapsed=2.0)
+        assert outcome is not None
+        assert outcome.status == "need_input"
+        assert outcome.inputs[0].kind == "otp"
+        assert session.phase == 1
+        assert len(session.path.phases) == 2
+
+    run(go())
+
+
 def test_next_phase_uses_fresh_visible_dom_without_llm(monkeypatch):
     from bidpilot.sitepath import login_heuristics
 

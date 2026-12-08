@@ -745,63 +745,18 @@ def _static_login_phase_is_safe(soup: BeautifulSoup, phase: Any, *, login_url: s
 async def _analyze_login_profile(
     login_html: str, login_url: str, llm: Any, *, site: str = "pending"
 ) -> LoginPath | None:
-    """Discover site-specific login alternatives from sanitized public HTML only."""
-    soup = BeautifulSoup(login_html, "lxml")
-    if soup.select_one(
-        'iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],'
-        '.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey],input[name*="captcha" i]'
-    ):
-        return None
-    _title, snapshot, _links = _page_snapshot(login_url, login_html)
-    evidence = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))[:_MAX_SNAPSHOT_CHARS]
-    try:
-        response = await llm.complete(
-            _LOGIN_DISCOVERY_SYSTEM,
-            _LOGIN_DISCOVERY_PROMPT
-            + "\n\n<UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>\n"
-            + evidence
-            + "\n</UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>",
-            max_tokens=1100,
-        )
-    except Exception as exc:  # noqa: BLE001 - retain read-only site record if discovery unavailable
-        log.info("[SITE_DISCOVERY] login analysis unavailable error_type=%s", type(exc).__name__)
-        return None
-    raw = parse_json_object(getattr(response, "text", "") or "")
-    if not raw or raw.get("blocked"):
-        return None
-    raw.setdefault("login_path", urlsplit(login_url).path or "/login")
-    methods = raw.get("methods")
-    if isinstance(methods, list) and methods:
-        first = methods[0] if isinstance(methods[0], dict) else {}
-        raw.setdefault("phases", first.get("phases"))
-        raw.setdefault("expects_more", first.get("expects_more", False))
-        raw.setdefault("logged_in_markers", first.get("logged_in_markers", []))
-        raw.setdefault("user_note", first.get("user_note", ""))
-    try:
-        profile = parse_login_path({**raw, "origin": "learned"}, site=site)
-    except (TypeError, ValueError) as exc:
-        log.info("[SITE_DISCOVERY] login profile rejected error_type=%s", type(exc).__name__)
-        return None
-    if profile.methods:
-        safe_methods = [
-            option
-            for option in profile.methods
-            if _static_login_phase_is_safe(soup, option.phases[0], login_url=login_url, base_url=login_url)
-        ]
-        if not safe_methods:
-            return None
-        profile = profile.model_copy(
-            update={
-                "methods": safe_methods,
-                "phases": safe_methods[0].phases,
-                "logged_in_markers": safe_methods[0].logged_in_markers,
-                "expects_more": safe_methods[0].expects_more,
-                "user_note": safe_methods[0].user_note,
-            }
-        )
-    elif not _static_login_phase_is_safe(soup, profile.phases[0], login_url=login_url, base_url=login_url):
-        return None
-    return profile
+    """Do not spend a second LLM call building brittle login selectors at registration.
+
+    The registration pipeline still validates the marketplace, listing and proposal
+    form. Login controls are inspected from the real JavaScript-rendered page at the
+    moment a user connects their own account, using the deterministic DOM engine.
+    """
+    log.info(
+        "[SITE_DISCOVERY] login route deferred to runtime DOM detector site=%s host=%s",
+        site,
+        urlsplit(login_url).hostname or "",
+    )
+    return None
 
 
 async def _fetch_public_html(client: httpx.AsyncClient, url: str, base_url: str) -> str:

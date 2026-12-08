@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -187,6 +189,13 @@ class LoginSession:
         method_routes: dict[str, tuple[int, LoginPath]] | None = None,
     ) -> None:
         self.site, self.base_url, self.path, self.llm = site, base_url, path, llm
+        self.trace_id = obs.new_id("lg-")
+        self._session_started_monotonic = time.monotonic()
+        self._submit_id = ""
+        self._submit_started_monotonic: float | None = None
+        self._request_started_monotonic: dict[int, float] = {}
+        self._last_auth_evidence_signature = ""
+        self._last_auth_evidence_reason = "not_checked"
         self.catalog_mode = bool(catalog_mode)
         self.catalog = catalog
         self.method_routes = dict(method_routes or {})
@@ -233,6 +242,43 @@ class LoginSession:
         except ValueError:
             return "", ""
 
+    def _event(self, name: str, level: int = logging.INFO, **fields: Any) -> None:
+        """Emit trace-correlated events with the exact Python call site."""
+        fields.setdefault("site", self.site)
+        fields.setdefault("trace_id", self.trace_id)
+        if self._submit_id:
+            fields.setdefault("submit_id", self._submit_id)
+        try:
+            caller = sys._getframe(1)
+            fields.setdefault("source_file", caller.f_code.co_filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1])
+            fields.setdefault("source_function", caller.f_code.co_name)
+            fields.setdefault("source_line", caller.f_lineno)
+        except (AttributeError, ValueError):
+            pass
+        obs.event(name, level, **fields)
+
+    @staticmethod
+    def _exception_fields(exc: BaseException) -> dict[str, Any]:
+        """Safe exception location data; never records exception messages."""
+        frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+        tail = frames[-5:]
+        last = tail[-1] if tail else None
+        return {
+            "error_type": type(exc).__name__,
+            "error_file": last.filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] if last else "",
+            "error_function": last.name if last else "",
+            "error_line": last.lineno if last else 0,
+            "error_frames": [f"{frame.name}:{frame.lineno}" for frame in tail],
+        }
+
+    def _auth_evidence(self, reason_code: str, **fields: Any) -> None:
+        signature = repr((reason_code, sorted(fields.items())))
+        self._last_auth_evidence_reason = reason_code
+        if signature == self._last_auth_evidence_signature:
+            return
+        self._last_auth_evidence_signature = signature
+        self._event("login_auth_evidence_probe", logging.INFO, reason_code=reason_code, **fields)
+
     def _attach_browser_diagnostics(self) -> None:
         """Attach metadata-only Playwright listeners; never log console text, headers or bodies."""
         if self._page is None:
@@ -248,7 +294,7 @@ class LoginSession:
                 if urlsplit(raw_url).path.rstrip("/") == "/notification/get-notification-data":
                     return
                 host, path = self._url_location(raw_url)
-                obs.event(
+                self._event(
                     "login_browser_console",
                     logging.WARNING if kind == "error" else logging.INFO,
                     site=self.site,
@@ -264,7 +310,7 @@ class LoginSession:
         def on_page_error(error: Exception) -> None:
             try:
                 host, path = self._url_location(str(getattr(self._page, "url", "") or ""))
-                obs.event(
+                self._event(
                     "login_browser_page_error",
                     logging.WARNING,
                     site=self.site,
@@ -285,6 +331,7 @@ class LoginSession:
                     return
                 method = str(getattr(request, "method", "") or "").upper()
                 resource_type = str(getattr(request, "resource_type", "") or "")
+                self._request_started_monotonic[id(request)] = time.monotonic()
                 is_navigation = False
                 try:
                     is_navigation = bool(request.is_navigation_request()) and (
@@ -299,7 +346,7 @@ class LoginSession:
                 self._submit_request_method = method
                 self._submit_request_path = path
                 self._submit_navigation_seen = self._submit_navigation_seen or is_navigation
-                obs.event(
+                self._event(
                     "login_browser_submit_request",
                     logging.INFO,
                     site=self.site,
@@ -334,10 +381,12 @@ class LoginSession:
                         re.IGNORECASE,
                     )
                 )
-                obs.event(
+                request_started = self._request_started_monotonic.pop(id(request), None)
+                failure_text = str(getattr(request, "failure", "") or "")
+                failure_match = re.search(r"(?:net::|NS_ERROR_)[A-Z0-9_]+", failure_text)
+                self._event(
                     "login_browser_request_failed",
                     logging.WARNING,
-                    site=self.site,
                     host=host,
                     path=path,
                     method=str(getattr(request, "method", "") or ""),
@@ -345,6 +394,8 @@ class LoginSession:
                     same_site=is_same_site,
                     external_auth_candidate=external_auth_candidate,
                     monitor_external_auth=self._monitor_external_auth,
+                    failure_code=failure_match.group(0) if failure_match else "unclassified",
+                    request_elapsed_ms=(int((time.monotonic() - request_started) * 1000) if request_started is not None else None),
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -352,36 +403,46 @@ class LoginSession:
         def on_response(response: Any) -> None:
             try:
                 status = int(getattr(response, "status", 0) or 0)
-                if status < 400:
-                    return
                 request = getattr(response, "request", None)
                 resource_type = str(getattr(request, "resource_type", "") or "")
                 if resource_type not in {"document", "script", "xhr", "fetch"}:
                     return
                 response_url = str(getattr(response, "url", "") or "")
                 method = str(getattr(request, "method", "") or "").upper()
-                auth_endpoint = _is_auth_diagnostic_url(response_url)
-                # Login pages often poll unrelated widgets/notifications. Their
-                # 401s are not authentication failures and otherwise drown out
-                # useful diagnostics. Keep document/script errors, auth endpoints,
-                # and non-read requests made while the user is submitting login.
-                if resource_type in {"xhr", "fetch"} and not (
-                    auth_endpoint or (self._monitor_external_auth and method not in {"GET", "HEAD"})
-                ):
-                    return
-                if not same_site(response_url, self.base_url) and not self._monitor_external_auth:
-                    return
                 host, path = self._url_location(response_url)
-                obs.event(
-                    "login_browser_http_error",
-                    logging.WARNING,
-                    site=self.site,
-                    status=status,
-                    host=host,
-                    path=path,
-                    method=method,
-                    resource_type=resource_type,
+                is_same_site = same_site(response_url, self.base_url)
+                is_recaptcha = host in {"www.google.com", "www.recaptcha.net", "www.gstatic.com"} and "/recaptcha/" in path
+                request_started = self._request_started_monotonic.pop(id(request), None)
+                request_elapsed_ms = int((time.monotonic() - request_started) * 1000) if request_started is not None else None
+                related = self._monitor_external_auth and (is_same_site or is_recaptcha) and (
+                    method not in {"GET", "HEAD"} or resource_type == "document" or is_recaptcha
                 )
+                if status >= 400:
+                    auth_endpoint = _is_auth_diagnostic_url(response_url)
+                    if resource_type in {"xhr", "fetch"} and not (auth_endpoint or related):
+                        return
+                    if not is_same_site and not (self._monitor_external_auth or is_recaptcha):
+                        return
+                    self._event(
+                        "login_browser_http_error", logging.WARNING,
+                        status=status, host=host, path=path, method=method, resource_type=resource_type,
+                        request_elapsed_ms=request_elapsed_ms,
+                    )
+                elif related:
+                    self._event(
+                        "login_browser_submit_response", logging.INFO,
+                        status=status, host=host, path=path, method=method,
+                        resource_type=resource_type, request_elapsed_ms=request_elapsed_ms,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
+        def on_frame_navigated(frame: Any) -> None:
+            try:
+                if self._page is None or frame != self._page.main_frame:
+                    return
+                host, path = self._url_location(str(getattr(frame, "url", "") or ""))
+                self._event("login_browser_main_frame_navigated", logging.INFO, host=host, path=path, phase=self.phase)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -391,9 +452,10 @@ class LoginSession:
             self._page.on("request", on_request)
             self._page.on("requestfailed", on_request_failed)
             self._page.on("response", on_response)
-            obs.event("login_browser_diagnostics_attached", logging.INFO, site=self.site)
+            self._page.on("framenavigated", on_frame_navigated)
+            self._event("login_browser_diagnostics_attached", logging.INFO)
         except Exception as exc:  # noqa: BLE001
-            obs.event(
+            self._event(
                 "login_browser_diagnostics_attach_failed",
                 logging.WARNING,
                 site=self.site,
@@ -430,6 +492,22 @@ class LoginSession:
         return any(secret in exact_values for secret in self._secrets if secret)
 
     async def _guard_external_request(self, route: Any) -> None:
+        """Wrap the request policy and expose failures at the route callback."""
+        request = getattr(route, "request", None)
+        request_url = str(getattr(request, "url", "") or "")
+        host, path = self._url_location(request_url)
+        try:
+            await self._guard_external_request_impl(route)
+        except Exception as exc:  # noqa: BLE001
+            self._event(
+                "login_browser_route_guard_failed", logging.ERROR,
+                host=host, path=path, method=str(getattr(request, "method", "") or ""),
+                resource_type=str(getattr(request, "resource_type", "") or ""),
+                **self._exception_fields(exc),
+            )
+            raise
+
+    async def _guard_external_request_impl(self, route: Any) -> None:
         """Block third-party requests; only classify actual navigation/auth traffic."""
         request = route.request
         request_url = str(getattr(request, "url", "") or "")
@@ -438,7 +516,7 @@ class LoginSession:
             # Log only the redacted destination metadata, never the URL or secret.
             self._secret_in_url = True
             host, path = self._url_location(request_url)
-            obs.event(
+            self._event(
                 "login_secret_url_blocked",
                 logging.WARNING,
                 site=self.site,
@@ -453,7 +531,7 @@ class LoginSession:
         resource_type = str(getattr(request, "resource_type", ""))
         if _is_allowed_recaptcha_resource(request_url, resource_type):
             host, path = self._url_location(request_url)
-            obs.event(
+            self._event(
                 "login_browser_recaptcha_request_allowed",
                 logging.INFO,
                 site=self.site,
@@ -485,12 +563,23 @@ class LoginSession:
                     re.IGNORECASE,
                 )
             )
-            if main_frame_navigation or (
-                self._monitor_external_auth
-                and auth_target
-                and resource_type in {"document", "xhr", "fetch", "script", "websocket"}
-            ):
+            external_auth_target = bool(
+                main_frame_navigation or (
+                    self._monitor_external_auth and auth_target
+                    and resource_type in {"document", "xhr", "fetch", "script", "websocket"}
+                )
+            )
+            if external_auth_target:
                 self._external_request_blocked = True
+            self._event(
+                "login_browser_external_request_blocked",
+                logging.WARNING if external_auth_target else logging.INFO,
+                host=urlsplit(request_url).hostname or "", path=self._url_location(request_url)[1],
+                method=str(getattr(request, "method", "") or "").upper(), resource_type=resource_type,
+                main_frame_navigation=main_frame_navigation, external_auth_target=external_auth_target,
+                reason_code="external_auth_target_blocked" if external_auth_target else "third_party_request_blocked",
+                phase=self.phase,
+            )
             await route.abort()
             return
         await route.continue_()
@@ -502,6 +591,22 @@ class LoginSession:
         return "صفحهٔ ورود روی HTTP ساده است و رمز رمزنگاری نمی‌شود؛ ورود خودکار مجاز نیست."
 
     async def _phase_safety_check(self, phase: Any) -> tuple[str, str]:
+        started = time.monotonic()
+        self._event(
+            "login_phase_safety_check_started", logging.INFO,
+            input_count=len(getattr(phase, "inputs", []) or []),
+            pre_click_count=len(getattr(phase, "pre_clicks", []) or []), stage="form_safety_check",
+        )
+        status, message = await self._phase_safety_check_impl(phase)
+        self._event(
+            "login_phase_safety_check_completed", logging.INFO if not status else logging.WARNING,
+            status=status or "safe", reason_code=status or "same_site_form_verified",
+            detail=scrub_sensitive(message)[:120] if message else "",
+            elapsed_ms=int((time.monotonic() - started) * 1000), stage="form_safety_check",
+        )
+        return status, message
+
+    async def _phase_safety_check_impl(self, phase: Any) -> tuple[str, str]:
         """Return (status, message); structural ambiguity is blocked but can be relearned."""
         assert self._page is not None
         try:
@@ -637,7 +742,7 @@ class LoginSession:
         """Open the login page; learn the path when none is known. Returns need_input or a failure."""
         started = time.monotonic()
         target = urlsplit(self.login_url)
-        obs.event(
+        self._event(
             "login_open_started",
             logging.INFO,
             site=self.site,
@@ -648,19 +753,23 @@ class LoginSession:
         try:
             from playwright.async_api import async_playwright
         except ImportError:
-            obs.event("login_open_unavailable", logging.ERROR, site=self.site, reason="playwright_missing")
+            self._event("login_open_unavailable", logging.ERROR, site=self.site, reason="playwright_missing")
             return LoginOutcome(
                 "transient", "افزونهٔ مرورگر نصب نیست (python -m playwright install chromium)."
             )
         try:
+            self._event("login_browser_launch_started", logging.INFO, stage="browser_launch")
             self._pw = await async_playwright().start()
+            self._event("login_playwright_started", logging.INFO, stage="browser_launch")
             self._browser = await bs.launch_browser(self._pw)
             if self._browser is None:
+                self._event("login_browser_launch_unavailable", logging.ERROR, stage="browser_launch")
                 return LoginOutcome("transient", "مرورگر در دسترس نیست (Chromium/Edge/Chrome).")
             options: dict[str, Any] = {"locale": "fa-IR"}
             if self.user_agent.strip():
                 options["user_agent"] = self.user_agent.strip()
             context = await self._browser.new_context(**options)
+            self._event("login_browser_context_created", logging.INFO, locale="fa-IR", javascript_enabled=True)
             await bs._block_page_noise(context)
             # Same-origin-only routing is defence in depth; form destinations are also
             # checked explicitly before any password or OTP is requested.
@@ -669,7 +778,7 @@ class LoginSession:
             self._page.set_default_timeout(12_000)
             self._attach_browser_diagnostics()
             browser_version = str(getattr(self._browser, "version", "") or "")
-            obs.event(
+            self._event(
                 "login_browser_started",
                 logging.INFO,
                 site=self.site,
@@ -678,8 +787,12 @@ class LoginSession:
                 javascript_enabled=True,
                 route_guard="configured_site_and_subdomains",
             )
+            self._event("login_navigation_started", logging.INFO, host=target.hostname or "", path=target.path or "", stage="initial_navigation")
             nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
+            self._event("login_navigation_committed", logging.INFO, http_status=getattr(nav, "status", None), stage="initial_navigation")
+            settle_started = time.monotonic()
             await bs._settle_page(self._page)
+            self._event("login_page_settled", logging.INFO, elapsed_ms=int((time.monotonic() - settle_started) * 1000))
             try:
                 initial_cookies = await self._page.context.cookies()
                 self._initial_cookie_snapshot = {
@@ -692,7 +805,7 @@ class LoginSession:
                     if cookie.get("name")
                 }
             except Exception as exc:  # noqa: BLE001 - login still works if cookie inventory is unavailable
-                obs.event(
+                self._event(
                     "login_initial_cookie_snapshot_failed",
                     logging.INFO,
                     site=self.site,
@@ -703,7 +816,7 @@ class LoginSession:
                 frame_count = len(self._page.frames)
             except Exception:
                 frame_count = 0
-            obs.event(
+            self._event(
                 "login_browser_document_ready",
                 logging.INFO,
                 site=self.site,
@@ -711,7 +824,7 @@ class LoginSession:
                 **document_facts,
             )
             current = urlsplit(str(self._page.url))
-            obs.event(
+            self._event(
                 "login_navigation_completed",
                 logging.DEBUG,
                 site=self.site,
@@ -721,7 +834,7 @@ class LoginSession:
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
             if nav is not None and nav.status >= 400:
-                obs.event(
+                self._event(
                     "login_navigation_http_error",
                     logging.WARNING,
                     site=self.site,
@@ -736,7 +849,7 @@ class LoginSession:
                     )
                 return LoginOutcome("transient", f"صفحهٔ ورود باز نشد (HTTP {nav.status}).")
             if not same_site(str(self._page.url), self.base_url) or self._external_request_blocked:
-                obs.event(
+                self._event(
                     "login_open_blocked",
                     logging.WARNING,
                     site=self.site,
@@ -750,7 +863,7 @@ class LoginSession:
                     path=self.path,
                 )
             if await ll.has_captcha(self._page):
-                obs.event("login_open_blocked", logging.WARNING, site=self.site, reason="captcha")
+                self._event("login_open_blocked", logging.WARNING, site=self.site, reason="captcha")
                 return LoginOutcome("captcha", "این صفحهٔ ورود کپچا دارد.")
             if self.catalog_mode:
                 # Every attempt inspects the live DOM. No model request and no
@@ -797,7 +910,7 @@ class LoginSession:
                         selector for selector in selectors if await self._page.locator(selector).count() != 1
                     ]
                 except Exception as exc:  # noqa: BLE001
-                    obs.event(
+                    self._event(
                         "login_stored_route_check_error",
                         logging.ERROR,
                         site=self.site,
@@ -809,7 +922,7 @@ class LoginSession:
                         path=self.path,
                     )
                 if missing:
-                    obs.event(
+                    self._event(
                         "login_stored_route_mismatch",
                         logging.WARNING,
                         site=self.site,
@@ -823,14 +936,14 @@ class LoginSession:
                     )
             if self.path is None:
                 if self.llm is None:
-                    obs.event(
+                    self._event(
                         "login_learn_unavailable", logging.ERROR, site=self.site, reason="llm_not_configured"
                     )
                     return LoginOutcome("failed", "برای تحلیل صفحهٔ ورود کلید هوش مصنوعی لازم است.")
                 learned = await ll.describe_login_page(self._page, self.llm, self.site, hint=self.hint)
                 if learned.path is None:
                     status = "captcha" if learned.captcha else "transient" if learned.transient else "failed"
-                    obs.event(
+                    self._event(
                         "login_open_learning_failed",
                         logging.ERROR,
                         site=self.site,
@@ -840,7 +953,7 @@ class LoginSession:
                     )
                     return LoginOutcome(status, f"صفحهٔ ورود تحلیل نشد ({learned.reason}).")
                 self.path, self.learned_live = learned.path, True
-                obs.event(
+                self._event(
                     "login_open_learning_ready",
                     logging.INFO,
                     site=self.site,
@@ -858,7 +971,7 @@ class LoginSession:
             for phase in phases_to_check:
                 safety_status, safety_error = await self._phase_safety_check(phase)
                 if safety_error:
-                    obs.event(
+                    self._event(
                         "login_open_blocked",
                         logging.WARNING,
                         site=self.site,
@@ -869,7 +982,7 @@ class LoginSession:
             if self.path.methods:
                 if len(self.path.methods) == 1:
                     return self.select_method(self.path.methods[0].id)
-                obs.event(
+                self._event(
                     "login_methods_offered", logging.INFO, site=self.site, method_count=len(self.path.methods)
                 )
                 return LoginOutcome(
@@ -881,11 +994,11 @@ class LoginSession:
             return self._need_input()
         except Exception as exc:  # noqa: BLE001
             log.warning("[LOGIN] open failed site=%s error_type=%s", self.site, type(exc).__name__)
-            obs.event(
+            self._event(
                 "login_open_exception",
                 logging.ERROR,
                 site=self.site,
-                error_type=type(exc).__name__,
+                **self._exception_fields(exc),
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
             return LoginOutcome("transient", f"باز کردن صفحهٔ ورود با خطا متوقف شد ({type(exc).__name__}).")
@@ -956,7 +1069,7 @@ class LoginSession:
                         self.learned_live = False
                         self.phase = 0
                         return self._need_input()
-                    obs.event(
+                    self._event(
                         "login_method_route_mismatch",
                         logging.WARNING,
                         site=self.site,
@@ -972,7 +1085,7 @@ class LoginSession:
             learned = await ll.describe_selected_login_method(self._page, None, self.site, method)
             if learned.path is None:
                 status = "captcha" if learned.captcha else "transient"
-                obs.event(
+                self._event(
                     "login_method_route_learning_incomplete",
                     logging.WARNING,
                     site=self.site,
@@ -996,7 +1109,7 @@ class LoginSession:
             self.phase = 0
             return self._need_input()
         except Exception as exc:  # noqa: BLE001
-            obs.event(
+            self._event(
                 "login_method_selection_failed",
                 logging.WARNING,
                 site=self.site,
@@ -1007,7 +1120,7 @@ class LoginSession:
 
     def select_method(self, method_id: str) -> LoginOutcome:
         """Select one AI-verified method without changing other saved alternatives."""
-        obs.event("login_method_selected", logging.INFO, site=self.site, method_id=method_id)
+        self._event("login_method_selected", logging.INFO, site=self.site, method_id=method_id)
         assert self.path is not None
         method = next((item for item in self.path.methods if item.id == method_id), None)
         if method is None:
@@ -1030,6 +1143,7 @@ class LoginSession:
         # time spent on earlier LLM analysis or previous login phases.
         self.deadline = time.monotonic() + self.timeout_s
         phase = self.path.phases[self.phase]
+        self._event("login_input_requested", logging.INFO, phase=self.phase, input_count=len(phase.inputs), input_kinds=[item.kind for item in phase.inputs], timeout_s=self.timeout_s, stage="await_user_input")
         return LoginOutcome(
             "need_input", inputs=list(phase.inputs), path=self.path, user_note=self.path.user_note
         )
@@ -1037,10 +1151,12 @@ class LoginSession:
     # ---------------------------------------------------------------- submit
     async def submit(self, values: list[str]) -> LoginOutcome:
         started = time.monotonic()
+        self._submit_id = obs.new_id("sub-")
+        self._submit_started_monotonic = started
         if self._page is None or self.path is None:
             return LoginOutcome("failed", "نشست ورود بسته شده است؛ دوباره شروع کن.")
         if self.expired:
-            obs.event(
+            self._event(
                 "login_submit_rejected",
                 logging.WARNING,
                 site=self.site,
@@ -1056,16 +1172,18 @@ class LoginSession:
         page, phase = self._page, self.path.phases[self.phase]
         submit_click_started = False
         url_before_click = ""
-        obs.event(
+        self._event(
             "login_submit_started",
             logging.INFO,
             site=self.site,
             phase=self.phase,
             input_count=len(phase.inputs),
             pre_click_count=len(phase.pre_clicks),
+            input_kinds=[item.kind for item in phase.inputs],
+            stage="submit_started",
         )
         if len(values) != len(phase.inputs):
-            obs.event(
+            self._event(
                 "login_submit_rejected",
                 logging.WARNING,
                 site=self.site,
@@ -1076,7 +1194,7 @@ class LoginSession:
             return LoginOutcome("failed", "تعداد مقدارها با فرم ورود نمی‌خواند.")
         safety_status, safety_error = await self._phase_safety_check(phase)
         if safety_error:
-            obs.event(
+            self._event(
                 "login_submit_blocked",
                 logging.WARNING,
                 site=self.site,
@@ -1089,7 +1207,7 @@ class LoginSession:
                 await page.locator(selector).first.click(timeout=bs._STEP_TIMEOUT_MS)
                 await asyncio.sleep(0.3)
                 if self._external_request_blocked or not same_site(str(page.url), self.base_url):
-                    obs.event(
+                    self._event(
                         "login_submit_blocked",
                         logging.WARNING,
                         site=self.site,
@@ -1105,7 +1223,7 @@ class LoginSession:
             # A tab or method switch may replace the form after the first check.
             safety_status, safety_error = await self._phase_safety_check(phase)
             if safety_error:
-                obs.event(
+                self._event(
                     "login_submit_blocked",
                     logging.WARNING,
                     site=self.site,
@@ -1115,16 +1233,18 @@ class LoginSession:
                 return LoginOutcome(safety_status, safety_error, path=self.path)
             self._secrets = [v for v in values if v]
             self._secret_in_url = False
-            for item, value in zip(phase.inputs, values, strict=True):
+            for input_index, (item, value) in enumerate(zip(phase.inputs, values, strict=True)):
+                self._event("login_submit_input_fill_started", logging.INFO, input_index=input_index, input_kind=item.kind, stage="fill_input")
                 control = page.locator(item.selector).first
                 await control.wait_for(state="visible", timeout=6_000)
                 # Login identifiers, passwords and OTPs are text values even when
                 # they contain only digits; never apply bid-amount formatting here.
                 await bs._human_fill_input(page, control, "text", value)
+                self._event("login_submit_input_fill_completed", logging.INFO, input_index=input_index, input_kind=item.kind, stage="fill_input")
             # Re-check the form after all values are filled but before any submit event.
             safety_status, safety_error = await self._phase_safety_check(phase)
             if safety_error:
-                obs.event(
+                self._event(
                     "login_submit_blocked",
                     logging.WARNING,
                     site=self.site,
@@ -1133,7 +1253,7 @@ class LoginSession:
                 )
                 return LoginOutcome(safety_status, safety_error, path=self.path)
             if self._external_request_blocked or not same_site(str(page.url), self.base_url):
-                obs.event(
+                self._event(
                     "login_submit_blocked",
                     logging.WARNING,
                     site=self.site,
@@ -1170,7 +1290,7 @@ class LoginSession:
                 }
             except Exception as exc:  # noqa: BLE001 - fail closed on cookie evidence
                 self._submit_cookie_snapshot = None
-                obs.event(
+                self._event(
                     "login_submit_cookie_snapshot_failed",
                     logging.INFO,
                     site=self.site,
@@ -1178,14 +1298,16 @@ class LoginSession:
                     error_type=type(exc).__name__,
                 )
             url_before_click = str(page.url)
+            self._event("login_submit_click_started", logging.INFO, host=urlsplit(url_before_click).hostname or "", path=urlsplit(url_before_click).path or "", stage="submit_click")
             self._monitor_external_auth = True
             submit_click_started = True
             await page.locator(phase.submit_selector).first.click(timeout=_LOGIN_CLICK_TIMEOUT_MS)
+            self._event("login_submit_click_completed", logging.INFO, request_count=self._submit_request_count, navigation_seen=self._submit_navigation_seen, stage="submit_click")
         except Exception as exc:  # noqa: BLE001 - preserve outcomes if the click already caused navigation
             error_type = type(exc).__name__
             if not submit_click_started:
                 self._monitor_external_auth = False
-                obs.event(
+                self._event(
                     "login_submit_exception",
                     logging.ERROR,
                     site=self.site,
@@ -1215,7 +1337,7 @@ class LoginSession:
                     or not submit_visible
                 )
             )
-            obs.event(
+            self._event(
                 "login_submit_click_interrupted",
                 logging.WARNING if click_may_have_fired else logging.ERROR,
                 site=self.site,
@@ -1238,7 +1360,7 @@ class LoginSession:
         try:
             outcome = await self._after_submit()
             page_host, page_path = self._url_location(str(getattr(page, "url", "") or ""))
-            obs.event(
+            self._event(
                 "login_submit_completed",
                 logging.INFO if outcome.status in {"ok", "need_input"} else logging.WARNING,
                 site=self.site,
@@ -1254,7 +1376,7 @@ class LoginSession:
                 page_path=page_path,
             )
             if self._secret_in_url:
-                obs.event("login_submit_blocked", logging.ERROR, site=self.site, reason="secret_in_url")
+                self._event("login_submit_blocked", logging.ERROR, site=self.site, reason="secret_in_url")
                 return LoginOutcome(
                     "unsafe_form",
                     "سایت می‌خواست رمز یا کد را در آدرس صفحه بفرستد؛ ربات مانع شد.",
@@ -1297,10 +1419,14 @@ class LoginSession:
                 try:
                     locator = page.locator(item.selector).first
                     if await locator.count() and await locator.is_visible():
+                        host, path = self._url_location(str(page.url))
+                        self._auth_evidence("login_input_still_visible", host=host, path=path)
                         return False
                 except Exception:  # noqa: BLE001 - an obsolete selector is not visible evidence
                     continue
             if explicit_logout:
+                host, path = self._url_location(str(page.url))
+                self._auth_evidence("explicit_logout_marker_visible", host=host, path=path)
                 return True
 
             current_path = urlsplit(str(page.url)).path.rstrip("/") or "/"
@@ -1314,6 +1440,8 @@ class LoginSession:
                 re.IGNORECASE,
             )
             if current_path == login_path or auth_route:
+                host, path = self._url_location(str(page.url))
+                self._auth_evidence("authentication_route_still_active", host=host, path=path)
                 return False
             # The downstream adapter is the final authority, but a route change
             # alone is not evidence that authentication succeeded: SPAs can push a
@@ -1330,11 +1458,18 @@ class LoginSession:
                 if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
             }
             baseline = self._submit_cookie_snapshot
-            cookie_changed = baseline is not None and any(
-                key not in baseline or baseline.get(key) != value for key, value in current.items()
+            changed_count = sum(1 for key, value in current.items() if baseline is not None and (key not in baseline or baseline.get(key) != value))
+            cookie_changed = baseline is not None and changed_count > 0
+            host, path = self._url_location(str(page.url))
+            self._auth_evidence(
+                "first_party_auth_cookie_changed" if cookie_changed else "no_positive_auth_evidence",
+                host=host, path=path, baseline_cookie_count=len(baseline or {}),
+                current_auth_cookie_count=len(current), changed_cookie_count=changed_count,
             )
             return cookie_changed
-        except Exception:  # noqa: BLE001 - navigating
+        except Exception as exc:  # noqa: BLE001 - navigating
+            host, path = self._url_location(str(getattr(page, "url", "") or ""))
+            self._event("login_auth_evidence_probe_failed", logging.WARNING, host=host, path=path, **self._exception_fields(exc))
             return False
 
     async def _record_submit_state(self) -> None:
@@ -1402,7 +1537,7 @@ class LoginSession:
                 "recaptcha_script_present",
             }
             safe_state = {key: value for key, value in state.items() if key in allowed}
-            obs.event(
+            self._event(
                 "login_submit_state_captured",
                 logging.INFO,
                 site=self.site,
@@ -1410,7 +1545,7 @@ class LoginSession:
                 **safe_state,
             )
         except Exception as exc:  # noqa: BLE001 - diagnostics must never interrupt login
-            obs.event(
+            self._event(
                 "login_submit_state_capture_failed",
                 logging.INFO,
                 site=self.site,
@@ -1421,6 +1556,9 @@ class LoginSession:
     async def _after_submit(self) -> LoginOutcome:
         assert self.path is not None and self._page is not None
         page, start = self._page, time.monotonic()
+        self._event("login_after_submit_started", logging.INFO, phase=self.phase, observation_window_s=_SETTLE_S)
+        last_checkpoint = 0.0
+        last_observed_url = ""
         while (elapsed := time.monotonic() - start) < _SETTLE_S:
             if self._secret_in_url:
                 return LoginOutcome(
@@ -1429,16 +1567,25 @@ class LoginSession:
                     path=self.path,
                 )
             await asyncio.sleep(0.5)
+            current_url = str(getattr(page, "url", "") or "")
+            if current_url != last_observed_url or elapsed - last_checkpoint >= 2.0:
+                host, path = self._url_location(current_url)
+                self._event("login_after_submit_checkpoint", logging.INFO, phase=self.phase, elapsed_ms=int(elapsed * 1000), host=host, path=path, url_changed=current_url != last_observed_url, request_count=self._submit_request_count, request_method=self._submit_request_method, request_path=self._submit_request_path, navigation_seen=self._submit_navigation_seen, external_request_blocked=self._external_request_blocked, stage="observe_post_submit")
+                last_observed_url, last_checkpoint = current_url, elapsed
             # Never submit or continue credentials on an external identity provider.
             if not same_site(str(page.url), self.base_url) or self._external_request_blocked:
+                self._event("login_after_submit_stopped", logging.WARNING, reason_code="external_auth_dependency", phase=self.phase, external_request_blocked=self._external_request_blocked)
                 return LoginOutcome(
                     "external_auth",
                     "سایت به دامنهٔ ورود بیرونی وابسته است؛ اطلاعات حساب به آن دامنه ارسال نمی‌شود.",
                     path=self.path,
                 )
             if await ll.has_captcha(page):
+                host, path = self._url_location(str(page.url))
+                self._event("login_after_submit_stopped", logging.WARNING, reason_code="captcha_detected", phase=self.phase, host=host, path=path)
                 return LoginOutcome("captcha", "سایت بعد از ارسال کپچا نشان داد.", path=self.path)
             if await self._logged_in(elapsed):
+                self._event("login_after_submit_auth_evidence_positive", logging.INFO, phase=self.phase, reason_code=self._last_auth_evidence_reason)
                 return await self._success()
             # A concrete site error is stronger evidence than a speculative next-screen
             # analysis. Do not spend another LLM call trying to discover an OTP screen
@@ -1446,7 +1593,7 @@ class LoginSession:
             notices = await bs._visible_notices(page)
             rejection = next((notice for notice in notices if _is_explicit_auth_rejection(notice)), "")
             if rejection and elapsed > 2.0:
-                obs.event(
+                self._event(
                     "login_submit_auth_rejected",
                     logging.WARNING,
                     site=self.site,
@@ -1467,7 +1614,7 @@ class LoginSession:
             if self._submit_request_count
             else "no_first_party_submit_request_observed"
         )
-        obs.event(
+        self._event(
             "login_submit_unconfirmed",
             logging.WARNING,
             site=self.site,
@@ -1476,6 +1623,11 @@ class LoginSession:
             request_count=self._submit_request_count,
             request_method=self._submit_request_method,
             request_path=self._submit_request_path,
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+            final_host=self._url_location(str(getattr(page, "url", "") or ""))[0],
+            final_path=self._url_location(str(getattr(page, "url", "") or ""))[1],
+            navigation_seen=self._submit_navigation_seen,
+            stage="observe_post_submit",
         )
         return LoginOutcome(
             "transient",
@@ -1521,7 +1673,7 @@ class LoginSession:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - optional detection must not interrupt login
-            obs.event(
+            self._event(
                 "login_next_phase_probe_error",
                 logging.INFO,
                 site=self.site,
@@ -1550,7 +1702,9 @@ class LoginSession:
         # Inspect the live form after every submit. Comparing semantic field
         # signatures (selector + kind) also detects SPAs that reuse the same
         # input element but change it from username/password to an OTP field.
+        self._event("login_next_phase_probe_started", logging.INFO, elapsed_ms=int(elapsed * 1000), phase=self.phase)
         phase, more, reason = await ll.describe_next_phase(page, None, site=self.site)
+        self._event("login_next_phase_probe_completed", logging.INFO, next_phase_detected=phase is not None, expects_more=more, reason_code=reason or ("next_phase_detected" if phase is not None else "no_next_phase"), input_count=len(phase.inputs) if phase is not None else 0, input_kinds=[item.kind for item in phase.inputs] if phase is not None else [], elapsed_ms=int(elapsed * 1000))
         if phase is not None:
             current_signature = [
                 (item.selector, item.kind, item.label) for item in self.path.phases[self.phase].inputs
@@ -1558,7 +1712,7 @@ class LoginSession:
             next_signature = [(item.selector, item.kind, item.label) for item in phase.inputs]
             if next_signature == current_signature:
                 if not self._same_form_after_submit_logged:
-                    obs.event(
+                    self._event(
                         "login_runtime_same_form_after_submit",
                         logging.INFO,
                         site=self.site,
@@ -1568,7 +1722,7 @@ class LoginSession:
                     )
                     self._same_form_after_submit_logged = True
                 return None
-            obs.event(
+            self._event(
                 "login_runtime_next_phase_detected",
                 logging.INFO,
                 site=self.site,
@@ -1578,7 +1732,7 @@ class LoginSession:
                 llm_used=False,
             )
             if len(self.path.phases) >= 3:
-                obs.event(
+                self._event(
                     "login_runtime_phase_limit_reached",
                     logging.WARNING,
                     site=self.site,
@@ -1606,7 +1760,7 @@ class LoginSession:
         # explicit rejection classifier / timeout below.
         discover_unpredicted_phase = await self._unexpected_login_input_screen()
         if self.path.expects_more or discover_unpredicted_phase:
-            obs.event(
+            self._event(
                 "login_runtime_next_phase_unrecognized",
                 logging.WARNING,
                 site=self.site,
@@ -1647,7 +1801,7 @@ class LoginSession:
             jar_by_name.setdefault(str(cookie["name"]), f"{cookie['name']}={cookie['value']}")
         jar = list(jar_by_name.values())
         if not jar:
-            obs.event(
+            self._event(
                 "login_session_cookie_not_identified",
                 logging.WARNING,
                 site=self.site,
@@ -1664,7 +1818,7 @@ class LoginSession:
                 "این نوع ورود فعلاً از مسیر HTTP ربات قابل استفاده نیست.",
                 path=self.path,
             )
-        obs.event(
+        self._event(
             "login_session_cookies_captured",
             logging.INFO,
             site=self.site,

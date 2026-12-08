@@ -916,7 +916,7 @@ class LoginSession:
                     detail=scrub_sensitive(safety_error)[:160],
                 )
                 return LoginOutcome(safety_status, safety_error, path=self.path)
-            self._secrets = [v for v in values if v]
+            self._secrets = [v for v in values if len(v) >= 4]
             self._secret_in_url = False
             for item, value in zip(phase.inputs, values, strict=True):
                 control = page.locator(item.selector).first
@@ -1027,13 +1027,31 @@ class LoginSession:
             if explicit_logout:
                 return True
 
-            # Site-defined cookie names are arbitrary. Require a same-site redirect
-            # away from the login page, no visible old login controls, and a cookie
-            # value created or rotated by the submitted login flow.
             current_path = urlsplit(str(page.url)).path.rstrip("/") or "/"
             login_path = urlsplit(urljoin(self.base_url, self.path.login_path)).path.rstrip("/") or "/"
-            if current_path == login_path:
+            # Sites such as Ponisha split login into /login, /login/password,
+            # /login/otp and similar routes. A URL change within an auth flow is
+            # a next step, never proof that the account is authenticated.
+            auth_route = re.search(
+                r"(?:^|/)(?:login|log-?in|sign-?in|auth|verify|verification|otp|challenge|password|two-factor)(?:/|$)",
+                current_path,
+                re.IGNORECASE,
+            )
+            if current_path == login_path or auth_route:
                 return False
+            # A fresh login/password/OTP control is also a next step, even when
+            # the website puts all steps under an uninformative URL.
+            try:
+                fresh_auth_controls = await page.locator(
+                    'input:not([type="hidden"]),textarea'
+                ).count()
+            except Exception:
+                fresh_auth_controls = 0
+            if fresh_auth_controls:
+                return False
+            # The downstream adapter is the final authority. A same-site
+            # redirect to a page without authentication controls is enough to
+            # attempt its live session verification, regardless of cookie names.
             cookies = await page.context.cookies()
             current = {
                 (

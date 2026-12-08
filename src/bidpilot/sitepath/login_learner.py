@@ -93,6 +93,20 @@ _SNAPSHOT_JS = """
       }
       const cls = (el.getAttribute('class') || '').split(/\\s+/).filter(Boolean).slice(0, 3).join('.');
       if (cls) item.c = cls.slice(0, 50);
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+        const labels = el.labels ? Array.from(el.labels).map(label => label.innerText || label.textContent || '') : [];
+        const parentLabel = el.closest('label');
+        if (parentLabel) labels.push(parentLabel.innerText || parentLabel.textContent || '');
+        const described = el.getAttribute('aria-labelledby');
+        if (described) {
+          for (const id of described.split(/\\s+/)) {
+            const node = document.getElementById(id);
+            if (node) labels.push(node.innerText || node.textContent || '');
+          }
+        }
+        const label = labels.join(' ').replace(/\\s+/g, ' ').trim();
+        if (label) item.l = label.slice(0, 90);
+      }
       if (tag === 'label' || tag === 'button' || tag === 'a' || el.getAttribute('role')) {
         const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim(); if (txt) item.x = txt.slice(0, 50);
       }
@@ -669,95 +683,10 @@ async def describe_login_page(
 
 
 async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[LoginPhase | None, bool, str]:
-    """(phase, expects_more, reason) for the screen the site shows after the previous submit."""
-    feedback = ""
-    for attempt in (1, 2):
-        try:
-            prompt = f"{_NEXT_PHASE_PROMPT}\n{feedback}".rstrip()
-            answer = await _ask(llm, prompt, page, site=site)
-        except Exception as exc:  # noqa: BLE001
-            obs.event(
-                "login_next_phase_failed",
-                logging.ERROR,
-                site=site,
-                attempt=attempt,
-                stage="llm",
-                error_type=type(exc).__name__,
-            )
-            return None, False, f"llm_error:{type(exc).__name__}"
-        if not answer:
-            obs.event("login_next_phase_invalid_response", logging.WARNING, site=site, attempt=attempt)
-            feedback = (
-                "Your previous response was not a valid JSON object. Return one JSON object only, "
-                "using the exact selectors shown in the snapshot's s fields."
-            )
-            continue
-        if answer.get("blocked"):
-            reason = f"blocked:{str(answer.get('blocked'))[:120]}"
-            obs.event(
-                "login_next_phase_blocked",
-                logging.WARNING,
-                site=site,
-                attempt=attempt,
-                reason=scrub_sensitive(reason)[:160],
-            )
-            return None, False, reason
-        if not isinstance(answer.get("phase"), dict):
-            obs.event("login_next_phase_validation_failed", logging.WARNING, site=site, attempt=attempt)
-            feedback = (
-                "Your previous JSON did not contain a phase object. Return a phase with at least one input "
-                "and a submit_selector, or return blocked only when no safe next step is visible."
-            )
-            continue
-        try:
-            phase = LoginPhase.model_validate(answer["phase"])
-        except Exception as exc:  # noqa: BLE001
-            obs.event(
-                "login_next_phase_validation_failed",
-                logging.WARNING,
-                site=site,
-                attempt=attempt,
-                error_type=type(exc).__name__,
-            )
-            feedback = (
-                "Your previous phase did not match the required schema. Use the exact field kinds, "
-                "Persian labels, and exact snapshot s selectors; do not add fields."
-            )
-            continue
-        missing = await _selectors_exist(page, [i.selector for i in phase.inputs] + [phase.submit_selector])
-        if missing:
-            obs.event(
-                "login_next_phase_selector_missing",
-                logging.WARNING,
-                site=site,
-                attempt=attempt,
-                selector=scrub_sensitive(missing)[:120],
-                match="missing_or_ambiguous",
-            )
-            feedback = (
-                f"Your previous selector {missing!r} did not identify exactly one visible control. "
-                "Re-read the current snapshot and copy only an exact selector from an item's s field. "
-                "For a normal form, use controls with one shared non-negative f index; never mix forms. "
-                "If no safe next input exists, return blocked."
-            )
-            continue
-        obs.event(
-            "login_next_phase_succeeded",
-            logging.INFO,
-            site=site,
-            attempt=attempt,
-            input_count=len(phase.inputs),
-        )
-        return phase, bool(answer.get("expects_more")), "ok"
-    obs.event(
-        "login_next_phase_failed",
-        logging.ERROR,
-        site=site,
-        stage="exhausted_attempts",
-        attempts=2,
-        reason="not_understood",
-    )
-    return None, False, "not_understood"
+    """Compatibility wrapper: detect the next phase locally without an LLM request."""
+    from .login_heuristics import describe_next_phase as _describe_next_phase
+
+    return await _describe_next_phase(page, None, site=site)
 
 
 _METHOD_CATALOG_PROMPT = """Inspect this marketplace login page and identify every distinct login method that is visibly offered.
@@ -790,109 +719,10 @@ If this selected method is not present or cannot be described safely, answer {"b
 
 
 async def discover_login_methods(page: Any, llm: Any, site: str) -> LoginMethodCatalog | None:
-    """Discover and rank the visible site-wide login choices without learning form paths."""
-    page_url = urlsplit(str(getattr(page, "url", "") or ""))
-    if await has_captcha(page):
-        obs.event("login_method_catalog_blocked", logging.WARNING, site=site, reason="captcha")
-        return None
-    page_snapshot = await snapshot(page, site=site)
-    stats = _snapshot_stats(page_snapshot)
-    if stats["selector_candidates"] == 0:
-        obs.event("login_method_catalog_failed", logging.WARNING, site=site, reason="snapshot_empty")
-        return None
-    feedback = ""
-    for attempt in (1, 2):
-        try:
-            answer = await _ask(
-                llm,
-                f"{_METHOD_CATALOG_PROMPT}\n{feedback}".rstrip(),
-                page,
-                site=site,
-                page_snapshot=page_snapshot if attempt == 1 else None,
-            )
-        except Exception as exc:  # noqa: BLE001
-            obs.event(
-                "login_method_catalog_failed",
-                logging.WARNING,
-                site=site,
-                attempt=attempt,
-                error_type=type(exc).__name__,
-            )
-            return None
-        if not answer:
-            feedback = "Return one valid JSON object only, with a methods array and recommended_method_id."
-            continue
-        if answer.get("blocked"):
-            obs.event(
-                "login_method_catalog_blocked",
-                logging.WARNING,
-                site=site,
-                reason="model_blocked",
-            )
-            return None
-        try:
-            answer.setdefault("login_path", page_url.path or "/login")
-            methods = answer.get("methods")
-            if isinstance(methods, list) and len(methods) > 4:
-                obs.event(
-                    "login_method_catalog_capped",
-                    logging.WARNING,
-                    site=site,
-                    returned_count=len(methods),
-                    accepted_count=4,
-                )
-                answer["methods"] = methods[:4]
-            catalog = parse_login_catalog({**answer, "site": site}, site=site)
-            valid = []
-            for method in catalog.methods:
-                if method.trigger_selector:
-                    missing = await _selectors_exist(page, [method.trigger_selector])
-                    if missing:
-                        obs.event(
-                            "login_method_catalog_selector_missing",
-                            logging.WARNING,
-                            site=site,
-                            method_id=method.id,
-                        )
-                        continue
-                valid.append(method)
-            if not valid:
-                raise ValueError("no methods have safe visible selection controls")
-            recommended = catalog.recommended_method_id
-            if recommended not in {item.id for item in valid}:
-                recommended = valid[0].id
-            preferred = next(item for item in valid if item.id == recommended)
-            catalog = LoginMethodCatalog(
-                site=catalog.site,
-                login_path=catalog.login_path,
-                methods=[preferred, *(item for item in valid if item.id != recommended)],
-                recommended_method_id=recommended,
-                recommendation_reason=catalog.recommendation_reason,
-                created_at=catalog.created_at,
-            )
-            obs.event(
-                "login_method_catalog_succeeded",
-                logging.INFO,
-                site=site,
-                method_count=len(catalog.methods),
-                recommended_method_id=catalog.recommended_method_id,
-            )
-            return catalog
-        except Exception as exc:  # noqa: BLE001
-            obs.event(
-                "login_method_catalog_validation_failed",
-                logging.WARNING,
-                site=site,
-                attempt=attempt,
-                error_type=type(exc).__name__,
-            )
-            feedback = (
-                "Your prior catalogue was invalid. Return one to four methods, unique ids, a "
-                "recommended_method_id that exactly matches one id, and only exact visible s selectors. "
-                "Do not include phases or input fields."
-            )
-    obs.event("login_method_catalog_failed", logging.ERROR, site=site, reason="not_understood")
-    return None
+    """Compatibility wrapper for deterministic, current-DOM login discovery."""
+    from .login_heuristics import discover_login_methods as _discover_login_methods
+
+    return await _discover_login_methods(page, None, site)
 
 
 async def describe_selected_login_method(
@@ -901,96 +731,7 @@ async def describe_selected_login_method(
     site: str,
     method: LoginMethodSummary,
 ) -> LoginLearnOutcome:
-    """Learn the selected method's detailed path only; the caller saves it after proven login."""
-    out = LoginLearnOutcome()
-    page_url = urlsplit(str(getattr(page, "url", "") or ""))
-    if await has_captcha(page):
-        out.captcha, out.reason = True, "captcha"
-        return out
-    feedback = ""
-    for attempt in (1, 2):
-        prompt = (
-            f"{_SELECTED_METHOD_PROMPT}\n"
-            f"Selected method id: {method.id}\n"
-            f"Selected method label: {method.label}\n"
-            f"Observed description: {method.description}\n"
-            f"{feedback}"
-        )
-        try:
-            answer = await _ask(llm, prompt, page, site=site)
-        except Exception as exc:  # noqa: BLE001
-            out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
-            return out
-        if not answer:
-            feedback = "Return one valid JSON object only. Include a non-empty phases array."
-            continue
-        if answer.get("blocked"):
-            out.reason = f"blocked:{str(answer['blocked'])[:100]}"
-            return out
-        try:
-            raw_phases = answer.get("phases")
-            if not isinstance(raw_phases, list) or not raw_phases:
-                raise ValueError("selected method has no phases")
-            if len(raw_phases) > 3:
-                raw_phases = raw_phases[:3]
-            phases = [LoginPhase.model_validate(item) for item in raw_phases]
-            selectors = [
-                selector
-                for phase in phases
-                for selector in (
-                    *phase.pre_clicks,
-                    *(item.selector for item in phase.inputs),
-                    phase.submit_selector,
-                )
-            ]
-            missing = await _selectors_exist(page, selectors)
-            if missing:
-                raise ValueError("a selected method selector is missing or ambiguous")
-            option = LoginMethodOption(
-                id=method.id,
-                label=method.label,
-                description=method.description,
-                phases=phases,
-                logged_in_markers=answer.get("logged_in_markers") or [],
-                user_note=str(answer.get("user_note") or ""),
-                expects_more=bool(answer.get("expects_more", False)),
-            )
-            path = parse_login_path(
-                {
-                    "site": site,
-                    "login_path": page_url.path or "/login",
-                    "phases": [phase.model_dump(mode="json") for phase in phases],
-                    "methods": [option.model_dump(mode="json")],
-                    "active_method_id": method.id,
-                    "logged_in_markers": option.logged_in_markers,
-                    "user_note": option.user_note,
-                    "expects_more": option.expects_more,
-                    "origin": "learned",
-                },
-                site=site,
-            )
-            out.path, out.reason = path, "selected_method_learned"
-            obs.event(
-                "login_selected_method_learned",
-                logging.INFO,
-                site=site,
-                method_id=method.id,
-                phase_count=len(phases),
-                attempt=attempt,
-            )
-            return out
-        except Exception as exc:  # noqa: BLE001
-            obs.event(
-                "login_selected_method_validation_failed",
-                logging.WARNING,
-                site=site,
-                method_id=method.id,
-                attempt=attempt,
-                error_type=type(exc).__name__,
-            )
-            feedback = (
-                "The previous path failed validation. Return one to three phases, each with at least "
-                "one input and an exact visible submit_selector. Copy only selectors from snapshot s fields."
-            )
-    out.reason = "not_understood"
-    return out
+    """Compatibility wrapper for deterministic selected-form discovery."""
+    from .login_heuristics import describe_selected_login_method as _describe_selected_login_method
+
+    return await _describe_selected_login_method(page, None, site, method)

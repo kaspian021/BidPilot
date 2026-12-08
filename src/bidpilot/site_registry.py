@@ -149,8 +149,8 @@ class SiteAnalysis(BaseModel):
     # Public-page availability is computed by the server, not trusted from the LLM.
     trust_signals: list[str] = Field(default_factory=list, max_length=8)
     trust_risks: list[str] = Field(default_factory=list, max_length=8)
-    # Login methods are discovered from public form structure, but remain inactive
-    # until a real user completes a successful browser login.
+    # Legacy optional field for reading older records. New registrations leave
+    # it empty; login forms are discovered from each user's live browser session.
     login_profile: LoginPath | None = None
     login_path: str = "/login"
     listing_path: str

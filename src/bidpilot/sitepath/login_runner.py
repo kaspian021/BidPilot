@@ -1226,8 +1226,7 @@ class LoginSession:
         phase, more, reason = await ll.describe_next_phase(page, None, site=self.site)
         if phase is not None:
             current_signature = [
-                (item.selector, item.kind, item.label)
-                for item in self.path.phases[self.phase].inputs
+                (item.selector, item.kind, item.label) for item in self.path.phases[self.phase].inputs
             ]
             next_signature = [(item.selector, item.kind, item.label) for item in phase.inputs]
             if next_signature == current_signature:

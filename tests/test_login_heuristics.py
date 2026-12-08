@@ -231,5 +231,7 @@ def test_short_otp_values_are_blocked_in_query_urls_without_substring_false_posi
 
     assert session._leaks_secret("https://market.example/login?code=1234")
     assert session._leaks_secret("https://market.example/login?password=ab")
+    session._secrets = ["pa+ss"]
+    assert session._leaks_secret("https://market.example/login?password=pa%2Bss")
     assert not session._leaks_secret("https://market.example/static/labels.css?version=12345")
     assert not session._leaks_secret("https://market.example/search?query=about")

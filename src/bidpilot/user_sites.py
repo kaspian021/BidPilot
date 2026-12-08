@@ -65,7 +65,11 @@ def set_user_sites(store: SettingsStore, chat_id: str | int, names: list[str]) -
 
 
 def site_login_path_ready(site: str) -> bool:
-    """A marketplace may run only after a shared login route was proven by a real login."""
+    """A registered marketplace has the live DOM login detector available.
+
+    Each user's credentials are separately verified by the marketplace adapter;
+    no shared selector playbook is required.
+    """
     try:
         from .sitepath.login_manager import get_login_manager
 

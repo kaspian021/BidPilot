@@ -78,6 +78,24 @@ def _cookie_matches(domain: str, host: str) -> bool:
     d, h = _bare(domain.lstrip(".")), _bare(host)
     return bool(d) and (d == h or h.endswith("." + d))
 
+_NON_AUTH_COOKIE_NAME = re.compile(
+    r"(?:csrf|xsrf|analytics|^_ga(?:$|_)|^_gid$|^_fbp$|"
+    r"consent|preference|locale|language|theme|cookie.?notice|tracking)",
+    re.IGNORECASE,
+)
+
+
+def _is_auth_cookie(cookie: dict[str, Any], host: str) -> bool:
+    name = str(cookie.get("name") or "").strip()
+    value = str(cookie.get("value") or "")
+    return bool(
+        name
+        and not _NON_AUTH_COOKIE_NAME.search(name)
+        and _cookie_matches(str(cookie.get("domain") or ""), host)
+        and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+        and not any(char in value for char in ("\\r", "\\n", ";"))
+    )
+
 
 _DIGITS = re.compile(r"^[\d۰-۹٠-٩+\s\-]+$")
 
@@ -1064,8 +1082,7 @@ class LoginSession:
                     str(cookie.get("name") or ""),
                 ): str(cookie.get("value") or "")
                 for cookie in cookies
-                if cookie.get("name")
-                and _cookie_matches(str(cookie.get("domain", "")), urlsplit(self.base_url).hostname or "")
+                if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
             }
             cookie_changed = any(
                 key not in self._initial_cookie_snapshot
@@ -1269,11 +1286,7 @@ class LoginSession:
             cookie
             for cookie in cookies
             if (
-                cookie.get("name")
-                and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", str(cookie.get("name")))
-                and "\r" not in str(cookie.get("value") or "")
-                and "\n" not in str(cookie.get("value") or "")
-                and _cookie_matches(str(cookie.get("domain", "")), host)
+                _is_auth_cookie(cookie, host)
                 and (not cookie.get("secure") or urlsplit(self.base_url).scheme == "https")
             )
         ]
@@ -1290,8 +1303,7 @@ class LoginSession:
                 logging.WARNING,
                 site=self.site,
                 same_site_cookie_count=sum(
-                    bool(cookie.get("name"))
-                    and _cookie_matches(str(cookie.get("domain", "")), host)
+                    _is_auth_cookie(cookie, host)
                     for cookie in cookies
                 ),
                 reason_code="no_first_party_cookies_for_http_adapter",

@@ -348,7 +348,7 @@ def test_form_ownership_mismatch_is_structural_but_external_action_is_unsafe():
     run(go())
 
 
-def test_unknown_blocked_reason_is_structural_not_bad_login(monkeypatch):
+def test_unrecognized_next_phase_uses_safe_manual_fallback(monkeypatch):
     async def blocked_unrecognized(_page, _llm, *, site=""):
         return None, False, "blocked:unrecognized"
 
@@ -364,7 +364,7 @@ def test_unknown_blocked_reason_is_structural_not_bad_login(monkeypatch):
     async def go():
         outcome = await session._next_screen(elapsed=2.0)
         assert outcome is not None
-        assert outcome.status == "structural"
+        assert outcome.status == "transient"
 
     run(go())
 
@@ -388,7 +388,7 @@ def test_model_claimed_rejection_without_visible_notice_is_transient(monkeypatch
         assert outcome.status == "transient"
 
     run(go())
-    assert "LOGIN_NEXT_PHASE_REJECTION_UNVERIFIED" in caplog.text
+    assert "LOGIN_RUNTIME_NEXT_PHASE_UNRECOGNIZED" in caplog.text
 
 
 def test_default_get_form_is_allowed_but_credentials_in_the_resulting_url_are_blocked():

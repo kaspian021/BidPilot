@@ -994,12 +994,17 @@ def test_external_request_guard_allows_only_official_recaptcha_resources(monkeyp
     allowed = [
         Route("https://www.google.com/recaptcha/api.js?render=public-site-key", "script"),
         Route("https://www.gstatic.com/recaptcha/releases/abc123/recaptcha__fa.js", "script"),
+        Route("https://www.gstatic.com/recaptcha/releases/abc123/recaptcha__fa.js", "other"),
         Route("https://www.google.com/recaptcha/api2/anchor?ar=1", "document"),
+        Route("https://www.gstatic.com/recaptcha/api2/logo_48.png", "image"),
+        Route("https://fonts.gstatic.com/s/roboto/v48/roboto.woff2", "font"),
     ]
     blocked = [
         Route("https://www.google.com/unrelated.js", "script"),
         Route("https://www.google.com/recaptcha/api.js.evil", "script"),
         Route("https://www.google.com/recaptcha/api.js", "websocket"),
+        Route("https://fonts.gstatic.com/s/roboto/v48/roboto.woff2", "script"),
+        Route("https://fonts.gstatic.com/s/opensans/v1/font.woff2", "font"),
         Route("https://accounts.google.com/o/oauth2/v2/auth", "document"),
         Route("https://identity-provider.test/login", "document"),
     ]

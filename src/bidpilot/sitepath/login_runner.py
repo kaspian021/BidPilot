@@ -68,6 +68,7 @@ def _is_auth_diagnostic_url(url: str) -> bool:
         )
     )
 
+
 _RECAPTCHA_EXTERNAL_PATHS = {
     # Google's public reCAPTCHA loader and its same-service challenge endpoints.
     "www.google.com": ("/recaptcha/api.js", "/recaptcha/api2/"),

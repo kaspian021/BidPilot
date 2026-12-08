@@ -105,7 +105,7 @@ def _method_identity(kinds: list[str], button_text: str = "") -> tuple[str, str,
         if re.search(r"(?:email|ایمیل)", button_text, re.IGNORECASE):
             return "email_otp", "ورود با کد ایمیل", "کد یک‌بارمصرف ایمیل"
         return "otp", "ورود با کد یک‌بارمصرف", "کد تأیید یک‌بارمصرف"
-    if re.search(r"(?:sms|پیامک|موبایل|تلفن)", button_text, re.IGNORECASE):
+    if re.search(r"(?:sms|پیامک|موبایل|تلفن|phone|mobile|tel)", button_text, re.IGNORECASE):
         return "sms", "ورود با پیامک", "شماره موبایل و کد پیامکی"
     return "credentials", "ورود با شناسه", "ایمیل، شماره موبایل یا نام کاربری"
 
@@ -264,7 +264,9 @@ async def discover_login_methods(page: Any, llm: Any, site: str) -> LoginMethodC
     recommended_id = ""
     if phases:
         _phase, _detected_id, _fields, button_text = phases[0]
-        method_id, label, description = _method_identity([item.kind for item in phases[0][0].inputs], button_text)
+        method_id, label, description = _method_identity(
+            [item.kind for item in phases[0][0].inputs], _fields + " " + button_text
+        )
         methods.append(LoginMethodSummary(id=method_id, label=label, description=description))
         recommended_id = method_id
 

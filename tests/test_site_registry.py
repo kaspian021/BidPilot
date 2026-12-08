@@ -92,86 +92,25 @@ def test_public_trust_screening_reports_only_fetched_transparency_pages():
 
 
 @pytest.mark.asyncio
-async def test_custom_site_registration_discovers_distinct_safe_login_methods_without_values():
-    html = """
-    <html><body><h1>ورود به حساب</h1>
-      <form id="password-form" method="post" action="/login">
-        <label for="email">ایمیل</label><input id="email" name="email" value="private@example.test">
-        <input id="password" name="password" type="password" value="do-not-leak">
-        <button id="password-submit" type="submit">ورود با رمز</button>
-      </form>
-      <form id="phone-form" method="post" action="/sms">
-        <label for="phone">شماره موبایل</label><input id="phone" name="phone">
-        <button id="sms-submit" type="submit">دریافت کد پیامکی</button>
-      </form>
-    </body></html>
-    """
-    profile_json = {
-        "login_path": "/login",
-        "methods": [
-            {
-                "id": "email_password",
-                "label": "ورود با ایمیل و رمز",
-                "description": "ایمیل و رمز عبور حساب",
-                "phases": [
-                    {
-                        "inputs": [
-                            {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
-                            {"kind": "password", "label": "رمز عبور", "selector": "#password"},
-                        ],
-                        "submit_selector": "#password-submit",
-                    }
-                ],
-                "logged_in_markers": ["خروج از حساب"],
-                "user_note": "ایمیل و رمز عبور را وارد کن.",
-            },
-            {
-                "id": "sms",
-                "label": "ورود با کد پیامکی",
-                "description": "شماره موبایل و دریافت کد",
-                "phases": [
-                    {
-                        "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#phone"}],
-                        "submit_selector": "#sms-submit",
-                    }
-                ],
-                "expects_more": True,
-                "logged_in_markers": ["خروج از حساب"],
-                "user_note": "شماره موبایل را وارد کن.",
-            },
-        ],
-        "phases": [
-            {
-                "inputs": [
-                    {"kind": "identifier", "label": "ایمیل", "selector": "#email"},
-                    {"kind": "password", "label": "رمز عبور", "selector": "#password"},
-                ],
-                "submit_selector": "#password-submit",
-            }
-        ],
-        "logged_in_markers": ["خروج از حساب"],
-    }
-
+async def test_custom_site_registration_defers_login_route_to_runtime_detector():
     class LLM:
         def __init__(self):
-            self.user_prompt = ""
+            self.calls = 0
 
-        async def complete(self, system, user, **kwargs):
-            self.user_prompt = user
-
-            class Response:
-                text = json.dumps(profile_json, ensure_ascii=False)
-
-            return Response()
+        async def complete(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("custom-site login discovery must not call the LLM at registration")
 
     llm = LLM()
-    profile = await _analyze_login_profile(html, "https://freelance.example/login", llm, site="pending")
-    assert profile is not None
-    assert [item.id for item in profile.methods] == ["email_password", "sms"]
-    assert "do-not-leak" not in llm.user_prompt
-    assert "private@example.test" not in llm.user_prompt
-    assert profile.methods[0].phases[0].inputs[1].kind == "password"
+    profile = await _analyze_login_profile(
+        "<html><body><form><input type='password'></form></body></html>",
+        "https://freelance.example/login",
+        llm,
+        site="pending",
+    )
 
+    assert profile is None
+    assert llm.calls == 0
 
 @pytest.mark.asyncio
 async def test_custom_site_registration_rejects_external_or_get_login_forms():

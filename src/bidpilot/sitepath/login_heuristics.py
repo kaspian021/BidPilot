@@ -237,7 +237,9 @@ def _safe_same_site_target(href: str, page_url: str) -> bool:
 
 
 def _trigger_method(item: dict[str, Any], page_url: str) -> LoginMethodSummary | None:
-    if not item.get("s") or (item.get("t") not in {"button", "a"} and item.get("role") != "tab"):
+    if not item.get("s") or (
+        item.get("t") not in {"button", "a"} and item.get("role") not in {"tab", "button"}
+    ):
         return None
     text = _text(item)
     if not text or _EXTERNAL_IDP.search(text) or _NEGATIVE_BUTTON.search(text):

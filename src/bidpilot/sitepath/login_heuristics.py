@@ -10,6 +10,7 @@ attempt instead of maintaining per-site selector playbooks.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections import defaultdict
 from typing import Any
@@ -119,14 +120,25 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
             groups[int(item.get("f", -1))].append(item)
 
     candidates: list[tuple[LoginPhase, str, str, str]] = []
+    selector_counts: dict[str, int] = defaultdict(int)
+    for item in items:
+        selector = str(item.get("s") or "")
+        if selector:
+            selector_counts[selector] += 1
     has_form_controls = any(index >= 0 and any(_is_input(item) for item in group) for index, group in groups.items())
     for form_index, group in groups.items():
         # Do not combine unrelated, unowned widgets when the page already
         # exposes a real credential form.
         if form_index < 0 and has_form_controls:
             continue
-        fields = [item for item in group if _is_input(item) and item.get("s")]
-        buttons = [item for item in group if _button_score(item) >= 0 and item.get("s")]
+        fields = [
+            item for item in group
+            if _is_input(item) and item.get("s") and selector_counts.get(str(item["s"])) == 1
+        ]
+        buttons = [
+            item for item in group
+            if _button_score(item) >= 0 and item.get("s") and selector_counts.get(str(item["s"])) == 1
+        ]
         if not fields or not buttons:
             continue
 

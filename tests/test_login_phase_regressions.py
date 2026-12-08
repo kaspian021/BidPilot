@@ -152,8 +152,6 @@ def test_telegram_failure_notice_never_contains_internal_diagnostic_text():
         assert "selector" not in notice.lower()
 
 
-
-
 def test_spa_reused_input_is_detected_when_its_semantic_kind_changes(monkeypatch):
     from bidpilot.sitepath.login_runner import LoginSession
     from bidpilot.sitepath.login_schema import LoginPhase, parse_login_path

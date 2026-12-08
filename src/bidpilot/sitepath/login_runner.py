@@ -951,7 +951,10 @@ class LoginSession:
                 input_count=len(self.path.phases[self.phase].inputs),
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
-            return LoginOutcome("transient", "زمان انتظار پاسخ تمام شد؛ برای امنیت نشست ورود بسته شد. دوباره /market را اجرا کن.")
+            return LoginOutcome(
+                "transient",
+                "زمان انتظار پاسخ تمام شد؛ برای امنیت نشست ورود بسته شد. دوباره /market را اجرا کن.",
+            )
         page, phase = self._page, self.path.phases[self.phase]
         obs.event(
             "login_submit_started",

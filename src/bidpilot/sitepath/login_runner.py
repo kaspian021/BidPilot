@@ -309,13 +309,10 @@ class LoginSession:
             for decoded in (unquote(part), unquote_plus(part))
         ]
         exact_values = {*query_values, *raw_query_values, *path_segments}
-        decoded_queries = (unquote(parsed.query), unquote_plus(parsed.query))
-        return any(
-            secret in exact_values
-            or (len(secret) >= 4 and any(secret in query for query in decoded_queries))
-            for secret in self._secrets
-            if secret
-        )
+        # Form-encoded controls become complete query/path components. Exact
+        # component matching avoids false positives such as OTP "1234" inside
+        # an unrelated cache-buster "version=12345".
+        return any(secret in exact_values for secret in self._secrets if secret)
 
     async def _guard_external_request(self, route: Any) -> None:
         """Block third-party requests; only classify actual navigation/auth traffic."""

@@ -164,7 +164,9 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
                 if len(label) < 2:
                     label = "اطلاعات تکمیلی"
             inputs.append(LoginInput(kind=field_kind, label=label, selector=str(item["s"])))
-        if not inputs or not any(item.kind in {"identifier", "otp"} for item in inputs):
+        # Later authentication screens commonly contain only a password or
+        # only an OTP field. Do not require the identifier to be repeated.
+        if not inputs:
             continue
 
         ranked_buttons = sorted(buttons, key=_button_score, reverse=True)

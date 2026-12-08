@@ -1160,7 +1160,7 @@ class LoginSession:
         )
 
     async def _unexpected_login_input_screen(self) -> bool:
-        """Detect a newly-rendered login step even when the first AI pass missed it."""
+        """Detect a newly-rendered authentication step from its visible DOM evidence."""
         assert self.path is not None and self._page is not None
         selectors = [item.selector for item in self.path.phases[self.phase].inputs]
         try:
@@ -1217,10 +1217,21 @@ class LoginSession:
             except Exception:  # noqa: BLE001
                 return None
             return None
-        discover_unpredicted_phase = (
-            not self.path.expects_more and await self._unexpected_login_input_screen()
-        )
-        if (self.path.expects_more or discover_unpredicted_phase) and elapsed > 1.5:
+        if elapsed <= 1.5:
+            return None
+
+        # Inspect the live form after every submit. Comparing semantic field
+        # signatures (selector + kind) also detects SPAs that reuse the same
+        # input element but change it from username/password to an OTP field.
+        phase, more, reason = await ll.describe_next_phase(page, None, site=self.site)
+        if phase is not None:
+            current_signature = [
+                (item.selector, item.kind, item.label)
+                for item in self.path.phases[self.phase].inputs
+            ]
+            next_signature = [(item.selector, item.kind, item.label) for item in phase.inputs]
+            if next_signature == current_signature:
+                return None
             if len(self.path.phases) >= 3:
                 obs.event(
                     "login_runtime_phase_limit_reached",
@@ -1234,27 +1245,6 @@ class LoginSession:
                     "این سایت بیش از سه مرحلهٔ ورود دارد و این نوع ورود فعلاً به‌صورت خودکار پشتیبانی نمی‌شود.",
                     path=self.path,
                 )
-            phase, more, reason = await ll.describe_next_phase(page, None, site=self.site)
-            if phase is not None:
-                current_selectors = [item.selector for item in self.path.phases[self.phase].inputs]
-                next_selectors = [item.selector for item in phase.inputs]
-                if next_selectors == current_selectors:
-                    return None
-            if phase is None:
-                obs.event(
-                    "login_runtime_next_phase_unrecognized",
-                    logging.WARNING,
-                    site=self.site,
-                    phase=self.phase,
-                    reason_code=reason or "no_next_phase",
-                    source="live_dom",
-                )
-                return LoginOutcome(
-                    "transient",
-                    "فرم مرحلهٔ بعدی ورود از روی کنترل‌های قابل‌مشاهده با اطمینان قابل‌شناسایی نیست؛ "
-                    "برای جلوگیری از ارسال اشتباه اطلاعات، ورود خودکار این صفحه متوقف شد.",
-                    path=self.path,
-                )
             safety_status, safety_error = await self._phase_safety_check(phase)
             if safety_error:
                 return LoginOutcome(safety_status, safety_error, path=self.path)
@@ -1264,7 +1254,28 @@ class LoginSession:
             self.phase += 1
             self.learned_live = True
             return self._need_input()
-        return None
+
+        # If the first phase explicitly expects another screen or the page shows
+        # a newly rendered auth prompt, an unrecognized form is unsupported.
+        # A normal failed login keeps the same fields and simply waits for the
+        # explicit rejection classifier / timeout below.
+        discover_unpredicted_phase = await self._unexpected_login_input_screen()
+        if self.path.expects_more or discover_unpredicted_phase:
+            obs.event(
+                "login_runtime_next_phase_unrecognized",
+                logging.WARNING,
+                site=self.site,
+                phase=self.phase,
+                reason_code=reason or "no_next_phase",
+                source="live_dom",
+            )
+            return LoginOutcome(
+                "transient",
+                "فرم مرحلهٔ بعدی ورود از روی کنترل‌های قابل‌مشاهده با اطمینان قابل‌شناسایی نیست؛ "
+                "برای جلوگیری از ارسال اشتباه اطلاعات، ورود خودکار این صفحه متوقف شد.",
+                path=self.path,
+            )
+
 
     async def _success(self) -> LoginOutcome:
         assert self._page is not None

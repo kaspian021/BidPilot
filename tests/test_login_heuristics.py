@@ -233,7 +233,6 @@ def test_short_otp_values_are_blocked_in_query_urls_without_substring_false_posi
     assert not session._leaks_secret("https://market.example/search?query=about")
 
 
-
 def test_auth_diagnostics_ignore_parscoders_background_notifications():
     from bidpilot.sitepath.login_runner import _is_auth_diagnostic_url
 

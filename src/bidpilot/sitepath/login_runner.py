@@ -1043,7 +1043,11 @@ class LoginSession:
             # the website puts all steps under an uninformative URL.
             try:
                 fresh_auth_controls = await page.locator(
-                    'input:not([type="hidden"]),textarea'
+                    'input[type="password"],'
+                    'input[autocomplete*="one-time-code" i],'
+                    'input[name*="otp" i],'
+                    'input[name*="verification" i],'
+                    'input[name*="password" i]'
                 ).count()
             except Exception:
                 fresh_auth_controls = 0

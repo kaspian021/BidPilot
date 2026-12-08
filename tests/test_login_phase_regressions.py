@@ -627,3 +627,180 @@ def test_each_new_input_screen_refreshes_the_user_response_deadline(monkeypatch)
     now[0] = 350.0
     session._need_input()
     assert session.deadline == 590.0
+
+
+
+def test_same_login_form_is_logged_once_and_dom_probe_is_rate_limited(monkeypatch):
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
+                    "submit_selector": "#continue",
+                }
+            ],
+        },
+        site="example",
+    )
+    session = LoginSession(site="example", base_url="https://example.test", path=path)
+    session._page = object()
+    probes = []
+    events = []
+
+    async def same_form(_page, _llm, *, site=""):
+        probes.append(site)
+        return path.phases[0], False, "ok"
+
+    monkeypatch.setattr(login_runner.ll, "describe_next_phase", same_form)
+    monkeypatch.setattr(
+        login_runner.obs,
+        "event",
+        lambda name, level, **fields: events.append((name, fields)),
+    )
+
+    async def go():
+        assert await session._next_screen(elapsed=2.0) is None
+        assert await session._next_screen(elapsed=2.5) is None
+        assert await session._next_screen(elapsed=4.1) is None
+
+    run(go())
+
+    assert probes == ["example", "example"]
+    same_form_events = [event for event in events if event[0] == "login_runtime_same_form_after_submit"]
+    assert len(same_form_events) == 1
+
+
+def test_submit_timeout_continues_observation_when_request_already_started(monkeypatch):
+    from bidpilot.sitepath.login_runner import LoginOutcome
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
+                    "submit_selector": "#continue",
+                }
+            ],
+        },
+        site="example",
+    )
+    session = LoginSession(site="example", base_url="https://example.test", path=path)
+
+    class Locator:
+        first = None
+
+        def __init__(self, is_submit=False):
+            self.is_submit = is_submit
+            self.first = self
+
+        async def wait_for(self, **_kwargs):
+            return None
+
+        async def is_visible(self):
+            return True
+
+        async def count(self):
+            return 1
+
+        async def click(self, **_kwargs):
+            if self.is_submit:
+                session._submit_request_count = 1
+                session._submit_request_method = "POST"
+                session._submit_request_path = "/api/login"
+                page.url = "https://example.test/dashboard"
+                raise TimeoutError("click waited while the site navigated")
+
+    class Page:
+        url = "https://example.test/login"
+
+        def locator(self, selector):
+            return Locator(is_submit=selector == "#continue")
+
+    page = Page()
+    session._page = page
+
+    async def safety(_phase):
+        return "", ""
+
+    async def fill(_page, _control, _logical_name, _value):
+        return "fill"
+
+    async def after_submit():
+        return LoginOutcome("ok")
+
+    monkeypatch.setattr(session, "_phase_safety_check", safety)
+    monkeypatch.setattr(login_runner.bs, "_human_fill_input", fill)
+    monkeypatch.setattr(session, "_after_submit", after_submit)
+
+    async def go():
+        outcome = await session.submit(["user@example.test"])
+        assert outcome.status == "ok"
+
+    run(go())
+
+
+def test_submit_timeout_without_request_or_navigation_fails_closed(monkeypatch):
+    from bidpilot.sitepath.login_schema import parse_login_path
+
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
+                    "submit_selector": "#continue",
+                }
+            ],
+        },
+        site="example",
+    )
+    session = LoginSession(site="example", base_url="https://example.test", path=path)
+
+    class Locator:
+        first = None
+
+        def __init__(self, is_submit=False):
+            self.is_submit = is_submit
+            self.first = self
+
+        async def wait_for(self, **_kwargs):
+            return None
+
+        async def is_visible(self):
+            return True
+
+        async def count(self):
+            return 1
+
+        async def click(self, **_kwargs):
+            if self.is_submit:
+                raise TimeoutError("button never became actionable")
+
+    class Page:
+        url = "https://example.test/login"
+
+        def locator(self, selector):
+            return Locator(is_submit=selector == "#continue")
+
+    session._page = Page()
+
+    async def safety(_phase):
+        return "", ""
+
+    async def fill(_page, _control, _logical_name, _value):
+        return "fill"
+
+    monkeypatch.setattr(session, "_phase_safety_check", safety)
+    monkeypatch.setattr(login_runner.bs, "_human_fill_input", fill)
+
+    async def go():
+        outcome = await session.submit(["user@example.test"])
+        assert outcome.status == "structural"
+        assert "قابل کلیک نبود" in outcome.message
+
+    run(go())

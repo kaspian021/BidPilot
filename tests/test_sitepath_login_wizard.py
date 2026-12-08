@@ -12,6 +12,11 @@ OTP = LoginInput(kind="otp", label="کد پیامکی", selector="#c")
 class FakeSession:
     def __init__(self, script):
         self.script, self.submitted, self.closed = list(script), [], False
+        self.expired = False
+        self.deadline_refreshes = 0
+
+    def touch_deadline(self):
+        self.deadline_refreshes += 1
 
     async def open(self):
         return self.script.pop(0)
@@ -411,3 +416,41 @@ def test_adaptive_login_does_not_claim_a_global_route_learning_lease():
     assert manager.session_kwargs["llm"] is None
     assert manager.session_kwargs["force_learn"] is False
     assert session.closed
+
+
+
+def test_expired_login_input_is_deleted_and_never_submitted():
+    wiz, session, sent, deleted = make([LoginOutcome("need_input", inputs=[PW])])
+
+    async def go():
+        assert await wiz.start() is None
+        session.expired = True
+        return await wiz.on_text("do-not-log-this-secret", 99)
+
+    result = run(go())
+
+    assert result.status == "fallback"
+    assert result.reason == "transient"
+    assert deleted == [99]
+    assert session.submitted == []
+    assert session.closed
+    assert any("مهلت ورود تمام شده" in message for message in sent)
+
+
+def test_user_input_refreshes_interactive_session_deadline():
+    wiz, session, _sent, deleted = make(
+        [
+            LoginOutcome("need_input", inputs=[ID, PW]),
+            LoginOutcome("need_input", inputs=[OTP]),
+        ]
+    )
+
+    async def go():
+        assert await wiz.start() is None
+        await wiz.on_text("09120000000", 101)
+        return session.deadline_refreshes
+
+    refreshes = run(go())
+
+    assert refreshes == 1
+    assert deleted == [101]

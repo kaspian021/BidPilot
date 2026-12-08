@@ -833,3 +833,123 @@ def test_submit_timeout_without_request_or_navigation_fails_closed(monkeypatch):
         assert "قابل کلیک نبود" in outcome.message
 
     run(go())
+
+
+class _LoginEvidenceLocator:
+    first = None
+
+    def __init__(self):
+        self.first = self
+
+    async def count(self):
+        return 0
+
+    async def is_visible(self):
+        return False
+
+
+class _LoginEvidenceContext:
+    def __init__(self, cookies):
+        self._cookies = cookies
+
+    async def cookies(self):
+        return list(self._cookies)
+
+
+class _LoginEvidencePage:
+    def __init__(self, *, url, body="", cookies=None):
+        self.url = url
+        self.body = body
+        self.context = _LoginEvidenceContext(cookies or [])
+
+    async def evaluate(self, script, *args):
+        self.last_script = script
+        self.last_args = args
+        if args:
+            return {
+                "submit_present": True,
+                "submit_visible": True,
+                "submit_disabled": False,
+                "submit_aria_disabled": False,
+                "submit_enabled": True,
+                "submit_tag": "button",
+                "submit_type": "submit",
+                "form_present": True,
+                "form_method": "post",
+                "required_invalid_count": 0,
+                "captcha_widget_count": 1,
+                "grecaptcha_available": False,
+                "recaptcha_script_present": True,
+            }
+        return self.body
+
+    def locator(self, _selector):
+        return _LoginEvidenceLocator()
+
+
+def test_redirect_without_auth_marker_or_changed_cookie_is_not_login_success():
+    session = LoginSession(site="example", base_url="https://example.test", path=_otp_path())
+    cookie = {"domain": "example.test", "path": "/", "name": "auth-session", "value": "same"}
+    session._submit_cookie_snapshot = {("example.test", "/", "auth-session"): "same"}
+    session._page = _LoginEvidencePage(
+        url="https://example.test/dashboard",
+        body="داشبورد",
+        cookies=[cookie],
+    )
+
+    assert run(session._logged_in(1.0)) is False
+
+
+def test_changed_first_party_auth_cookie_is_positive_login_candidate():
+    session = LoginSession(site="example", base_url="https://example.test", path=_otp_path())
+    session._submit_cookie_snapshot = {("example.test", "/", "auth-session"): "old"}
+    session._page = _LoginEvidencePage(
+        url="https://example.test/dashboard",
+        body="داشبورد",
+        cookies=[{"domain": "example.test", "path": "/", "name": "auth-session", "value": "new"}],
+    )
+
+    assert run(session._logged_in(1.0)) is True
+
+
+def test_explicit_logout_marker_is_positive_login_evidence_without_cookie_change():
+    path = _otp_path().model_copy(update={"logged_in_markers": ["خروج از حساب"]})
+    session = LoginSession(site="example", base_url="https://example.test", path=path)
+    session._submit_cookie_snapshot = {("example.test", "/", "auth-session"): "same"}
+    session._page = _LoginEvidencePage(
+        url="https://example.test/dashboard",
+        body="داشبورد | خروج از حساب",
+        cookies=[{"domain": "example.test", "path": "/", "name": "auth-session", "value": "same"}],
+    )
+
+    assert run(session._logged_in(1.0)) is True
+
+
+def test_submit_state_diagnostics_are_redacted_and_report_captcha_readiness(monkeypatch):
+    session = LoginSession(site="example", base_url="https://example.test", path=_otp_path())
+    page = _LoginEvidencePage(url="https://example.test/login")
+    session._page = page
+    events = []
+
+    def record_event(name, level, **fields):
+        events.append((name, level, fields))
+
+    monkeypatch.setattr(login_runner.obs, "event", record_event)
+
+    async def go():
+        await session._record_submit_state()
+
+    run(go())
+    assert events
+    name, _level, fields = events[0]
+    assert name == "login_submit_state_captured"
+    assert fields["submit_enabled"] is True
+    assert fields["captcha_widget_count"] == 1
+    assert fields["grecaptcha_available"] is False
+    assert fields["recaptcha_script_present"] is True
+    assert "selector" not in fields
+    assert "password" not in fields
+    assert "value" not in fields
+    assert page.last_args == ("#continue",)
+    assert ".value" not in page.last_script
+    assert "innerText" not in page.last_script

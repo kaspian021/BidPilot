@@ -186,6 +186,9 @@ class LoginSession:
         # Compare the real first-party cookie jar before/after authentication. Cookie
         # names are site-defined and must not be used as an auth-classification rule.
         self._initial_cookie_snapshot: dict[tuple[str, str, str], str] = {}
+        # A separate baseline is captured immediately before each submit phase so
+        # a pre-auth cookie issued during an earlier OTP step cannot prove this one.
+        self._submit_cookie_snapshot: dict[tuple[str, str, str], str] | None = None
 
     @staticmethod
     def _url_location(url: str) -> tuple[str, str]:
@@ -1107,6 +1110,28 @@ class LoginSession:
             self._submit_navigation_seen = False
             self._last_next_phase_probe_elapsed = float("-inf")
             self._same_form_after_submit_logged = False
+            # Snapshot only auth-candidate cookies immediately before this
+            # phase's click; earlier phases may have set temporary challenge state.
+            try:
+                current_cookies = await page.context.cookies()
+                self._submit_cookie_snapshot = {
+                    (
+                        str(cookie.get("domain") or "").casefold(),
+                        str(cookie.get("path") or "/"),
+                        str(cookie.get("name") or ""),
+                    ): str(cookie.get("value") or "")
+                    for cookie in current_cookies
+                    if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
+                }
+            except Exception as exc:  # noqa: BLE001 - fail closed on cookie evidence
+                self._submit_cookie_snapshot = None
+                obs.event(
+                    "login_submit_cookie_snapshot_failed",
+                    logging.INFO,
+                    site=self.site,
+                    phase=self.phase,
+                    error_type=type(exc).__name__,
+                )
             url_before_click = str(page.url)
             self._monitor_external_auth = True
             submit_click_started = True
@@ -1167,6 +1192,7 @@ class LoginSession:
                 )
         try:
             outcome = await self._after_submit()
+            page_host, page_path = self._url_location(str(getattr(page, "url", "") or ""))
             obs.event(
                 "login_submit_completed",
                 logging.INFO if outcome.status in {"ok", "need_input"} else logging.WARNING,
@@ -1179,6 +1205,8 @@ class LoginSession:
                 request_method=self._submit_request_method,
                 request_path=self._submit_request_path,
                 navigation_seen=self._submit_navigation_seen,
+                page_host=page_host,
+                page_path=page_path,
             )
             if self._secret_in_url:
                 obs.event("login_submit_blocked", logging.ERROR, site=self.site, reason="secret_in_url")
@@ -1242,9 +1270,10 @@ class LoginSession:
             )
             if current_path == login_path or auth_route:
                 return False
-            # The downstream adapter is the final authority. A same-site
-            # redirect plus a changed first-party non-CSRF cookie is enough to
-            # attempt live session verification, regardless of the cookie's name.
+            # The downstream adapter is the final authority, but a route change
+            # alone is not evidence that authentication succeeded: SPAs can push a
+            # dashboard URL before an auth request is accepted. Require a changed
+            # first-party, non-CSRF cookie when no explicit logout marker is visible.
             cookies = await page.context.cookies()
             current = {
                 (
@@ -1255,17 +1284,94 @@ class LoginSession:
                 for cookie in cookies
                 if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
             }
-            cookie_changed = any(
-                key not in self._initial_cookie_snapshot or self._initial_cookie_snapshot.get(key) != value
-                for key, value in current.items()
+            baseline = self._submit_cookie_snapshot
+            cookie_changed = baseline is not None and any(
+                key not in baseline or baseline.get(key) != value for key, value in current.items()
             )
-            # The downstream adapter performs the authoritative session check.
-            # A same-site redirect away from the login screen with its form gone
-            # is sufficient evidence to try that check even when the site reuses
-            # an unchanged session-cookie value.
-            return cookie_changed or current_path != login_path
+            return cookie_changed
         except Exception:  # noqa: BLE001 - navigating
             return False
+
+    async def _record_submit_state(self) -> None:
+        """Log submit-control readiness without reading or retaining any input values."""
+        assert self.path is not None and self._page is not None
+        selector = self.path.phases[self.phase].submit_selector
+        script = """
+        (selector) => {
+          let submit = null;
+          try { submit = document.querySelector(String(selector || '')); } catch (_) {}
+          const visible = (el) => {
+            if (!el) return false;
+            const rect = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            return rect.width > 0 && rect.height > 0
+              && style.display !== 'none' && style.visibility !== 'hidden';
+          };
+          const form = submit ? (submit.form || submit.closest('form')) : null;
+          const captchaSelector = 'iframe[src*="recaptcha"],iframe[src*="hcaptcha"],'
+            + 'iframe[src*="turnstile"],iframe[src*="captcha"],.g-recaptcha,.h-captcha,'
+            + '.cf-turnstile,[data-sitekey],input[name*="captcha" i]';
+          const requiredInvalidCount = form
+            ? Array.from(form.elements || []).filter((el) =>
+                el.required && el.validity && !el.validity.valid
+              ).length
+            : 0;
+          const ariaDisabled = submit
+            ? String(submit.getAttribute('aria-disabled') || '').toLowerCase() === 'true'
+            : false;
+          return {
+            submit_present: Boolean(submit),
+            submit_visible: visible(submit),
+            submit_disabled: Boolean(submit && submit.disabled),
+            submit_aria_disabled: ariaDisabled,
+            submit_enabled: Boolean(submit && !submit.disabled && !ariaDisabled),
+            submit_tag: submit ? submit.tagName.toLowerCase() : '',
+            submit_type: submit ? String(submit.getAttribute('type') || '').toLowerCase() : '',
+            form_present: Boolean(form),
+            form_method: form ? String(form.getAttribute('method') || 'get').toLowerCase() : '',
+            required_invalid_count: requiredInvalidCount,
+            captcha_widget_count: document.querySelectorAll(captchaSelector).length,
+            grecaptcha_available: Boolean(window.grecaptcha),
+            recaptcha_script_present: Array.from(document.scripts || [])
+              .some((item) => /recaptcha\\/api\\.js/i.test(String(item.src || '')))
+          };
+        }
+        """
+        try:
+            state = await self._page.evaluate(script, selector)
+            if not isinstance(state, dict):
+                state = {}
+            allowed = {
+                "submit_present",
+                "submit_visible",
+                "submit_disabled",
+                "submit_aria_disabled",
+                "submit_enabled",
+                "submit_tag",
+                "submit_type",
+                "form_present",
+                "form_method",
+                "required_invalid_count",
+                "captcha_widget_count",
+                "grecaptcha_available",
+                "recaptcha_script_present",
+            }
+            safe_state = {key: value for key, value in state.items() if key in allowed}
+            obs.event(
+                "login_submit_state_captured",
+                logging.INFO,
+                site=self.site,
+                phase=self.phase,
+                **safe_state,
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never interrupt login
+            obs.event(
+                "login_submit_state_capture_failed",
+                logging.INFO,
+                site=self.site,
+                phase=self.phase,
+                error_type=type(exc).__name__,
+            )
 
     async def _after_submit(self) -> LoginOutcome:
         assert self.path is not None and self._page is not None
@@ -1310,6 +1416,7 @@ class LoginSession:
             nxt = await self._next_screen(elapsed)
             if nxt is not None:
                 return nxt
+        await self._record_submit_state()
         reason_code = (
             "first_party_submit_request_no_auth_transition"
             if self._submit_request_count

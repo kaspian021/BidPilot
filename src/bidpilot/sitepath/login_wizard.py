@@ -487,8 +487,8 @@ class LoginWizard:
             return None
         if outcome.status == "ok":
             await self.send(
-                f"✅ مرورگر ورود به حساب «{escape(self.label)}» را تشخیص داد.\n"
-                "<i>اکنون نشست شخصی همین کاربر توسط آداپتور سایت بررسی می‌شود؛ هیچ مسیر یا نشست مشترکی برای دیگر کاربران ذخیره نمی‌شود.</i>"
+                f"✅ مرورگر مرحلهٔ فرم ورود «{escape(self.label)}» را تکمیل‌شده تشخیص داد.\n"
+                "<i>این هنوز تأیید نهایی حساب نیست؛ اعتبار نشست شخصی با آداپتور همین سایت بررسی می‌شود و هیچ نشست مشترکی برای کاربران ذخیره نمی‌شود.</i>"
             )
             return await self._finish(WizardResult("ok", cookie_header=outcome.cookie_header))
         if outcome.status == "bad_login":

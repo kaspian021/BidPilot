@@ -1053,7 +1053,5 @@ def test_login_session_events_include_trace_id_and_python_callsite(caplog):
     assert session.trace_id.startswith("lg-")
     assert f"trace_id={session.trace_id}" in caplog.text
     assert "source_file=login_runner.py" in caplog.text
-    assert (
-        "source_function=test_login_session_events_include_trace_id_and_python_callsite" in caplog.text
-    )
+    assert "source_function=test_login_session_events_include_trace_id_and_python_callsite" in caplog.text
     assert "source_line=" in caplog.text

@@ -541,7 +541,7 @@ class LoginSession:
                     logging.WARNING,
                     site=self.site,
                     http_status=nav.status,
-                    route_source="stored" if self.path is not None else "ai_discovery",
+                    route_source="stored" if self.path is not None else "live_dom",
                 )
                 if self.path is not None and nav.status in (404, 410):
                     return LoginOutcome(

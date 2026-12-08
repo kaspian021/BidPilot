@@ -341,7 +341,11 @@ class LoginWizard:
                 self.version = None
                 return await self._handle(fresh)
             return await self._finish(WizardResult("fallback", reason=fresh.status))
-        if outcome.status == "structural" and outcome.path is not None:
+        if (
+            outcome.status == "structural"
+            and outcome.path is not None
+            and not getattr(self.session, "catalog_mode", False)
+        ):
             if self.send_hourglass is not None:
                 await self.send_hourglass()
             if hasattr(self.manager, "mark_relearning"):
@@ -413,16 +417,6 @@ class LoginWizard:
                 description = f" — {escape(option.description)}" if option.description else ""
                 recommended = "  ⭐ <b>پیشنهادی</b>" if option.id == recommended_id else ""
                 availability = ""
-                if getattr(self.session, "catalog_mode", False):
-                    method_state = self.manager.method_state(self.site, option.id)
-                    if method_state == "manual_only":
-                        availability = " — <i>ورود خودکار موقتاً غیرفعال</i>"
-                    elif self.manager.stored_method(self.site, option.id) is not None:
-                        availability = " — <i>مسیر ورود تأییدشده</i>"
-                    elif method_state == "paused":
-                        availability = " — <i>نیازمند تحلیل مجدد</i>"
-                    elif method_state == "relearning":
-                        availability = " — <i>در حال به‌روزرسانی</i>"
                 lines.append(f"<b>{escape(option.label)}</b>{recommended}{description}{availability}")
                 keyboard.append(
                     [

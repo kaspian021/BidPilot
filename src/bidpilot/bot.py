@@ -4592,20 +4592,14 @@ class BotService:
         return True
 
     async def _start_smart_login(self, chat_id: str, site: str) -> None:
-        from .llm_providers import build_client
-        from .profile_import import _provider_for_user
         from .sitepath.login_manager import get_login_manager, site_login_target
         from .sitepath.login_wizard import LoginWizard
 
         await self._cancel_login_wizard(chat_id)
         base_url, login_url = site_login_target(site)
+        # Authentication is deliberately independent of the user's LLM provider,
+        # key, model availability and token budget.
         client = None
-        try:
-            provider, llm_cfg = await _provider_for_user(self.store, chat_id)
-            if provider is not None:
-                client = build_client(provider, llm_cfg)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("login wizard: no LLM client (%s)", type(exc).__name__)
 
         async def send(text: str) -> None:
             await self.send(chat_id, text)
@@ -4821,42 +4815,27 @@ class BotService:
                 type(exc).__name__,
             )
 
-    def _confirm_login_method_route(self, login_wizard: Any | None, site: str, chat_id: str) -> None:
-        """Publish a method route only after the site's own adapter accepts this user's session."""
-        if login_wizard is None:
-            return
+    def _confirm_login_method_route(
+        self, login_wizard: Any | None, site: str, chat_id: str
+    ) -> None:
+        """Keep login selectors ephemeral; only the user's verified session is persisted."""
         session = getattr(login_wizard, "session", None)
-        method_id = str(getattr(session, "selected_method_id", "") or "")
-        path = getattr(session, "path", None)
-        if not (getattr(session, "catalog_mode", False) and method_id and path is not None):
+        if not getattr(session, "catalog_mode", False):
             return
         try:
-            from .sitepath.login_manager import get_login_manager
-            from .sitepath.login_runner import LoginOutcome
+            from . import obs
 
-            saved = get_login_manager().record_method(
-                site,
-                method_id,
-                getattr(session, "selected_version", None),
-                session,
-                LoginOutcome("ok", message="site adapter confirmed session", path=path),
-                owner_id=chat_id,
+            obs.event(
+                "login_runtime_route_not_persisted",
+                logging.INFO,
+                site=site,
+                method_id=str(getattr(session, "selected_method_id", "") or ""),
+                reason_code="live_dom_discovery",
+                user_session_verified=True,
             )
-            if saved:
-                login_wizard.method_lease_claimed = False
-            else:
-                self._release_unverified_login_method(
-                    login_wizard, site, chat_id, reason="route_confirmation_not_saved"
-                )
-        except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "could not confirm shared login method site=%s error_type=%s",
-                site,
-                type(exc).__name__,
-            )
-            self._release_unverified_login_method(
-                login_wizard, site, chat_id, reason="route_confirmation_failed"
-            )
+        except Exception:  # noqa: BLE001 - observability must not affect login completion
+            pass
+
 
     async def _post_setup(
         self,
@@ -4872,8 +4851,8 @@ class BotService:
         runs reuse it and never ask for the login method again.  A password
         whose test fails is discarded instead of being kept on disk.
 
-        Returns True only when this exact site's session and shared login path
-        are both proven ready; callers may start the site-specific wizard otherwise.
+        Returns True only when this exact user's session is accepted by the
+        site's adapter. Login form selectors are discovered live and are not shared.
         """
         from .credentials import site_credentials as _site_credentials
         from .per_user import get_user as _get_user

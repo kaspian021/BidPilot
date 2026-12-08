@@ -209,7 +209,10 @@ class LoginSession:
                 if kind not in {"error", "warning"}:
                     return
                 location = getattr(message, "location", {}) or {}
-                host, path = self._url_location(location.get("url", ""))
+                raw_url = str(location.get("url", "") or "")
+                if urlsplit(raw_url).path.rstrip("/") == "/notification/get-notification-data":
+                    return
+                host, path = self._url_location(raw_url)
                 obs.event(
                     "login_browser_console",
                     logging.WARNING if kind == "error" else logging.INFO,
@@ -1004,6 +1007,7 @@ class LoginSession:
             )
         page, phase = self._page, self.path.phases[self.phase]
         submit_click_started = False
+        url_before_click = ""
         obs.event(
             "login_submit_started",
             logging.INFO,
@@ -1125,7 +1129,7 @@ class LoginSession:
                     path=self.path,
                 )
             url_after_click = str(getattr(page, "url", "") or "")
-            url_changed = bool(url_after_click and url_after_click != locals().get("url_before_click", url_after_click))
+            url_changed = bool(url_after_click and url_before_click and url_after_click != url_before_click)
             submit_visible = False
             try:
                 submit_locator = page.locator(phase.submit_selector).first

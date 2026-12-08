@@ -7,6 +7,7 @@ user only for the values needed by the form that is actually displayed.
 The site may change its markup at any time, so discovery is repeated per login
 attempt instead of maintaining per-site selector playbooks.
 """
+
 from __future__ import annotations
 
 import json
@@ -65,7 +66,9 @@ def _is_input(item: dict[str, Any]) -> bool:
     return kind not in {"hidden", "submit", "button", "reset", "image", "checkbox", "radio", "file"}
 
 
-def _input_kind(item: dict[str, Any], *, has_password: bool, has_otp: bool, identifier_seen: bool) -> str | None:
+def _input_kind(
+    item: dict[str, Any], *, has_password: bool, has_otp: bool, identifier_seen: bool
+) -> str | None:
     kind = str(item.get("type") or "").casefold()
     evidence = _text(item)
     if kind == "password" or _PASSWORD.search(evidence):
@@ -115,8 +118,16 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
     """Build safe phases for visible form groups, preferring explicit submit controls."""
     groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for item in items:
-        is_submit_input = item.get("t") == "input" and str(item.get("type") or "").casefold() in {"submit", "image"}
-        if _is_input(item) or is_submit_input or item.get("t") in {"button", "a"} or item.get("role") == "button":
+        is_submit_input = item.get("t") == "input" and str(item.get("type") or "").casefold() in {
+            "submit",
+            "image",
+        }
+        if (
+            _is_input(item)
+            or is_submit_input
+            or item.get("t") in {"button", "a"}
+            or item.get("role") == "button"
+        ):
             groups[int(item.get("f", -1))].append(item)
 
     candidates: list[tuple[LoginPhase, str, str, str]] = []
@@ -125,18 +136,22 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
         selector = str(item.get("s") or "")
         if selector:
             selector_counts[selector] += 1
-    has_form_controls = any(index >= 0 and any(_is_input(item) for item in group) for index, group in groups.items())
+    has_form_controls = any(
+        index >= 0 and any(_is_input(item) for item in group) for index, group in groups.items()
+    )
     for form_index, group in groups.items():
         # Do not combine unrelated, unowned widgets when the page already
         # exposes a real credential form.
         if form_index < 0 and has_form_controls:
             continue
         fields = [
-            item for item in group
+            item
+            for item in group
             if _is_input(item) and item.get("s") and selector_counts.get(str(item["s"])) == 1
         ]
         buttons = [
-            item for item in group
+            item
+            for item in group
             if _button_score(item) >= 0 and item.get("s") and selector_counts.get(str(item["s"])) == 1
         ]
         if not fields or not buttons:
@@ -171,7 +186,9 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
             elif field_kind == "otp":
                 label = "کد تأیید"
             else:
-                label = str(item.get("l") or item.get("aria-label") or item.get("placeholder") or "اطلاعات تکمیلی")
+                label = str(
+                    item.get("l") or item.get("aria-label") or item.get("placeholder") or "اطلاعات تکمیلی"
+                )
                 label = re.sub(r"[\x00-\x1f<>{}\\]", " ", label).strip()[:70] or "اطلاعات تکمیلی"
                 if len(label) < 2:
                     label = "اطلاعات تکمیلی"
@@ -244,7 +261,9 @@ def _trigger_method(item: dict[str, Any], page_url: str) -> LoginMethodSummary |
     text = _text(item)
     if not text or _EXTERNAL_IDP.search(text) or _NEGATIVE_BUTTON.search(text):
         return None
-    if not _VISIBLE_AUTH_TRIGGER.search(text) or not _safe_same_site_target(str(item.get("href") or ""), page_url):
+    if not _VISIBLE_AUTH_TRIGGER.search(text) or not _safe_same_site_target(
+        str(item.get("href") or ""), page_url
+    ):
         return None
     if re.search(r"(?:sms|پیامک|موبایل|phone)", text, re.IGNORECASE):
         method_id, label, description = "sms", "ورود با پیامک", "شماره موبایل و کد پیامکی"

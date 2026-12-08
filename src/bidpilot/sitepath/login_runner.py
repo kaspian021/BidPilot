@@ -68,6 +68,37 @@ def _is_auth_diagnostic_url(url: str) -> bool:
         )
     )
 
+_RECAPTCHA_EXTERNAL_PATHS = {
+    # Google's public reCAPTCHA loader and its same-service challenge endpoints.
+    "www.google.com": ("/recaptcha/api.js", "/recaptcha/api2/"),
+    # Google's regional/privacy-hosted reCAPTCHA deployment uses the same paths.
+    "www.recaptcha.net": ("/recaptcha/api.js", "/recaptcha/api2/"),
+    # Versioned JS/CSS assets loaded by the official reCAPTCHA loader.
+    "www.gstatic.com": ("/recaptcha/releases/",),
+}
+_RECAPTCHA_RESOURCE_TYPES = {"document", "script", "stylesheet", "image", "font", "xhr", "fetch"}
+
+
+def _is_allowed_recaptcha_resource(url: str, resource_type: str) -> bool:
+    """Allow only the documented Google reCAPTCHA loader/challenge assets.
+
+    This does not bypass the challenge or trust third-party identity providers.
+    It merely lets the site's own CAPTCHA dependency load so the site can enforce
+    its normal human-verification flow.
+    """
+    if resource_type not in _RECAPTCHA_RESOURCE_TYPES:
+        return False
+    try:
+        parsed = urlsplit(str(url or ""))
+        if parsed.scheme != "https":
+            return False
+        host = (parsed.hostname or "").casefold()
+        path = parsed.path.casefold()
+    except ValueError:
+        return False
+    prefixes = _RECAPTCHA_EXTERNAL_PATHS.get(host, ())
+    return any(path == prefix or path.startswith(prefix) for prefix in prefixes)
+
 
 def _bare(host: str) -> str:
     host = (host or "").casefold()
@@ -418,8 +449,21 @@ class LoginSession:
             )
             await route.abort()
             return
+        resource_type = str(getattr(request, "resource_type", ""))
+        if _is_allowed_recaptcha_resource(request_url, resource_type):
+            host, path = self._url_location(request_url)
+            obs.event(
+                "login_browser_recaptcha_request_allowed",
+                logging.INFO,
+                site=self.site,
+                host=host,
+                path=path,
+                resource_type=resource_type,
+                phase=self.phase,
+            )
+            await route.continue_()
+            return
         if not same_site(request_url, self.base_url):
-            resource_type = str(getattr(request, "resource_type", ""))
             main_frame_navigation = False
             try:
                 main_frame_navigation = bool(request.is_navigation_request()) and (

@@ -287,7 +287,7 @@ class LoginSession:
         """Detect credentials in URL components without matching short values by substring."""
         if not self._secrets:
             return False
-        from urllib.parse import parse_qs, unquote_plus
+        from urllib.parse import parse_qs, unquote, unquote_plus
 
         parsed = urlsplit(url)
         query_values = [
@@ -295,12 +295,24 @@ class LoginSession:
             for values in parse_qs(parsed.query, keep_blank_values=True).values()
             for value in values
         ]
-        path_segments = [unquote_plus(part) for part in parsed.path.split("/") if part]
-        exact_values = {*query_values, *path_segments}
-        decoded_query = unquote_plus(parsed.query)
+        raw_query_values = [
+            unquote(raw_value)
+            for _key, _separator, raw_value in (
+                component.partition("=") for component in parsed.query.split("&")
+            )
+            if _separator
+        ]
+        path_segments = [
+            decoded
+            for part in parsed.path.split("/")
+            if part
+            for decoded in (unquote(part), unquote_plus(part))
+        ]
+        exact_values = {*query_values, *raw_query_values, *path_segments}
+        decoded_queries = (unquote(parsed.query), unquote_plus(parsed.query))
         return any(
             secret in exact_values
-            or (len(secret) >= 4 and secret in decoded_query)
+            or (len(secret) >= 4 and any(secret in query for query in decoded_queries))
             for secret in self._secrets
             if secret
         )

@@ -164,9 +164,7 @@ def test_spa_reused_input_is_detected_when_its_semantic_kind_changes(monkeypatch
             "expects_more": False,
             "phases": [
                 {
-                    "inputs": [
-                        {"kind": "identifier", "label": "شماره موبایل", "selector": "#step-input"}
-                    ],
+                    "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#step-input"}],
                     "submit_selector": "#continue",
                 }
             ],

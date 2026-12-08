@@ -4814,9 +4814,7 @@ class BotService:
                 type(exc).__name__,
             )
 
-    def _confirm_login_method_route(
-        self, login_wizard: Any | None, site: str, chat_id: str
-    ) -> None:
+    def _confirm_login_method_route(self, login_wizard: Any | None, site: str, chat_id: str) -> None:
         """Keep login selectors ephemeral; only the user's verified session is persisted."""
         session = getattr(login_wizard, "session", None)
         if not getattr(session, "catalog_mode", False):

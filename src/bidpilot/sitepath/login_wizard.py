@@ -295,12 +295,12 @@ class LoginWizard:
             outcome.status == "structural"
             and outcome.path is not None
             and not getattr(self.session, "catalog_mode", False)
-            and self.session.selected_method_id
+            and getattr(self.session, "selected_method_id", "")
         ):
             if not self.method_lease_claimed:
                 claimed = self.manager.claim_method_learning(
                     self.site,
-                    self.session.selected_method_id,
+                    getattr(self.session, "selected_method_id", ""),
                     owner_id=self.requester_id,
                     reason="verified_route_structure_changed",
                 )
@@ -318,7 +318,7 @@ class LoginWizard:
                 "فقط همین روش را دوباره تحلیل می‌کنم."
             )
             fresh = await self.session.select_catalog_method(
-                self.session.selected_method_id, force_learn=True
+                getattr(self.session, "selected_method_id", ""), force_learn=True
             )
             if fresh.status == "need_input":
                 self.version = None

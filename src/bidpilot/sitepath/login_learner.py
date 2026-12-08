@@ -1,8 +1,9 @@
-"""AI analysis of a login page: which values must the user provide, and what to click.
+"""Privacy-safe login-page snapshots and legacy AI route analysis.
 
-Runs on the *user's* machine with the user's own LLM key. The page is opened without any
-credentials, so nothing secret can reach the model; the snapshot has no hidden inputs and
-no field values.
+The Telegram adaptive login flow uses :mod:`login_heuristics` for local DOM
+recognition and never sends its login form to an LLM. The legacy analysis
+functions remain only for backward-compatible tooling and stored routes.
+Snapshots omit hidden inputs and all field values.
 """
 
 from __future__ import annotations

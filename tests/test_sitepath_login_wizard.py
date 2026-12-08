@@ -418,7 +418,6 @@ def test_adaptive_login_does_not_claim_a_global_route_learning_lease():
     assert session.closed
 
 
-
 def test_expired_login_input_is_deleted_and_never_submitted():
     wiz, session, sent, deleted = make([LoginOutcome("need_input", inputs=[PW])])
 

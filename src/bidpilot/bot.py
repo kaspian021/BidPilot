@@ -4839,7 +4839,6 @@ class BotService:
         except Exception:  # noqa: BLE001 - observability must not affect login completion
             pass
 
-
     async def _post_setup(
         self,
         chat_id: str,

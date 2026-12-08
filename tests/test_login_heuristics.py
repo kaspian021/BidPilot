@@ -213,13 +213,9 @@ def test_identifies_phone_first_login_as_sms():
     candidates = heuristics._phase_candidates(items)
 
     assert len(candidates) == 1
-    phase, method_id, field_text, button_text = candidates[0]
-    detected_id, label, _description = heuristics._method_identity(
-        [item.kind for item in phase.inputs], field_text + " " + button_text
-    )
-    assert method_id == "credentials"
-    assert detected_id == "sms"
-    assert label == "ورود با پیامک"
+    phase, method_id, _field_text, _button_text = candidates[0]
+    assert method_id == "sms"
+    assert [item.kind for item in phase.inputs] == ["identifier"]
 
 
 def test_short_otp_values_are_blocked_in_query_urls_without_substring_false_positives():

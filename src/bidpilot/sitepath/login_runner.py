@@ -1065,7 +1065,7 @@ class LoginSession:
             # /login/otp and similar routes. A URL change within an auth flow is
             # a next step, never proof that the account is authenticated.
             auth_route = re.search(
-                r"(?:^|/)(?:login|log-?in|sign-?in|auth|verify|verification|otp|challenge|password|two-factor)(?:/|$)",
+                r"(?:^|/)(?:login|log-?in|sign-?in|auth|verify|verification|otp|challenge|two-factor)(?:/|$)",
                 current_path,
                 re.IGNORECASE,
             )
@@ -1303,9 +1303,11 @@ class LoginSession:
                 logging.WARNING,
                 site=self.site,
                 same_site_cookie_count=sum(
-                    _is_auth_cookie(cookie, host)
+                    bool(cookie.get("name"))
+                    and _cookie_matches(str(cookie.get("domain", "")), host)
                     for cookie in cookies
                 ),
+                auth_candidate_cookie_count=sum(_is_auth_cookie(cookie, host) for cookie in cookies),
                 reason_code="no_first_party_cookies_for_http_adapter",
             )
             return LoginOutcome(

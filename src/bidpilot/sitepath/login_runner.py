@@ -1286,8 +1286,7 @@ class LoginSession:
             }
             baseline = self._submit_cookie_snapshot
             cookie_changed = baseline is not None and any(
-                key not in baseline or baseline.get(key) != value
-                for key, value in current.items()
+                key not in baseline or baseline.get(key) != value for key, value in current.items()
             )
             return cookie_changed
         except Exception:  # noqa: BLE001 - navigating
@@ -1343,9 +1342,18 @@ class LoginSession:
             if not isinstance(state, dict):
                 state = {}
             allowed = {
-                "submit_present", "submit_visible", "submit_disabled", "submit_aria_disabled",
-                "submit_enabled", "submit_tag", "submit_type", "form_present", "form_method",
-                "required_invalid_count", "captcha_widget_count", "grecaptcha_available",
+                "submit_present",
+                "submit_visible",
+                "submit_disabled",
+                "submit_aria_disabled",
+                "submit_enabled",
+                "submit_tag",
+                "submit_type",
+                "form_present",
+                "form_method",
+                "required_invalid_count",
+                "captcha_widget_count",
+                "grecaptcha_available",
                 "recaptcha_script_present",
             }
             safe_state = {key: value for key, value in state.items() if key in allowed}

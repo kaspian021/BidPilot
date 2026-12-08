@@ -400,7 +400,11 @@ class LoginSession:
                     external_auth_candidate=external_auth_candidate,
                     monitor_external_auth=self._monitor_external_auth,
                     failure_code=failure_match.group(0) if failure_match else "unclassified",
-                    request_elapsed_ms=(int((time.monotonic() - request_started) * 1000) if request_started is not None else None),
+                    request_elapsed_ms=(
+                        int((time.monotonic() - request_started) * 1000)
+                        if request_started is not None
+                        else None
+                    ),
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -416,11 +420,18 @@ class LoginSession:
                 method = str(getattr(request, "method", "") or "").upper()
                 host, path = self._url_location(response_url)
                 is_same_site = same_site(response_url, self.base_url)
-                is_recaptcha = host in {"www.google.com", "www.recaptcha.net", "www.gstatic.com"} and "/recaptcha/" in path
+                is_recaptcha = (
+                    host in {"www.google.com", "www.recaptcha.net", "www.gstatic.com"}
+                    and "/recaptcha/" in path
+                )
                 request_started = self._request_started_monotonic.pop(id(request), None)
-                request_elapsed_ms = int((time.monotonic() - request_started) * 1000) if request_started is not None else None
-                related = self._monitor_external_auth and (is_same_site or is_recaptcha) and (
-                    method not in {"GET", "HEAD"} or resource_type == "document" or is_recaptcha
+                request_elapsed_ms = (
+                    int((time.monotonic() - request_started) * 1000) if request_started is not None else None
+                )
+                related = (
+                    self._monitor_external_auth
+                    and (is_same_site or is_recaptcha)
+                    and (method not in {"GET", "HEAD"} or resource_type == "document" or is_recaptcha)
                 )
                 if status >= 400:
                     auth_endpoint = _is_auth_diagnostic_url(response_url)
@@ -429,15 +440,25 @@ class LoginSession:
                     if not is_same_site and not (self._monitor_external_auth or is_recaptcha):
                         return
                     self._event(
-                        "login_browser_http_error", logging.WARNING,
-                        status=status, host=host, path=path, method=method, resource_type=resource_type,
+                        "login_browser_http_error",
+                        logging.WARNING,
+                        status=status,
+                        host=host,
+                        path=path,
+                        method=method,
+                        resource_type=resource_type,
                         request_elapsed_ms=request_elapsed_ms,
                     )
                 elif related:
                     self._event(
-                        "login_browser_submit_response", logging.INFO,
-                        status=status, host=host, path=path, method=method,
-                        resource_type=resource_type, request_elapsed_ms=request_elapsed_ms,
+                        "login_browser_submit_response",
+                        logging.INFO,
+                        status=status,
+                        host=host,
+                        path=path,
+                        method=method,
+                        resource_type=resource_type,
+                        request_elapsed_ms=request_elapsed_ms,
                     )
             except Exception:  # noqa: BLE001
                 pass
@@ -447,7 +468,9 @@ class LoginSession:
                 if self._page is None or frame != self._page.main_frame:
                     return
                 host, path = self._url_location(str(getattr(frame, "url", "") or ""))
-                self._event("login_browser_main_frame_navigated", logging.INFO, host=host, path=path, phase=self.phase)
+                self._event(
+                    "login_browser_main_frame_navigated", logging.INFO, host=host, path=path, phase=self.phase
+                )
             except Exception:  # noqa: BLE001
                 pass
 
@@ -505,8 +528,11 @@ class LoginSession:
             await self._guard_external_request_impl(route)
         except Exception as exc:  # noqa: BLE001
             self._event(
-                "login_browser_route_guard_failed", logging.ERROR,
-                host=host, path=path, method=str(getattr(request, "method", "") or ""),
+                "login_browser_route_guard_failed",
+                logging.ERROR,
+                host=host,
+                path=path,
+                method=str(getattr(request, "method", "") or ""),
                 resource_type=str(getattr(request, "resource_type", "") or ""),
                 **self._exception_fields(exc),
             )
@@ -569,8 +595,10 @@ class LoginSession:
                 )
             )
             external_auth_target = bool(
-                main_frame_navigation or (
-                    self._monitor_external_auth and auth_target
+                main_frame_navigation
+                or (
+                    self._monitor_external_auth
+                    and auth_target
                     and resource_type in {"document", "xhr", "fetch", "script", "websocket"}
                 )
             )
@@ -579,10 +607,15 @@ class LoginSession:
             self._event(
                 "login_browser_external_request_blocked",
                 logging.WARNING if external_auth_target else logging.INFO,
-                host=urlsplit(request_url).hostname or "", path=self._url_location(request_url)[1],
-                method=str(getattr(request, "method", "") or "").upper(), resource_type=resource_type,
-                main_frame_navigation=main_frame_navigation, external_auth_target=external_auth_target,
-                reason_code="external_auth_target_blocked" if external_auth_target else "third_party_request_blocked",
+                host=urlsplit(request_url).hostname or "",
+                path=self._url_location(request_url)[1],
+                method=str(getattr(request, "method", "") or "").upper(),
+                resource_type=resource_type,
+                main_frame_navigation=main_frame_navigation,
+                external_auth_target=external_auth_target,
+                reason_code="external_auth_target_blocked"
+                if external_auth_target
+                else "third_party_request_blocked",
                 phase=self.phase,
             )
             await route.abort()
@@ -598,16 +631,21 @@ class LoginSession:
     async def _phase_safety_check(self, phase: Any) -> tuple[str, str]:
         started = time.monotonic()
         self._event(
-            "login_phase_safety_check_started", logging.INFO,
+            "login_phase_safety_check_started",
+            logging.INFO,
             input_count=len(getattr(phase, "inputs", []) or []),
-            pre_click_count=len(getattr(phase, "pre_clicks", []) or []), stage="form_safety_check",
+            pre_click_count=len(getattr(phase, "pre_clicks", []) or []),
+            stage="form_safety_check",
         )
         status, message = await self._phase_safety_check_impl(phase)
         self._event(
-            "login_phase_safety_check_completed", logging.INFO if not status else logging.WARNING,
-            status=status or "safe", reason_code=status or "same_site_form_verified",
+            "login_phase_safety_check_completed",
+            logging.INFO if not status else logging.WARNING,
+            status=status or "safe",
+            reason_code=status or "same_site_form_verified",
             detail=scrub_sensitive(message)[:120] if message else "",
-            elapsed_ms=int((time.monotonic() - started) * 1000), stage="form_safety_check",
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            stage="form_safety_check",
         )
         return status, message
 
@@ -774,7 +812,9 @@ class LoginSession:
             if self.user_agent.strip():
                 options["user_agent"] = self.user_agent.strip()
             context = await self._browser.new_context(**options)
-            self._event("login_browser_context_created", logging.INFO, locale="fa-IR", javascript_enabled=True)
+            self._event(
+                "login_browser_context_created", logging.INFO, locale="fa-IR", javascript_enabled=True
+            )
             await bs._block_page_noise(context)
             # Same-origin-only routing is defence in depth; form destinations are also
             # checked explicitly before any password or OTP is requested.
@@ -792,12 +832,25 @@ class LoginSession:
                 javascript_enabled=True,
                 route_guard="configured_site_and_subdomains",
             )
-            self._event("login_navigation_started", logging.INFO, host=target.hostname or "", path=target.path or "", stage="initial_navigation")
+            self._event(
+                "login_navigation_started",
+                logging.INFO,
+                host=target.hostname or "",
+                path=target.path or "",
+                stage="initial_navigation",
+            )
             nav = await self._page.goto(self.login_url, wait_until="commit", timeout=30_000)
-            self._event("login_navigation_committed", logging.INFO, http_status=getattr(nav, "status", None), stage="initial_navigation")
+            self._event(
+                "login_navigation_committed",
+                logging.INFO,
+                http_status=getattr(nav, "status", None),
+                stage="initial_navigation",
+            )
             settle_started = time.monotonic()
             await bs._settle_page(self._page)
-            self._event("login_page_settled", logging.INFO, elapsed_ms=int((time.monotonic() - settle_started) * 1000))
+            self._event(
+                "login_page_settled", logging.INFO, elapsed_ms=int((time.monotonic() - settle_started) * 1000)
+            )
             try:
                 initial_cookies = await self._page.context.cookies()
                 self._initial_cookie_snapshot = {
@@ -1148,7 +1201,15 @@ class LoginSession:
         # time spent on earlier LLM analysis or previous login phases.
         self.deadline = time.monotonic() + self.timeout_s
         phase = self.path.phases[self.phase]
-        self._event("login_input_requested", logging.INFO, phase=self.phase, input_count=len(phase.inputs), input_kinds=[item.kind for item in phase.inputs], timeout_s=self.timeout_s, stage="await_user_input")
+        self._event(
+            "login_input_requested",
+            logging.INFO,
+            phase=self.phase,
+            input_count=len(phase.inputs),
+            input_kinds=[item.kind for item in phase.inputs],
+            timeout_s=self.timeout_s,
+            stage="await_user_input",
+        )
         return LoginOutcome(
             "need_input", inputs=list(phase.inputs), path=self.path, user_note=self.path.user_note
         )
@@ -1239,13 +1300,25 @@ class LoginSession:
             self._secrets = [v for v in values if v]
             self._secret_in_url = False
             for input_index, (item, value) in enumerate(zip(phase.inputs, values, strict=True)):
-                self._event("login_submit_input_fill_started", logging.INFO, input_index=input_index, input_kind=item.kind, stage="fill_input")
+                self._event(
+                    "login_submit_input_fill_started",
+                    logging.INFO,
+                    input_index=input_index,
+                    input_kind=item.kind,
+                    stage="fill_input",
+                )
                 control = page.locator(item.selector).first
                 await control.wait_for(state="visible", timeout=6_000)
                 # Login identifiers, passwords and OTPs are text values even when
                 # they contain only digits; never apply bid-amount formatting here.
                 await bs._human_fill_input(page, control, "text", value)
-                self._event("login_submit_input_fill_completed", logging.INFO, input_index=input_index, input_kind=item.kind, stage="fill_input")
+                self._event(
+                    "login_submit_input_fill_completed",
+                    logging.INFO,
+                    input_index=input_index,
+                    input_kind=item.kind,
+                    stage="fill_input",
+                )
             # Re-check the form after all values are filled but before any submit event.
             safety_status, safety_error = await self._phase_safety_check(phase)
             if safety_error:
@@ -1303,11 +1376,23 @@ class LoginSession:
                     **self._exception_fields(exc),
                 )
             url_before_click = str(page.url)
-            self._event("login_submit_click_started", logging.INFO, host=urlsplit(url_before_click).hostname or "", path=urlsplit(url_before_click).path or "", stage="submit_click")
+            self._event(
+                "login_submit_click_started",
+                logging.INFO,
+                host=urlsplit(url_before_click).hostname or "",
+                path=urlsplit(url_before_click).path or "",
+                stage="submit_click",
+            )
             self._monitor_external_auth = True
             submit_click_started = True
             await page.locator(phase.submit_selector).first.click(timeout=_LOGIN_CLICK_TIMEOUT_MS)
-            self._event("login_submit_click_completed", logging.INFO, request_count=self._submit_request_count, navigation_seen=self._submit_navigation_seen, stage="submit_click")
+            self._event(
+                "login_submit_click_completed",
+                logging.INFO,
+                request_count=self._submit_request_count,
+                navigation_seen=self._submit_navigation_seen,
+                stage="submit_click",
+            )
         except Exception as exc:  # noqa: BLE001 - preserve outcomes if the click already caused navigation
             error_type = type(exc).__name__
             if not submit_click_started:
@@ -1463,7 +1548,11 @@ class LoginSession:
                 if _is_auth_cookie(cookie, urlsplit(self.base_url).hostname or "")
             }
             baseline = self._submit_cookie_snapshot
-            changed_count = sum(1 for key, value in current.items() if baseline is not None and (key not in baseline or baseline.get(key) != value))
+            changed_count = sum(
+                1
+                for key, value in current.items()
+                if baseline is not None and (key not in baseline or baseline.get(key) != value)
+            )
             cookie_changed = baseline is not None and changed_count > 0
             host, path = self._url_location(str(page.url))
             self._auth_evidence(
@@ -1474,7 +1563,13 @@ class LoginSession:
             return cookie_changed
         except Exception as exc:  # noqa: BLE001 - navigating
             host, path = self._url_location(str(getattr(page, "url", "") or ""))
-            self._event("login_auth_evidence_probe_failed", logging.WARNING, host=host, path=path, **self._exception_fields(exc))
+            self._event(
+                "login_auth_evidence_probe_failed",
+                logging.WARNING,
+                host=host,
+                path=path,
+                **self._exception_fields(exc),
+            )
             return False
 
     async def _record_submit_state(self) -> None:
@@ -1561,7 +1656,9 @@ class LoginSession:
     async def _after_submit(self) -> LoginOutcome:
         assert self.path is not None and self._page is not None
         page, start = self._page, time.monotonic()
-        self._event("login_after_submit_started", logging.INFO, phase=self.phase, observation_window_s=_SETTLE_S)
+        self._event(
+            "login_after_submit_started", logging.INFO, phase=self.phase, observation_window_s=_SETTLE_S
+        )
         last_checkpoint = 0.0
         last_observed_url = ""
         while (elapsed := time.monotonic() - start) < _SETTLE_S:
@@ -1575,11 +1672,31 @@ class LoginSession:
             current_url = str(getattr(page, "url", "") or "")
             if current_url != last_observed_url or elapsed - last_checkpoint >= 2.0:
                 host, path = self._url_location(current_url)
-                self._event("login_after_submit_checkpoint", logging.INFO, phase=self.phase, elapsed_ms=int(elapsed * 1000), host=host, path=path, url_changed=current_url != last_observed_url, request_count=self._submit_request_count, request_method=self._submit_request_method, request_path=self._submit_request_path, navigation_seen=self._submit_navigation_seen, external_request_blocked=self._external_request_blocked, stage="observe_post_submit")
+                self._event(
+                    "login_after_submit_checkpoint",
+                    logging.INFO,
+                    phase=self.phase,
+                    elapsed_ms=int(elapsed * 1000),
+                    host=host,
+                    path=path,
+                    url_changed=current_url != last_observed_url,
+                    request_count=self._submit_request_count,
+                    request_method=self._submit_request_method,
+                    request_path=self._submit_request_path,
+                    navigation_seen=self._submit_navigation_seen,
+                    external_request_blocked=self._external_request_blocked,
+                    stage="observe_post_submit",
+                )
                 last_observed_url, last_checkpoint = current_url, elapsed
             # Never submit or continue credentials on an external identity provider.
             if not same_site(str(page.url), self.base_url) or self._external_request_blocked:
-                self._event("login_after_submit_stopped", logging.WARNING, reason_code="external_auth_dependency", phase=self.phase, external_request_blocked=self._external_request_blocked)
+                self._event(
+                    "login_after_submit_stopped",
+                    logging.WARNING,
+                    reason_code="external_auth_dependency",
+                    phase=self.phase,
+                    external_request_blocked=self._external_request_blocked,
+                )
                 return LoginOutcome(
                     "external_auth",
                     "سایت به دامنهٔ ورود بیرونی وابسته است؛ اطلاعات حساب به آن دامنه ارسال نمی‌شود.",
@@ -1587,10 +1704,22 @@ class LoginSession:
                 )
             if await ll.has_captcha(page):
                 host, path = self._url_location(str(page.url))
-                self._event("login_after_submit_stopped", logging.WARNING, reason_code="captcha_detected", phase=self.phase, host=host, path=path)
+                self._event(
+                    "login_after_submit_stopped",
+                    logging.WARNING,
+                    reason_code="captcha_detected",
+                    phase=self.phase,
+                    host=host,
+                    path=path,
+                )
                 return LoginOutcome("captcha", "سایت بعد از ارسال کپچا نشان داد.", path=self.path)
             if await self._logged_in(elapsed):
-                self._event("login_after_submit_auth_evidence_positive", logging.INFO, phase=self.phase, reason_code=self._last_auth_evidence_reason)
+                self._event(
+                    "login_after_submit_auth_evidence_positive",
+                    logging.INFO,
+                    phase=self.phase,
+                    reason_code=self._last_auth_evidence_reason,
+                )
                 return await self._success()
             # A concrete site error is stronger evidence than a speculative next-screen
             # analysis. Do not spend another LLM call trying to discover an OTP screen
@@ -1707,9 +1836,20 @@ class LoginSession:
         # Inspect the live form after every submit. Comparing semantic field
         # signatures (selector + kind) also detects SPAs that reuse the same
         # input element but change it from username/password to an OTP field.
-        self._event("login_next_phase_probe_started", logging.INFO, elapsed_ms=int(elapsed * 1000), phase=self.phase)
+        self._event(
+            "login_next_phase_probe_started", logging.INFO, elapsed_ms=int(elapsed * 1000), phase=self.phase
+        )
         phase, more, reason = await ll.describe_next_phase(page, None, site=self.site)
-        self._event("login_next_phase_probe_completed", logging.INFO, next_phase_detected=phase is not None, expects_more=more, reason_code=reason or ("next_phase_detected" if phase is not None else "no_next_phase"), input_count=len(phase.inputs) if phase is not None else 0, input_kinds=[item.kind for item in phase.inputs] if phase is not None else [], elapsed_ms=int(elapsed * 1000))
+        self._event(
+            "login_next_phase_probe_completed",
+            logging.INFO,
+            next_phase_detected=phase is not None,
+            expects_more=more,
+            reason_code=reason or ("next_phase_detected" if phase is not None else "no_next_phase"),
+            input_count=len(phase.inputs) if phase is not None else 0,
+            input_kinds=[item.kind for item in phase.inputs] if phase is not None else [],
+            elapsed_ms=int(elapsed * 1000),
+        )
         if phase is not None:
             current_signature = [
                 (item.selector, item.kind, item.label) for item in self.path.phases[self.phase].inputs

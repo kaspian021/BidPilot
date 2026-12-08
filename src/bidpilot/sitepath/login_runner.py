@@ -571,10 +571,10 @@ class LoginSession:
                 # Every attempt inspects the live DOM. No model request and no
                 # stale per-site selector catalogue are required.
                 self.catalog = await ll.discover_login_methods(self._page, None, self.site)
-                    if self.catalog is None:
-                        return LoginOutcome(
-                            "transient", "روش‌های ورود این سایت هنوز قابل شناسایی قطعی نیستند."
-                        )
+                if self.catalog is None:
+                    return LoginOutcome(
+                        "transient", "فرم ورود از کنترل‌های قابل مشاهده قابل تشخیص نیست."
+                    )
                 current_path = urlsplit(str(self._page.url)).path or "/login"
                 if self.catalog.login_path != current_path:
                     refreshed = await ll.discover_login_methods(self._page, None, self.site)

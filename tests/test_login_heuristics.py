@@ -180,3 +180,55 @@ def test_next_phase_is_detected_from_live_dom_without_model(monkeypatch):
     assert phase is not None
     assert phase.inputs[0].kind == "otp"
     assert phase.submit_selector == "#confirm"
+
+
+def test_detects_password_only_followup_phase():
+    items = [
+        {"t": "input", "type": "password", "name": "password", "s": "#password", "f": 1},
+        {"t": "button", "type": "submit", "x": "ورود", "s": "#submit", "f": 1},
+    ]
+
+    candidates = heuristics._phase_candidates(items)
+
+    assert len(candidates) == 1
+    phase, method_id, _, _ = candidates[0]
+    assert method_id == "password"
+    assert [item.kind for item in phase.inputs] == ["password"]
+    assert phase.submit_selector == "#submit"
+
+
+def test_identifies_phone_first_login_as_sms():
+    items = [
+        {
+            "t": "input",
+            "type": "tel",
+            "name": "phone",
+            "placeholder": "شماره موبایل",
+            "s": "#phone",
+            "f": 0,
+        },
+        {"t": "button", "type": "submit", "x": "دریافت کد", "s": "#send", "f": 0},
+    ]
+
+    candidates = heuristics._phase_candidates(items)
+
+    assert len(candidates) == 1
+    phase, method_id, field_text, button_text = candidates[0]
+    detected_id, label, _description = heuristics._method_identity(
+        [item.kind for item in phase.inputs], field_text + " " + button_text
+    )
+    assert method_id == "credentials"
+    assert detected_id == "sms"
+    assert label == "ورود با پیامک"
+
+
+def test_short_otp_values_are_blocked_in_query_urls_without_substring_false_positives():
+    from bidpilot.sitepath.login_runner import LoginSession
+
+    session = LoginSession(site="test", base_url="https://market.example")
+    session._secrets = ["1234", "ab"]
+
+    assert session._leaks_secret("https://market.example/login?code=1234")
+    assert session._leaks_secret("https://market.example/login?password=ab")
+    assert not session._leaks_secret("https://market.example/static/labels.css?version=12345")
+    assert not session._leaks_secret("https://market.example/search?query=about")

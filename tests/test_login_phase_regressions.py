@@ -152,76 +152,114 @@ def test_telegram_failure_notice_never_contains_internal_diagnostic_text():
         assert "selector" not in notice.lower()
 
 
-def test_next_phase_retries_after_missing_or_ambiguous_selector(monkeypatch):
-    answers = iter(
-        [
-            {
-                "phase": {
-                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": "#stale"}],
+def test_spa_reused_input_is_detected_when_its_semantic_kind_changes(monkeypatch):
+    from bidpilot.sitepath.login_runner import LoginSession
+    from bidpilot.sitepath.login_schema import LoginPhase, parse_login_path
+
+    path = parse_login_path(
+        {
+            "login_path": "/login",
+            "expects_more": False,
+            "phases": [
+                {
+                    "inputs": [{"kind": "identifier", "label": "شماره موبایل", "selector": "#step-input"}],
                     "submit_selector": "#continue",
-                },
-                "expects_more": False,
-            },
-            {
-                "phase": {
-                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": "#code"}],
-                    "submit_selector": "#verify",
-                },
-                "expects_more": False,
-            },
-        ]
+                }
+            ],
+        },
+        site="example",
     )
-    prompts = []
+    next_phase = LoginPhase(
+        inputs=[{"kind": "otp", "label": "کد تأیید", "selector": "#step-input"}],
+        submit_selector="#verify",
+    )
+    session = LoginSession(site="example", base_url="https://example.test", path=path, llm=None)
+    session._page = object()
 
-    async def fake_ask(_llm, prompt, _page, *, site=""):
-        prompts.append(prompt)
-        return next(answers)
+    async def describe(_page, _llm, *, site=""):
+        assert site == "example"
+        return next_phase, False, "ok"
 
-    monkeypatch.setattr(login_learner, "_ask", fake_ask)
-    page = _Page(counts={"#code": 1, "#verify": 1})
+    async def safety(_phase):
+        return "", ""
+
+    monkeypatch.setattr(login_runner.ll, "describe_next_phase", describe)
+    monkeypatch.setattr(session, "_phase_safety_check", safety)
 
     async def go():
-        phase, more, reason = await login_learner.describe_next_phase(page, object(), site="example")
-        assert reason == "ok"
-        assert more is False
-        assert phase is not None
-        assert phase.inputs[0].selector == "#code"
-        assert len(prompts) == 2
-        assert "exact selector" in prompts[1]
-        assert "s field" in prompts[1]
+        outcome = await session._next_screen(elapsed=2.0)
+        assert outcome is not None
+        assert outcome.status == "need_input"
+        assert outcome.inputs[0].kind == "otp"
+        assert session.phase == 1
+        assert len(session.path.phases) == 2
 
     run(go())
 
 
-def test_next_phase_rejects_non_unique_selector_and_retries(monkeypatch):
-    answers = iter(
-        [
-            {
-                "phase": {
-                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": ".code"}],
-                    "submit_selector": "#verify",
-                }
-            },
-            {
-                "phase": {
-                    "inputs": [{"kind": "otp", "label": "کد تایید", "selector": "#code"}],
-                    "submit_selector": "#verify",
-                }
-            },
-        ]
-    )
+def test_next_phase_uses_fresh_visible_dom_without_llm(monkeypatch):
+    from bidpilot.sitepath import login_heuristics
 
-    async def fake_ask(_llm, _prompt, _page, *, site=""):
-        return next(answers)
+    items = [
+        {
+            "t": "input",
+            "type": "text",
+            "name": "code",
+            "autocomplete": "one-time-code",
+            "s": "#code",
+            "f": 0,
+        },
+        {"t": "button", "type": "submit", "x": "تأیید", "s": "#verify", "f": 0},
+    ]
 
-    monkeypatch.setattr(login_learner, "_ask", fake_ask)
-    page = _Page(counts={".code": 2, "#code": 1, "#verify": 1})
+    async def visible(_page, _site):
+        return items
+
+    monkeypatch.setattr(login_heuristics, "_visible_items", visible)
 
     async def go():
-        phase, _, reason = await login_learner.describe_next_phase(page, object(), site="example")
+        phase, more, reason = await login_learner.describe_next_phase(object(), object(), site="example")
         assert reason == "ok"
+        assert more is False
         assert phase is not None
         assert phase.inputs[0].selector == "#code"
+        assert phase.submit_selector == "#verify"
+
+    run(go())
+
+
+def test_next_phase_rejects_non_unique_selectors_from_dom_snapshot(monkeypatch):
+    from bidpilot.sitepath import login_heuristics
+
+    items = [
+        {
+            "t": "input",
+            "type": "text",
+            "name": "code",
+            "autocomplete": "one-time-code",
+            "s": ".code",
+            "f": 0,
+        },
+        {
+            "t": "input",
+            "type": "text",
+            "name": "backup-code",
+            "autocomplete": "one-time-code",
+            "s": ".code",
+            "f": 0,
+        },
+        {"t": "button", "type": "submit", "x": "تأیید", "s": "#verify", "f": 0},
+    ]
+
+    async def visible(_page, _site):
+        return items
+
+    monkeypatch.setattr(login_heuristics, "_visible_items", visible)
+
+    async def go():
+        phase, _more, reason = await login_learner.describe_next_phase(object(), object(), site="example")
+        assert phase is None
+        assert reason == "no_next_phase"
 
     run(go())
 
@@ -268,23 +306,19 @@ def test_generic_errors_are_not_misclassified_as_bad_credentials():
     assert login_runner._is_explicit_auth_rejection("Invalid password")
 
 
-def test_unrecognized_expected_next_phase_is_structural_not_bad_login(monkeypatch):
-    async def not_understood(_page, _llm, *, site=""):
-        return None, False, "not_understood"
-
-    monkeypatch.setattr(login_runner.ll, "describe_next_phase", not_understood)
+def test_unrecognized_expected_next_phase_is_transient_not_bad_login():
     session = LoginSession(
         site="example",
         base_url="https://example.test",
         path=_otp_path(),
-        llm=object(),
+        llm=None,
     )
     session._page = object()
 
     async def go():
         outcome = await session._next_screen(elapsed=2.0)
         assert outcome is not None
-        assert outcome.status == "structural"
+        assert outcome.status == "transient"
 
     run(go())
 
@@ -359,7 +393,7 @@ def test_form_ownership_mismatch_is_structural_but_external_action_is_unsafe():
     run(go())
 
 
-def test_unknown_blocked_reason_is_structural_not_bad_login(monkeypatch):
+def test_unrecognized_next_phase_uses_safe_manual_fallback(monkeypatch):
     async def blocked_unrecognized(_page, _llm, *, site=""):
         return None, False, "blocked:unrecognized"
 
@@ -375,7 +409,7 @@ def test_unknown_blocked_reason_is_structural_not_bad_login(monkeypatch):
     async def go():
         outcome = await session._next_screen(elapsed=2.0)
         assert outcome is not None
-        assert outcome.status == "structural"
+        assert outcome.status == "transient"
 
     run(go())
 
@@ -399,10 +433,10 @@ def test_model_claimed_rejection_without_visible_notice_is_transient(monkeypatch
         assert outcome.status == "transient"
 
     run(go())
-    assert "LOGIN_NEXT_PHASE_REJECTION_UNVERIFIED" in caplog.text
+    assert "LOGIN_RUNTIME_NEXT_PHASE_UNRECOGNIZED" in caplog.text
 
 
-def test_html_form_without_explicit_method_is_allowed_only_with_native_get_guard():
+def test_default_get_form_is_allowed_but_credentials_in_the_resulting_url_are_blocked():
     phase = LoginPhase(
         inputs=[{"kind": "identifier", "label": "شناسه", "selector": "#identity"}],
         submit_selector="#continue",
@@ -416,15 +450,15 @@ def test_html_form_without_explicit_method_is_allowed_only_with_native_get_guard
             "inputsSameForm": True,
         }
     )
+    session._secrets = ["user@example.test", "1234"]
 
     async def go():
         status, message = await session._phase_safety_check(phase)
         assert status == ""
         assert message == ""
-        assert any(
-            "bidpilotNativeGetBlocked" in script and "preventDefault" in script
-            for script in session._page.evaluate_calls
-        )
+        assert session._leaks_secret("https://example.test/login?email=user%40example.test")
+        assert session._leaks_secret("https://example.test/login?code=1234")
+        assert not session._leaks_secret("https://example.test/login?theme=light")
 
     run(go())
 

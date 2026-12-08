@@ -1295,6 +1295,10 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
             login_manager.state(name) if name != "mock" else {"login_state": "ready", "has_path": True}
         )
         path_ready = name == "mock" or login_manager.is_available(name)
+        if path_ready:
+            # The adaptive login engine reads the live DOM on every attempt;
+            # there is no longer a shared selector playbook to "learn" first.
+            path_state = {**path_state, "login_state": "ready", "has_path": True}
         summary = "بدون نیاز به ورود" if name == "mock" else creds.summary
         if name != "mock" and creds.ready and not creds.verified:
             summary += " · نشست هنوز از طریق سایت تأیید نشده"

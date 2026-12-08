@@ -4375,7 +4375,7 @@ class BotService:
         login_methods_text = (
             "\n".join(login_method_lines)
             if login_method_lines
-            else "روش امنی برای ورود خودکار در صفحهٔ عمومی قابل تأیید نبود؛ اولین اتصال باید دستی/تعاملی بررسی شود."
+            else "روش ورود هنگام اتصال حساب و با بررسی زندهٔ فرم سایت تشخیص داده می‌شود."
         )
         detail = (
             "🧪 <b>تحلیل سایت کامل شد — منتظر تأیید مدیر</b>\n"
@@ -4384,10 +4384,9 @@ class BotService:
             f"شناسه: <code>{escape(site_id)}</code>\n"
             f"اطمینان AI: {float(analysis.confidence):.0%}\n"
             f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
-            "روش‌های ورود شناسایی‌شده (پیش‌نویس):\n"
+            "روش ورود: تشخیص زنده هنگام اتصال حساب\n"
             + login_methods_text
-            + "\nفقط فیلدها و انتخابگرهای عمومی تحلیل شده‌اند؛ رمز یا کد دریافت نشده است. "
-            "مسیر تا ورود موفق کاربر فعال نمی‌شود.\n"
+            + "\nدر مرحله ثبت سایت هیچ رمز یا کد ورودی دریافت نمی‌شود؛ فرم واقعی هنگام اتصال حساب بررسی خواهد شد.\n"
             + f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
             f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
             f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
@@ -4592,20 +4591,14 @@ class BotService:
         return True
 
     async def _start_smart_login(self, chat_id: str, site: str) -> None:
-        from .llm_providers import build_client
-        from .profile_import import _provider_for_user
         from .sitepath.login_manager import get_login_manager, site_login_target
         from .sitepath.login_wizard import LoginWizard
 
         await self._cancel_login_wizard(chat_id)
         base_url, login_url = site_login_target(site)
+        # Authentication is deliberately independent of the user's LLM provider,
+        # key, model availability and token budget.
         client = None
-        try:
-            provider, llm_cfg = await _provider_for_user(self.store, chat_id)
-            if provider is not None:
-                client = build_client(provider, llm_cfg)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("login wizard: no LLM client (%s)", type(exc).__name__)
 
         async def send(text: str) -> None:
             await self.send(chat_id, text)
@@ -4709,30 +4702,32 @@ class BotService:
             # The wizard already sent the short user-facing paused notice.
             return
         if result.status != "ok" and result.reason == "bad_login":
-            try:
-                from .sitepath.login_manager import get_login_manager
+            if not getattr(wizard.session, "catalog_mode", False):
+                try:
+                    from .sitepath.login_manager import get_login_manager
 
-                manager = get_login_manager()
-                state = manager.state(site)
-                if state.get("login_state") == "relearning" and str(state.get("relogin_owner") or "") == str(
-                    chat_id
-                ):
-                    # Release the atomic learning lease but keep the pending path for a retry.
-                    manager.mark_paused(
+                    manager = get_login_manager()
+                    state = manager.state(site)
+                    if state.get("login_state") == "relearning" and str(
+                        state.get("relogin_owner") or ""
+                    ) == str(chat_id):
+                        manager.mark_paused(
+                            site,
+                            reason="bad_login_attempts_exhausted",
+                            owner_id=chat_id,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "could not release login-learning lease site=%s error_type=%s",
                         site,
-                        reason="bad_login_attempts_exhausted",
-                        owner_id=chat_id,
+                        type(exc).__name__,
                     )
-            except Exception as exc:  # noqa: BLE001
-                log.warning(
-                    "could not release login-learning lease site=%s error_type=%s", site, type(exc).__name__
-                )
             await self.send(
                 chat_id,
                 "❌ سایت اطلاعات ورود را نپذیرفت. مشخصات حساب را بررسی کن و بعداً دوباره /market را اجرا کن.",
             )
             return
-        if result.status != "ok":
+        if result.status != "ok" and not getattr(wizard.session, "catalog_mode", False):
             try:
                 from .sitepath.login_manager import get_login_manager
 
@@ -4749,13 +4744,11 @@ class BotService:
                         )
                     else:
                         manager.mark_manual_only(
-                            site, reason=f"manual_auth_required:{result.reason}", owner_id=chat_id
+                            site, reason=f"manual_login_required:{result.reason}", owner_id=chat_id
                         )
                 elif state.get("login_state") == "relearning" and str(
                     state.get("relogin_owner") or ""
                 ) == str(chat_id):
-                    # This lease protects only first-time catalogue discovery. A failed
-                    # individual method must not pause other verified methods for the site.
                     manager.mark_paused(
                         site, reason=f"catalogue_not_proven:{result.status}", owner_id=chat_id
                     )
@@ -4780,12 +4773,12 @@ class BotService:
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id, site=site, login_wizard=wizard)
             return
-        # A transient discovery failure (for example an exhausted model quota) must
-        # not silently force the user into cookie entry. Offer explicit, clickable choices.
+        # A local DOM detector may fail closed for an unfamiliar form, CAPTCHA
+        # or external identity provider. Offer the explicit user-owned session path.
         await self.send(
             chat_id,
-            f"⚠️ تحلیل ورود خودکار «{escape(site_label(site))}» کامل نشد. "
-            "می‌توانی تحلیل را دوباره اجرا کنی یا نشست فعلی خودت را متصل کنی. "
+            f"⚠️ ورود خودکار «{escape(site_label(site))}» از این صفحه قابل انجام نبود. "
+            "می‌توانی پس از ورود مستقیم به سایت، نشست شخصی خودت را متصل کنی. "
             "کوکی فقط پس از بررسی آداپتور همین سایت پذیرفته می‌شود.",
             reply_markup={
                 "inline_keyboard": [
@@ -4822,41 +4815,29 @@ class BotService:
             )
 
     def _confirm_login_method_route(self, login_wizard: Any | None, site: str, chat_id: str) -> None:
-        """Publish a method route only after the site's own adapter accepts this user's session."""
-        if login_wizard is None:
-            return
+        """Keep login selectors ephemeral; only the user's verified session is persisted."""
         session = getattr(login_wizard, "session", None)
-        method_id = str(getattr(session, "selected_method_id", "") or "")
-        path = getattr(session, "path", None)
-        if not (getattr(session, "catalog_mode", False) and method_id and path is not None):
+        if not getattr(session, "catalog_mode", False):
             return
-        try:
-            from .sitepath.login_manager import get_login_manager
-            from .sitepath.login_runner import LoginOutcome
-
-            saved = get_login_manager().record_method(
-                site,
-                method_id,
-                getattr(session, "selected_version", None),
-                session,
-                LoginOutcome("ok", message="site adapter confirmed session", path=path),
-                owner_id=chat_id,
-            )
-            if saved:
-                login_wizard.method_lease_claimed = False
-            else:
-                self._release_unverified_login_method(
-                    login_wizard, site, chat_id, reason="route_confirmation_not_saved"
-                )
-        except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "could not confirm shared login method site=%s error_type=%s",
-                site,
-                type(exc).__name__,
-            )
+        # Release any lease left by a legacy caller; adaptive login itself never
+        # claims or writes a shared route.
+        if getattr(login_wizard, "method_lease_claimed", False):
             self._release_unverified_login_method(
-                login_wizard, site, chat_id, reason="route_confirmation_failed"
+                login_wizard, site, chat_id, reason="adaptive_route_not_persisted"
             )
+        try:
+            from . import obs
+
+            obs.event(
+                "login_runtime_route_not_persisted",
+                logging.INFO,
+                site=site,
+                method_id=str(getattr(session, "selected_method_id", "") or ""),
+                reason_code="live_dom_discovery",
+                user_session_verified=True,
+            )
+        except Exception:  # noqa: BLE001 - observability must not affect login completion
+            pass
 
     async def _post_setup(
         self,
@@ -4872,8 +4853,8 @@ class BotService:
         runs reuse it and never ask for the login method again.  A password
         whose test fails is discarded instead of being kept on disk.
 
-        Returns True only when this exact site's session and shared login path
-        are both proven ready; callers may start the site-specific wizard otherwise.
+        Returns True only when this exact user's session is accepted by the
+        site's adapter. Login form selectors are discovered live and are not shared.
         """
         from .credentials import site_credentials as _site_credentials
         from .per_user import get_user as _get_user
@@ -4918,7 +4899,7 @@ class BotService:
             )
             await self.send(
                 chat_id,
-                "بررسی نهایی نشست این سایت کامل نشد؛ مسیر ورود مشترک تأیید نشد و دوباره از /market تلاش کن.",
+                "بررسی نهایی نشست این سایت کامل نشد؛ دوباره از /market تلاش کن.",
             )
             return False
         await self.send(chat_id, check.message())
@@ -4962,9 +4943,8 @@ class BotService:
         if not get_login_manager().is_available(site_name):
             await self.send(
                 chat_id,
-                f"✅ نشست حساب «{escape(site_label(site_name))}» تأیید شد، اما مسیر ورود هوشمند این سایت هنوز "
-                "با یک ورود واقعی ثبت نشده است. برای جلوگیری از ورود اشتباه، ارسال پیشنهاد فعلاً غیرفعال می‌ماند. "
-                "دوباره /market را بزن تا مسیر اختصاصی همین سایت تحلیل و تأیید شود.",
+                f"✅ نشست حساب «{escape(site_label(site_name))}» تأیید شد، اما موتور ورود برای این سایت در دسترس نیست. "
+                "تا ثبت و فعال‌سازی سایت، ارسال پیشنهاد متوقف می‌ماند.",
             )
             return False
         await self.send(

@@ -1,8 +1,9 @@
-"""Declarative description of a site's *login* path (learned by AI, shared by all users).
+"""Validated, declarative shape of a login flow.
 
-It stores only the *shape* of the login — which values a person must provide (labels shown
-to the user), which elements to fill and click — never any value. Like the proposal
-playbook it is data, strictly validated, with a closed set of operations.
+Legacy verified routes can still be read for compatibility. The Telegram adaptive
+flow builds this shape from the live DOM for one browser session and deliberately
+does not persist or share per-site selectors. Only user-owned credentials/session
+material is stored, after the marketplace adapter verifies it.
 """
 
 from __future__ import annotations
@@ -148,8 +149,8 @@ class LoginPath(BaseModel):
     #: Shown to the user before asking, e.g. "کد تأیید به موبایلت پیامک می‌شود".
     user_note: str = Field(default="", max_length=240)
     captcha: bool = False
-    #: After the last known phase the site still wants something (e.g. an SMS code):
-    #: the next screen is described live, by AI, and the path is completed after a proven login.
+    #: After this phase the site still wants something (for example an SMS code).
+    #: The adaptive flow inspects the newly-rendered DOM locally, without an LLM.
     expects_more: bool = False
     origin: Literal["learned", "seed", "relearned"] = "learned"
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))

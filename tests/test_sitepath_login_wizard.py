@@ -303,7 +303,7 @@ def test_three_failures_and_captcha_fall_back_to_cookie():
     assert not any("captcha" in item.lower() or "Error" in item for item in sent2)
 
 
-def test_unpredicted_next_phase_is_analyzed_when_initial_path_expected_no_more(monkeypatch):
+def test_unpredicted_next_phase_is_detected_from_live_dom_without_probe(monkeypatch):
     from bidpilot.sitepath import login_runner
     from bidpilot.sitepath.login_runner import LoginSession
     from bidpilot.sitepath.login_schema import LoginPhase, parse_login_path
@@ -332,12 +332,7 @@ def test_unpredicted_next_phase_is_analyzed_when_initial_path_expected_no_more(m
         llm=object(),
     )
     session._page = object()
-    probes = []
     calls = []
-
-    async def probe():
-        probes.append(True)
-        return True
 
     async def describe_next_phase(_page, _llm, *, site):
         calls.append(site)
@@ -346,7 +341,6 @@ def test_unpredicted_next_phase_is_analyzed_when_initial_path_expected_no_more(m
     async def safety_check(_phase):
         return "", ""
 
-    monkeypatch.setattr(session, "_unexpected_login_input_screen", probe)
     monkeypatch.setattr(login_runner.ll, "describe_next_phase", describe_next_phase)
     monkeypatch.setattr(session, "_phase_safety_check", safety_check)
 
@@ -357,11 +351,10 @@ def test_unpredicted_next_phase_is_analyzed_when_initial_path_expected_no_more(m
     assert session.phase == 1
     assert len(session.path.phases) == 2
     assert session.path.expects_more is False
-    assert probes == [True]
     assert calls == ["s"]
 
 
-def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
+def test_adaptive_login_does_not_claim_a_global_route_learning_lease():
     sent = []
     session = FakeSession([LoginOutcome("need_input", inputs=[ID])])
 
@@ -413,6 +406,8 @@ def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
         await wizard.cancel()
 
     run(go())
-    assert manager.claims == [("ponisha", "777", "recheck_manual_only")]
-    assert manager.session_kwargs["force_learn"] is True
+    assert manager.claims == []
+    assert manager.session_kwargs["catalog_mode"] is True
+    assert manager.session_kwargs["llm"] is None
+    assert manager.session_kwargs["force_learn"] is False
     assert session.closed

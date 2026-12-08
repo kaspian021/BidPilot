@@ -396,12 +396,33 @@ class LoginPathManager:
         return datetime.now(timezone.utc) - at > MANUAL_ONLY_TTL
 
     def is_available(self, site: str) -> bool:
-        state = self.state(site)
-        if state["login_state"] == "manual_only":
+        """Whether the marketplace is registered and can use the live DOM login engine.
+
+        Login selectors are discovered from the current page for each attempt, so
+        a global per-site selector playbook is no longer a prerequisite. The
+        user's own session is still independently verified by the site adapter.
+        """
+        site = str(site or "").strip().lower()
+        if not site:
+            return False
+        if site == "mock":
             return True
-        if self.catalog(site) is not None:
-            return bool(self.method_routes(site))
-        return bool(state["has_path"] and state["login_state"] == "ready" and self.stored(site) is not None)
+        try:
+            from ..sources import get_source_class
+
+            get_source_class(site)
+            return True
+        except Exception:  # noqa: BLE001 - retain compatibility for standalone legacy playbooks
+            state = self.state(site)
+            if state.get("login_state") == "manual_only":
+                return True
+            if self.catalog(site) is not None:
+                return bool(self.method_routes(site))
+            return bool(
+                state.get("has_path")
+                and state.get("login_state") == "ready"
+                and self.stored(site) is not None
+            )
 
     def pending(self, site: str) -> tuple[int, LoginPath] | None:
         """A sanitized but unproven route; usable only to attempt login, never for bidding."""
@@ -542,31 +563,29 @@ class LoginPathManager:
     ) -> tuple[LoginSession, int | None]:
         """Create either the new catalogue-first flow or the legacy single-route session."""
         if catalog_mode:
-            catalog = self.catalog(site, migrate_legacy=True)
-            routes = {
-                method.id: route
-                for method in (catalog.methods if catalog is not None else [])
-                if (route := self.stored_method(site, method.id)) is not None
-            }
+            # Adaptive mode deliberately has no per-site selector playbook and no
+            # per-method route files. The browser discovers the live form on every
+            # attempt, which handles dynamic IDs and newly-added sites safely.
             obs.event(
-                "login_method_catalog_loaded",
+                "login_runtime_session_created",
                 logging.INFO,
                 site=site,
-                method_count=len(catalog.methods) if catalog is not None else 0,
-                verified_route_count=len(routes),
+                route_source="live_dom",
+                llm_used=False,
+                persisted_route_files=False,
             )
             return (
                 LoginSession(
                     site=site,
                     base_url=base_url,
-                    login_url=urljoin(base_url, catalog.login_path) if catalog else login_url,
+                    login_url=login_url,
                     path=None,
-                    llm=llm,
+                    llm=None,
                     user_agent=user_agent,
                     hint=hint,
                     catalog_mode=True,
-                    catalog=catalog,
-                    method_routes=routes,
+                    catalog=None,
+                    method_routes={},
                 ),
                 None,
             )

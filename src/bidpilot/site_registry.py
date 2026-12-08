@@ -26,7 +26,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .jsonparse import parse_json_object
-from .sitepath.login_schema import LoginPath, parse_login_path
+from .sitepath.login_schema import LoginPath
 from .sitepath.schema import check_selector
 
 log = logging.getLogger(__name__)
@@ -149,8 +149,8 @@ class SiteAnalysis(BaseModel):
     # Public-page availability is computed by the server, not trusted from the LLM.
     trust_signals: list[str] = Field(default_factory=list, max_length=8)
     trust_risks: list[str] = Field(default_factory=list, max_length=8)
-    # Login methods are discovered from public form structure, but remain inactive
-    # until a real user completes a successful browser login.
+    # Legacy optional field for reading older records. New registrations leave
+    # it empty; login forms are discovered from each user's live browser session.
     login_profile: LoginPath | None = None
     login_path: str = "/login"
     listing_path: str
@@ -745,63 +745,18 @@ def _static_login_phase_is_safe(soup: BeautifulSoup, phase: Any, *, login_url: s
 async def _analyze_login_profile(
     login_html: str, login_url: str, llm: Any, *, site: str = "pending"
 ) -> LoginPath | None:
-    """Discover site-specific login alternatives from sanitized public HTML only."""
-    soup = BeautifulSoup(login_html, "lxml")
-    if soup.select_one(
-        'iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],'
-        '.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey],input[name*="captcha" i]'
-    ):
-        return None
-    _title, snapshot, _links = _page_snapshot(login_url, login_html)
-    evidence = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))[:_MAX_SNAPSHOT_CHARS]
-    try:
-        response = await llm.complete(
-            _LOGIN_DISCOVERY_SYSTEM,
-            _LOGIN_DISCOVERY_PROMPT
-            + "\n\n<UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>\n"
-            + evidence
-            + "\n</UNTRUSTED_PUBLIC_LOGIN_EVIDENCE>",
-            max_tokens=1100,
-        )
-    except Exception as exc:  # noqa: BLE001 - retain read-only site record if discovery unavailable
-        log.info("[SITE_DISCOVERY] login analysis unavailable error_type=%s", type(exc).__name__)
-        return None
-    raw = parse_json_object(getattr(response, "text", "") or "")
-    if not raw or raw.get("blocked"):
-        return None
-    raw.setdefault("login_path", urlsplit(login_url).path or "/login")
-    methods = raw.get("methods")
-    if isinstance(methods, list) and methods:
-        first = methods[0] if isinstance(methods[0], dict) else {}
-        raw.setdefault("phases", first.get("phases"))
-        raw.setdefault("expects_more", first.get("expects_more", False))
-        raw.setdefault("logged_in_markers", first.get("logged_in_markers", []))
-        raw.setdefault("user_note", first.get("user_note", ""))
-    try:
-        profile = parse_login_path({**raw, "origin": "learned"}, site=site)
-    except (TypeError, ValueError) as exc:
-        log.info("[SITE_DISCOVERY] login profile rejected error_type=%s", type(exc).__name__)
-        return None
-    if profile.methods:
-        safe_methods = [
-            option
-            for option in profile.methods
-            if _static_login_phase_is_safe(soup, option.phases[0], login_url=login_url, base_url=login_url)
-        ]
-        if not safe_methods:
-            return None
-        profile = profile.model_copy(
-            update={
-                "methods": safe_methods,
-                "phases": safe_methods[0].phases,
-                "logged_in_markers": safe_methods[0].logged_in_markers,
-                "expects_more": safe_methods[0].expects_more,
-                "user_note": safe_methods[0].user_note,
-            }
-        )
-    elif not _static_login_phase_is_safe(soup, profile.phases[0], login_url=login_url, base_url=login_url):
-        return None
-    return profile
+    """Do not spend a second LLM call building brittle login selectors at registration.
+
+    The registration pipeline still validates the marketplace, listing and proposal
+    form. Login controls are inspected from the real JavaScript-rendered page at the
+    moment a user connects their own account, using the deterministic DOM engine.
+    """
+    log.info(
+        "[SITE_DISCOVERY] login route deferred to runtime DOM detector site=%s host=%s",
+        site,
+        urlsplit(login_url).hostname or "",
+    )
+    return None
 
 
 async def _fetch_public_html(client: httpx.AsyncClient, url: str, base_url: str) -> str:
@@ -1121,12 +1076,11 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
         )
         analysis = analysis.model_copy(update={"bid_ready": bid_ready, "bid_validation_note": bid_note})
         login_url = urljoin(base_url + "/", analysis.login_path.lstrip("/"))
+        # Confirm the advertised same-origin login endpoint is reachable, but do
+        # not require server-rendered form HTML here. SPAs often render controls
+        # only after JavaScript starts; the runtime browser detector validates the
+        # actual user-facing form when that user connects their own account.
         login_html = await _fetch_public_html(client, login_url, base_url)
-        _login_title, login_snapshot, login_links = _page_snapshot(login_url, login_html)
-        login_text = str(login_snapshot.get("text") or "")
-        login_evidence = login_snapshot.get("controls") or login_links
-        if not login_evidence and not _LOGIN_WORDS.search(login_text):
-            raise ValueError("صفحه ورود تشخیص‌داده‌شده نشانه قابل مشاهده‌ای از فرآیند ورود ندارد.")
         login_profile = await _analyze_login_profile(login_html, login_url, llm, site="pending")
         analysis = analysis.model_copy(update={"login_profile": login_profile})
     except Exception as exc:

@@ -4822,6 +4822,12 @@ class BotService:
         session = getattr(login_wizard, "session", None)
         if not getattr(session, "catalog_mode", False):
             return
+        # Release any lease left by a legacy caller; adaptive login itself never
+        # claims or writes a shared route.
+        if getattr(login_wizard, "method_lease_claimed", False):
+            self._release_unverified_login_method(
+                login_wizard, site, chat_id, reason="adaptive_route_not_persisted"
+            )
         try:
             from . import obs
 

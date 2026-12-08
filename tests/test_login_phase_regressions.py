@@ -1038,3 +1038,16 @@ def test_recaptcha_allowlist_rejects_non_https_and_untrusted_hosts():
     assert not login_runner._is_allowed_recaptcha_resource(
         "https://www.gstatic.com/other/script.js", "script"
     )
+
+
+def test_login_session_events_include_trace_id_and_python_callsite(caplog):
+    session = LoginSession(site="example", base_url="https://example.test")
+    caplog.set_level(logging.INFO, logger="bidpilot.event")
+
+    session._event("login_trace_diagnostic_test", logging.INFO, stage="unit_test")
+
+    assert session.trace_id.startswith("lg-")
+    assert f"trace_id={session.trace_id}" in caplog.text
+    assert "source_file=login_runner.py" in caplog.text
+    assert "source_function=test_login_session_events_include_trace_id_and_python_callsite" in caplog.text
+    assert "source_line=" in caplog.text

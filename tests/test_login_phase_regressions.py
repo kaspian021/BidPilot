@@ -995,9 +995,10 @@ def test_external_request_guard_allows_only_official_recaptcha_resources(monkeyp
     ]
     blocked = [
         Route("https://www.google.com/unrelated.js", "script"),
+        Route("https://www.google.com/recaptcha/api.js.evil", "script"),
+        Route("https://www.google.com/recaptcha/api.js", "websocket"),
         Route("https://accounts.google.com/o/oauth2/v2/auth", "document"),
         Route("https://identity-provider.test/login", "document"),
-        Route("https://www.google.com/recaptcha/api.js", "websocket"),
     ]
 
     async def go():
@@ -1033,6 +1034,9 @@ def test_recaptcha_allowlist_rejects_non_https_and_untrusted_hosts():
     )
     assert not login_runner._is_allowed_recaptcha_resource(
         "https://www.google.com/evil/recaptcha/api.js", "script"
+    )
+    assert not login_runner._is_allowed_recaptcha_resource(
+        "https://www.google.com/recaptcha/api.js.evil", "script"
     )
     assert not login_runner._is_allowed_recaptcha_resource(
         "https://www.gstatic.com/other/script.js", "script"

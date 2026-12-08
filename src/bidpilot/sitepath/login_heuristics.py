@@ -424,14 +424,6 @@ async def describe_next_phase(page: Any, llm: Any, *, site: str = "") -> tuple[L
     if not candidates:
         return None, False, "no_next_phase"
     phase = candidates[0][0]
-    obs.event(
-        "login_runtime_next_phase_detected",
-        logging.INFO,
-        site=site,
-        input_count=len(phase.inputs),
-        input_kinds=[item.kind for item in phase.inputs],
-        llm_used=False,
-    )
     return phase, False, "ok"
 
 

@@ -112,6 +112,7 @@ async def test_custom_site_registration_defers_login_route_to_runtime_detector()
     assert profile is None
     assert llm.calls == 0
 
+
 @pytest.mark.asyncio
 async def test_custom_site_registration_rejects_external_or_get_login_forms():
     external_html = """

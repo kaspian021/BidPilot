@@ -97,7 +97,10 @@ def _is_allowed_recaptcha_resource(url: str, resource_type: str) -> bool:
     except ValueError:
         return False
     prefixes = _RECAPTCHA_EXTERNAL_PATHS.get(host, ())
-    return any(path == prefix or path.startswith(prefix) for prefix in prefixes)
+    return any(
+        path.startswith(prefix) if prefix.endswith("/") else path == prefix
+        for prefix in prefixes
+    )
 
 
 def _bare(host: str) -> str:

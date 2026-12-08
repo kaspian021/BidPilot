@@ -175,7 +175,9 @@ def _phase_candidates(items: list[dict[str, Any]]) -> list[tuple[LoginPhase, str
             continue
         submit_selector = str(submit["s"])
         button_text = _text(submit)
-        method_id, _label, _description = _method_identity([item.kind for item in inputs], button_text)
+        method_id, _label, _description = _method_identity(
+            [item.kind for item in inputs], field_text + " " + button_text
+        )
         phase = LoginPhase(inputs=inputs, submit_selector=submit_selector)
         candidates.append((phase, method_id, field_text, button_text))
 

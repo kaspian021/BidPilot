@@ -1275,7 +1275,7 @@ class LoginSession:
                 "برای جلوگیری از ارسال اشتباه اطلاعات، ورود خودکار این صفحه متوقف شد.",
                 path=self.path,
             )
-
+        return None
 
     async def _success(self) -> LoginOutcome:
         assert self._page is not None

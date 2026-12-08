@@ -361,7 +361,7 @@ def test_unpredicted_next_phase_is_analyzed_when_initial_path_expected_no_more(m
     assert calls == ["s"]
 
 
-def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
+def test_adaptive_login_does_not_claim_a_global_route_learning_lease():
     sent = []
     session = FakeSession([LoginOutcome("need_input", inputs=[ID])])
 
@@ -413,6 +413,8 @@ def test_manual_only_verdict_is_rechecked_under_exclusive_lease():
         await wizard.cancel()
 
     run(go())
-    assert manager.claims == [("ponisha", "777", "recheck_manual_only")]
-    assert manager.session_kwargs["force_learn"] is True
+    assert manager.claims == []
+    assert manager.session_kwargs["catalog_mode"] is True
+    assert manager.session_kwargs["llm"] is None
+    assert manager.session_kwargs["force_learn"] is False
     assert session.closed

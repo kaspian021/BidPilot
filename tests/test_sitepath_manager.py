@@ -201,3 +201,16 @@ def test_failed_learning_has_cooldown(tmp_path):
     asyncio.run(h.bid())
     asyncio.run(h.bid())
     assert h.learn_calls == 1
+
+
+def test_failed_learning_reports_why_instead_of_staying_silent(tmp_path):
+    h = Harness(tmp_path, [], learns=[LearnOutcome(reason="not_found_in_rounds", rounds=6)])
+    out = asyncio.run(h.bid())
+    assert out.payload_debug["learn_failed"] == "not_found_in_rounds after 6 round(s)"
+
+
+def test_missing_llm_is_reported_as_the_reason(tmp_path):
+    h = Harness(tmp_path, [])
+    out = asyncio.run(h.bid(llm=None))
+    assert h.learn_calls == 0
+    assert out.payload_debug["learn_failed"] == "no_llm_configured"

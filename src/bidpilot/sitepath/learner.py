@@ -13,8 +13,9 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
-from ..jsonparse import parse_json_object
+from ..jsonparse import parse_json_object, salvage_truncated_object
 from ..logging_utils import scrub_sensitive
 from ..sources import browser_submit as bs
 from . import executor
@@ -22,8 +23,9 @@ from .schema import Playbook, PlaybookError, Step, check_selector, parse_playboo
 
 log = logging.getLogger(__name__)
 
-MAX_ROUNDS = 5
-_SNAPSHOT_CHARS = 6000
+MAX_ROUNDS = 6
+_SNAPSHOT_CHARS = 8000
+_LLM_TOKENS = 1200
 _SAMPLE = {
     "amount": "1000000",
     "days": "7",
@@ -35,8 +37,10 @@ _SNAPSHOT_JS = """
 () => {
   const vis = (el) => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-  const out = [];
+  const KEY = /پیشنهاد|ارسال|ثبت|مبلغ|قیمت|بودجه|مدت|زمان تحویل|توضیح|bid|propos|offer|submit|send|apply|amount|price|budget|deliver|duration|descr|message|cover/i;
+  const all = [];
   const q = 'a,button,input,textarea,select,iframe,form,[contenteditable],[role=button],[data-href],[data-url]';
+  let order = 0;
   for (const el of document.querySelectorAll(q)) {
     const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && (type === 'hidden' || type === 'password')) continue;
@@ -50,9 +54,23 @@ _SNAPSHOT_JS = """
     const txt = (el.innerText || el.value && tag === 'button' && el.value || '').replace(/\\s+/g, ' ').trim();
     if (txt && tag !== 'form' && tag !== 'textarea') item.x = txt.slice(0, 40);
     if (tag === 'form') item.hidden = !vis(el);
-    out.push(item);
-    if (out.length >= 70) break;
+    const inChrome = !!el.closest('header,nav,footer,[role=navigation],[role=banner],[role=contentinfo]');
+    const inForm = !!el.closest('form');
+    const hay = [item.x, item.placeholder, item.name, item.id, item.c, item.action, item['data-href']].join(' ');
+    let score = 0;
+    if (tag === 'form' || tag === 'textarea' || tag === 'iframe') score += 6;
+    if (inForm && (tag === 'input' || tag === 'select' || tag === 'button')) score += 5;
+    if (KEY.test(hay)) score += 5;
+    if (tag === 'button' || el.getAttribute('role') === 'button') score += 2;
+    if (inChrome) score -= 6;
+    if (tag === 'a' && !KEY.test(hay)) score -= 2;
+    all.push({item, score, order: order++});
   }
+  // keep the most relevant 70, but hand them over in page order so the LLM still reads a coherent page
+  const keep = all.slice().sort((a, b) => b.score - a.score || a.order - b.order).slice(0, 70);
+  keep.sort((a, b) => a.order - b.order);
+  const out = keep.map((k) => k.item);
+  if (all.length > out.length) out.push({t: 'meta', omitted: all.length - out.length});
   return out;
 }
 """
@@ -97,7 +115,8 @@ class LearnOutcome:
 async def _snapshot(page: Any) -> str:
     try:
         items = await page.evaluate(_SNAPSHOT_JS)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[PLAYBOOK][LEARN] snapshot failed error_type=%s", type(exc).__name__)
         items = []
     import json
 
@@ -190,6 +209,13 @@ async def learn_site_path(
             return out
 
 
+def _note(out: LearnOutcome, site: str, round_no: int, level: int, message: str, **fields: Any) -> None:
+    """One line per learning step: visible in the log AND kept on the outcome for diagnosis."""
+    detail = " ".join(f"{k}={str(v)[:300]!r}" for k, v in fields.items())
+    out.log.append(f"round {round_no}: {message} {detail}".strip())
+    log.log(level, "[PLAYBOOK][LEARN] site=%s round=%s %s %s", site, round_no, message, detail)
+
+
 async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, auth_cfg) -> LearnOutcome:
     steps: list[Step] = []
     feedback = ""
@@ -199,24 +225,62 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
         if snippet:
             out.limit = (snippet, daily)
             out.reason = "site_limit"
+            _note(out, site, round_no, logging.INFO, "site says the bid quota is used up", snippet=snippet)
             return out
-        prompt = f"{_INSTRUCTIONS}\n{('Site note: ' + hint) if hint else ''}\n{feedback}\nPage snapshot:\n{await _snapshot(page)}"
+        snap = await _snapshot(page)
+        _note(
+            out,
+            site,
+            round_no,
+            logging.INFO,
+            "snapshot taken",
+            path=urlsplit(page.url).path,
+            chars=len(snap),
+            has_form='"t":"form"' in snap,
+            has_textarea='"t":"textarea"' in snap,
+        )
+        prompt = (
+            f"{_INSTRUCTIONS}\n{('Site note: ' + hint) if hint else ''}\n{feedback}\nPage snapshot:\n{snap}"
+        )
         started = time.monotonic()
         try:
-            resp = await llm.complete(_SYSTEM, prompt, max_tokens=700)
+            resp = await llm.complete(_SYSTEM, prompt, max_tokens=_LLM_TOKENS)
         except Exception as exc:  # noqa: BLE001
             out.reason, out.transient = f"llm_error:{type(exc).__name__}", True
+            _note(
+                out, site, round_no, logging.WARNING, "LLM call failed", error=f"{type(exc).__name__}: {exc}"
+            )
             return out
-        answer = parse_json_object(getattr(resp, "text", "") or "")
-        out.log.append(
-            f"round {round_no}: {(answer or {}).get('action')} ({int((time.monotonic() - started) * 1000)}ms)"
+        raw = getattr(resp, "text", "") or ""
+        answer = parse_json_object(raw)
+        salvaged = False
+        if not answer:
+            # An answer cut off by the token limit still names a finished click/blocked decision.
+            partial = salvage_truncated_object(raw)
+            if partial and str(partial.get("action", "")).lower() in {"click", "blocked"}:
+                answer, salvaged = partial, True
+        ms = int((time.monotonic() - started) * 1000)
+        _note(
+            out,
+            site,
+            round_no,
+            logging.WARNING if (salvaged or not answer) else logging.INFO,
+            "LLM answered",
+            ms=ms,
+            action=(answer or {}).get("action"),
+            salvaged=salvaged,
+            truncated=bool(getattr(resp, "truncated", False)),
+            raw=scrub_sensitive(raw)[:400],
         )
         if not answer:
-            feedback = "Previous answer was not valid JSON. Answer with one JSON object only."
+            feedback = (
+                "Previous answer was not valid JSON (maybe cut off). Answer with ONE short JSON object only."
+            )
             continue
         action = str(answer.get("action", "")).lower()
         if action == "blocked":
             out.blocked, out.reason = True, str(answer.get("reason", "blocked"))[:160]
+            _note(out, site, round_no, logging.WARNING, "page says bidding is blocked", reason=out.reason)
             return out
         try:
             if action == "click":
@@ -228,6 +292,15 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
                 await target.click(timeout=bs._STEP_TIMEOUT_MS)
                 await bs._settle_page(page)
                 steps.append(Step(op="click", selector=selector, note=str(answer.get("why", ""))[:100]))
+                _note(
+                    out,
+                    site,
+                    round_no,
+                    logging.INFO,
+                    "clicked",
+                    selector=selector,
+                    now_at=urlsplit(page.url).path,
+                )
                 feedback = ""
                 continue
             if action == "form":
@@ -237,12 +310,32 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
                     raise ValueError(problem)
                 out.playbook = candidate
                 out.reason = "learned"
+                _note(
+                    out,
+                    site,
+                    round_no,
+                    logging.INFO,
+                    "form verified",
+                    fields=sorted(candidate.fields),
+                    submit=candidate.submit_selector,
+                    steps=len(steps),
+                )
                 return out
             raise ValueError(f"unknown action {action!r}")
         except (PlaybookError, ValueError) as exc:
             feedback = f"Your previous answer was rejected: {str(exc)[:200]}. Fix it using only the snapshot."
+            _note(out, site, round_no, logging.WARNING, "answer rejected", action=action, why=str(exc))
         except Exception as exc:  # noqa: BLE001 - click timeout etc.
             feedback = f"The action failed in the browser ({type(exc).__name__}). Choose another element."
+            _note(
+                out,
+                site,
+                round_no,
+                logging.WARNING,
+                "browser action failed",
+                action=action,
+                error=type(exc).__name__,
+            )
     out.reason = "not_found_in_rounds"
     return out
 

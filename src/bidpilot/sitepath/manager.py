@@ -72,6 +72,8 @@ class SitePathManager:
         self._learner = learner
         self._locks: dict[str, asyncio.Lock] = {}
         self._cooldown: dict[str, float] = {}
+        #: why the last learning attempt for a site produced no path (shown in diagnostics)
+        self.last_learn_reason: dict[str, str] = {}
 
     # lazily imported so tests without playwright can still inject fakes
     def _run(self) -> Runner:
@@ -169,6 +171,9 @@ class SitePathManager:
                     site, llm_factory, learn_kwargs, origin="learned", hint="", owner_id=owner
                 )
                 if candidate is None:
+                    reason = self.last_learn_reason.get(site)
+                    if reason:
+                        result.payload_debug = {**(result.payload_debug or {}), "learn_failed": reason}
                     return result
                 return await self._try_candidate(
                     site, candidate, run_kwargs, expected_active=None, owner_id=owner
@@ -288,10 +293,19 @@ class SitePathManager:
         current = self.store.active(site)
         if origin == "learned" and current is not None:
             return None
-        if time.monotonic() < self._cooldown.get(site, 0.0):
+        remaining = self._cooldown.get(site, 0.0) - time.monotonic()
+        if remaining > 0:
+            self.last_learn_reason[site] = (
+                f"cooldown ({int(remaining)}s left after: {self.last_learn_reason.get(site, 'a failed attempt')})"
+            )
+            log.info("[PLAYBOOK] learning skipped site=%s reason=%s", site, self.last_learn_reason[site])
             return None
         llm = llm_factory()
         if llm is None:
+            self.last_learn_reason[site] = "no_llm_configured"
+            log.warning(
+                "[PLAYBOOK] learning skipped site=%s reason=no LLM key/model available for the user", site
+            )
             return None
         if origin == "relearned":
             self.store.mark_relearn(site)
@@ -299,7 +313,10 @@ class SitePathManager:
         try:
             outcome = await self._learn()(site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs)
         except Exception as exc:  # noqa: BLE001 - learning must never break a bid
-            log.warning("[PLAYBOOK] learn crashed site=%s error_type=%s", site, type(exc).__name__)
+            log.warning(
+                "[PLAYBOOK] learn crashed site=%s error_type=%s", site, type(exc).__name__, exc_info=True
+            )
+            self.last_learn_reason[site] = f"crashed:{type(exc).__name__}"
             self._cooldown[site] = time.monotonic() + _LEARN_COOLDOWN_TRANSIENT
             return None
         obs.event(
@@ -312,6 +329,16 @@ class SitePathManager:
             ms=int((time.monotonic() - started) * 1000),
         )
         if outcome.playbook is None:
+            self.last_learn_reason[site] = f"{outcome.reason or 'unknown'} after {outcome.rounds} round(s)"
+            log.warning(
+                "[PLAYBOOK] learning FAILED site=%s reason=%s rounds=%s transient=%s blocked=%s steps=%s",
+                site,
+                outcome.reason,
+                outcome.rounds,
+                outcome.transient,
+                outcome.blocked,
+                " || ".join(outcome.log)[-900:],
+            )
             wait = _LEARN_COOLDOWN_TRANSIENT if (outcome.transient or outcome.limit) else _LEARN_COOLDOWN
             self._cooldown[site] = time.monotonic() + wait
             return None

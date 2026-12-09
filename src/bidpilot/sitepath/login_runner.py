@@ -162,11 +162,88 @@ def _is_auth_cookie(cookie: dict[str, Any], host: str) -> bool:
 
 
 _DIGITS = re.compile(r"^[\d۰-۹٠-٩+\s\-]+$")
+_DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_INVISIBLE_CHARS = dict.fromkeys(map(ord, "​‌‍‎‏‪‫‬⁠﻿"))
+
+
+def normalize_login_value(kind: str, value: str) -> str:
+    """Make a typed identifier/OTP match what the site's own form expects.
+
+    Users type Persian/Arabic digits, spaces, dashes or zero-width characters
+    (common when copying an SMS code). Sites compare plain ASCII, so a mistyped
+    *format* would otherwise look like a wrong phone number or code. Passwords
+    and any non-numeric value are returned untouched.
+    """
+    text = str(value)
+    if kind not in {"identifier", "otp"}:
+        return text
+    cleaned = text.translate(_INVISIBLE_CHARS).strip()
+    if not cleaned or not _DIGITS.fullmatch(cleaned):
+        return text  # an e-mail / username / mixed value: never rewrite it
+    return re.sub(r"[\s\-]+", "", cleaned.translate(_DIGIT_TRANSLATION))
+
+
+def value_shape(value: str) -> dict[str, Any]:
+    """Describe a typed value for diagnostics without ever exposing its content."""
+    text = str(value)
+    return {
+        "length": len(text),
+        "digits_only": text.isdigit(),
+        "has_plus": text.startswith("+"),
+    }
+
+
+# Visible, human-readable validation messages a site shows next to a rejected field.
+_VALIDATION_SCRIPT = """
+() => {
+  const visible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0
+      && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const found = [];
+  const add = (el) => {
+    if (!el || !visible(el)) return;
+    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (text && text.length <= 200 && !found.includes(text)) found.push(text);
+  };
+  document.querySelectorAll('[role="alert"],[aria-live="assertive"],[aria-live="polite"]').forEach(add);
+  document.querySelectorAll('[aria-invalid="true"]').forEach((input) => {
+    String(input.getAttribute('aria-describedby') || '').split(/\\s+/).filter(Boolean)
+      .forEach((id) => add(document.getElementById(id)));
+    add(input.parentElement && input.parentElement.querySelector(
+      '[class*="error" i],[class*="invalid" i],[class*="helper" i],[class*="hint" i]'));
+  });
+  document.querySelectorAll(
+    'form [class*="error" i],form [class*="invalid" i],form [class*="helper" i]'
+  ).forEach(add);
+  return found.slice(0, 4);
+}
+"""
+
+
+def _input_shape_hint(shapes: dict[str, dict[str, Any]]) -> str:
+    """A format hint for the most common mistake: an Iranian mobile typed without its leading zero."""
+    identifier = shapes.get("identifier") or {}
+    if identifier.get("digits_only") and identifier.get("length") == 10:
+        return "شمارهٔ واردشده ۱۰ رقم است؛ شمارهٔ موبایل معمولاً ۱۱ رقم و با 09 شروع می‌شود (صفر اولش را فراموش نکن)."
+    if identifier.get("digits_only") and identifier.get("length") not in (None, 0):
+        return f"مقدار واردشده {identifier['length']} رقم است؛ قالب موردنظر سایت را بررسی کن."
+    return ""
+
+
+def sanitize_validation_text(text: str) -> str:
+    """Keep a site's validation text useful but never echo digits the user typed."""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    cleaned = re.sub(r"\d{6,}", "•••", cleaned.translate(_DIGIT_TRANSLATION))
+    return scrub_sensitive(cleaned)[:160]
 
 
 @dataclass
 class LoginOutcome:
-    #: need_input | ok | bad_login | captcha | structural | transient | failed
+    #: need_input | ok | bad_login | invalid_input | captcha | structural | transient | failed
     status: str
     message: str = ""
     inputs: list[LoginInput] = field(default_factory=list)
@@ -220,6 +297,7 @@ class LoginSession:
         self._submit_request_count = 0
         self._submit_request_method = ""
         self._submit_request_path = ""
+        self._last_input_shapes: dict[str, dict[str, Any]] = {}
         self._submit_navigation_seen = False
         self._last_next_phase_probe_elapsed = float("-inf")
         self._same_form_after_submit_logged = False
@@ -1264,6 +1342,17 @@ class LoginSession:
                 received=len(values),
             )
             return LoginOutcome("failed", "تعداد مقدارها با فرم ورود نمی‌خواند.")
+        # Persian digits / spaces / zero-width characters must not make a correct
+        # number look wrong to the site. Only the *shape* is ever logged.
+        values = [
+            normalize_login_value(item.kind, value)
+            for item, value in zip(phase.inputs, values, strict=True)
+        ]
+        self._last_input_shapes = {
+            item.kind: value_shape(value)
+            for item, value in zip(phase.inputs, values, strict=True)
+            if item.kind in {"identifier", "otp"}
+        }
         safety_status, safety_error = await self._phase_safety_check(phase)
         if safety_error:
             self._event(
@@ -1581,9 +1670,13 @@ class LoginSession:
             )
             return False
 
-    async def _record_submit_state(self) -> None:
-        """Log submit-control readiness without reading or retaining any input values."""
+    async def _record_submit_state(self) -> dict[str, Any]:
+        """Log submit-control readiness without reading or retaining any input values.
+
+        Returns the recorded state (empty when it could not be read).
+        """
         assert self.path is not None and self._page is not None
+        safe_state: dict[str, Any] = {}
         selector = self.path.phases[self.phase].submit_selector
         script = """
         (selector) => {
@@ -1661,6 +1754,22 @@ class LoginSession:
                 phase=self.phase,
                 **self._exception_fields(exc),
             )
+        return safe_state
+
+    async def _visible_validation_messages(self) -> list[str]:
+        """The site's own visible validation text (sanitised); never raises."""
+        if self._page is None:
+            return []
+        try:
+            raw = await self._page.evaluate(_VALIDATION_SCRIPT)
+        except Exception:  # noqa: BLE001 - diagnostics must never interrupt login
+            return []
+        messages: list[str] = []
+        for item in raw if isinstance(raw, list) else []:
+            text = sanitize_validation_text(str(item))
+            if text and text not in messages:
+                messages.append(text)
+        return messages[:3]
 
     async def _after_submit(self) -> LoginOutcome:
         assert self.path is not None and self._page is not None
@@ -1751,7 +1860,31 @@ class LoginSession:
             nxt = await self._next_screen(elapsed)
             if nxt is not None:
                 return nxt
-        await self._record_submit_state()
+        submit_state = await self._record_submit_state()
+        if not self._submit_request_count and (
+            submit_state.get("submit_disabled") or submit_state.get("submit_aria_disabled")
+        ):
+            # The site itself refused to enable the button: its own front-end
+            # validation rejected what was typed, so nothing was ever sent.
+            messages = await self._visible_validation_messages()
+            shapes = dict(getattr(self, "_last_input_shapes", {}) or {})
+            self._event(
+                "login_submit_blocked_by_form_validation",
+                logging.WARNING,
+                site=self.site,
+                phase=self.phase,
+                reason_code="submit_disabled_by_form_validation",
+                site_validation_messages=messages,
+                input_shapes=shapes,
+                required_invalid_count=submit_state.get("required_invalid_count"),
+                final_path=self._url_location(str(getattr(page, "url", "") or ""))[1],
+            )
+            return LoginOutcome(
+                "invalid_input",
+                " | ".join(messages),
+                path=self.path,
+                user_note=_input_shape_hint(shapes),
+            )
         reason_code = (
             "first_party_submit_request_no_auth_transition"
             if self._submit_request_count
@@ -1972,12 +2105,26 @@ class LoginSession:
                 "این نوع ورود فعلاً از مسیر HTTP ربات قابل استفاده نیست.",
                 path=self.path,
             )
+        selected_ids = {id(cookie) for cookie in eligible}
         self._event(
             "login_session_cookies_captured",
             logging.INFO,
             site=self.site,
             cookie_count=len(jar),
             cookie_names=sorted(jar_by_name)[:30],
+            # Names only (never values): shows whether the site also set a cookie
+            # (e.g. a refresh token) that the HTTP adapter will not have.
+            skipped_first_party_cookie_names=sorted(
+                {
+                    str(cookie.get("name"))
+                    for cookie in cookies
+                    if id(cookie) not in selected_ids
+                    and _cookie_matches(str(cookie.get("domain") or ""), host)
+                }
+            )[:30],
+            http_only_selected=sorted(
+                {str(cookie["name"]) for cookie in eligible if cookie.get("httpOnly")}
+            )[:30],
             selection="same_site_cookie_jar",
         )
         if self.path.methods and self.path.active_method_id:

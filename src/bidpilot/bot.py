@@ -4704,6 +4704,13 @@ class BotService:
         if result.status == "paused":
             # The wizard already sent the short user-facing paused notice.
             return
+        if result.status != "ok" and result.reason == "invalid_input":
+            await self.send(
+                chat_id,
+                "❌ سایت چند بار مقدار واردشده را نامعتبر دانست (دکمهٔ ورود فعال نشد) و چیزی ارسال نشد. "
+                "قالب شماره/شناسه را بررسی کن (مثلاً شمارهٔ موبایل ۱۱ رقمی با 09 شروع می‌شود) و دوباره /market را اجرا کن.",
+            )
+            return
         if result.status != "ok" and result.reason == "bad_login":
             if not getattr(wizard.session, "catalog_mode", False):
                 try:
@@ -4889,13 +4896,20 @@ class BotService:
         await self.send(chat_id, f"🔐 حالا ورود به «{escape(site_label(site_name))}» را بررسی می‌کنم…")
         try:
             check = await check_site(
-                self.store, config_path=self.config_path, chat_id=chat_id, site=site_name
+                self.store,
+                config_path=self.config_path,
+                chat_id=chat_id,
+                site=site_name,
+                # the wizard's own browser has just seen this login succeed
+                browser_proven=login_wizard is not None,
             )
         except Exception as exc:  # noqa: BLE001
             log.warning(
-                "site session verification failed site=%s error_type=%s",
+                "site session verification failed site=%s error_type=%s error=%s",
                 site_name,
                 type(exc).__name__,
+                str(exc)[:200],
+                exc_info=True,
             )
             self._release_unverified_login_method(
                 login_wizard, site_name, chat_id, reason="site_session_verification_error"
@@ -4906,6 +4920,15 @@ class BotService:
             )
             return False
         await self.send(chat_id, check.message())
+        log.log(
+            logging.INFO if check.ok else logging.WARNING,
+            "post-login verification site=%s ok=%s session_ok=%s reason_code=%s method=%s",
+            site_name,
+            check.ok,
+            check.session_ok,
+            check.reason_code or "ok",
+            check.method,
+        )
         if not check.ok:
             self._release_unverified_login_method(
                 login_wizard, site_name, chat_id, reason="site_session_test_failed"

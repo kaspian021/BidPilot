@@ -126,6 +126,40 @@ class _PlaybookLLMChain:
         raise RuntimeError("no playbook LLM provider is configured")
 
 
+def _record_verify(source: Any, ok: bool, reason_code: str, **fields: object) -> None:
+    """Log and remember exactly why a session check passed or failed (no secrets).
+
+    A module-level function on purpose: diagnostics must work for any source-like
+    object and can never change the verification result.
+    """
+    report: dict[str, object] = {"ok": ok, "reason_code": reason_code, **fields}
+    try:
+        source.last_verify_report = report
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import logging as _logging
+
+        from .. import obs
+
+        obs.event(
+            "site_session_verify",
+            _logging.INFO if ok else _logging.WARNING,
+            site=getattr(source, "name", ""),
+            **report,
+        )
+    except Exception:  # noqa: BLE001 - diagnostics must never change the result
+        log.debug("session verify event not recorded")
+
+
+def _cookie_names(client: Any) -> list[str]:
+    """Names (never values) of the cookies a client will send."""
+    try:
+        return sorted({str(cookie.name) for cookie in client.cookies.jar})[:30]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 class HtmlMarketSource(Source):
     """Fetch projects and post bids on any HTML marketplace."""
 
@@ -182,6 +216,10 @@ class HtmlMarketSource(Source):
         self._detail_html_cache: dict[str, tuple[float, str]] = {}
         #: set only when verify_session() saw the site's own logged-in markers
         self._session_proven = False
+        #: set by check_site() only right after the browser itself proved the login
+        self.allow_differential_proof = False
+        #: machine-readable result of the last verify_session() (never holds values)
+        self.last_verify_report: dict[str, object] = {}
         legacy = secrets.model_dump() if hasattr(secrets, "model_dump") else {}
         try:
             from ..per_user import current_chat_id
@@ -400,6 +438,34 @@ class HtmlMarketSource(Source):
             )
         return ok
 
+    async def _anonymous_rejected(self, path: str) -> tuple[bool, dict[str, object]]:
+        """Would the same page turn a visitor *without* our cookie away (login redirect / 401 / 403)?"""
+        try:
+            # Public headers only: self.headers() also carries the user's credential
+            # headers, which would defeat the comparison and leak the session.
+            public_headers = {
+                "User-Agent": self.config.runtime.user_agent,
+                "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.5",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            }
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=public_headers,
+                timeout=self.config.runtime.request_timeout_seconds,
+                follow_redirects=True,
+            ) as anonymous:
+                response = await anonymous.get(path)
+        except Exception as exc:  # noqa: BLE001
+            return False, {"anonymous_probe_error": type(exc).__name__}
+        final_path = urlsplit(str(response.url)).path.casefold()
+        rejected = response.status_code in (401, 403) or bool(
+            re.search(r"/(?:login|signin|sign-in)(?:/|$)", final_path)
+        )
+        return rejected, {
+            "anonymous_status": response.status_code,
+            "anonymous_final_path": final_path,
+        }
+
     async def verify_session(self) -> tuple[bool, str]:
         """Check the stored account by opening a page only a logged-in user sees.
 
@@ -409,19 +475,23 @@ class HtmlMarketSource(Source):
         """
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
+            _record_verify(self, True, "auth_not_required")
             return True, "این سایت ورود لازم ندارد."
         if not self.credentials.ready:
+            _record_verify(self, False, "no_stored_session")
             return False, f"نشست «{self.name}» ثبت نشده است — /market را برای همین سایت بزن."
         # This is the operation that proves a new user's credentials. It must
         # require the shared site route, but cannot require verified_ready yet:
         # that flag is written only after this check returns success.
         route_ok, route_message = self._login_route_gate()
         if not route_ok:
+            _record_verify(self, False, "login_route_gate_blocked", gate_message=route_message[:200])
             return False, route_message
 
         if auth.get("mode") == "credentials":
             ok, detail = await self.login()
             if not ok:
+                _record_verify(self, False, "credentials_login_failed")
                 return False, detail or "لاگین با نام کاربری/رمز ناموفق بود (کپچا یا رمز اشتباه)."
 
         html = ""
@@ -430,14 +500,22 @@ class HtmlMarketSource(Source):
         if candidates[0] != "/":
             candidates.append("/")  # a guessed dashboard path must not be fatal
         client = await self.client()
+        sent_cookie_names = _cookie_names(client)
+        attempts: list[str] = []
+        last_status = 0
+        last_final_path = ""
+        checked_path = candidates[0]
         for path in dict.fromkeys(candidates):
             try:
                 response = await client.get(path)
             except Exception as exc:
                 errors.append(f"{path}: {type(exc).__name__}")
+                attempts.append(f"{path} -> {type(exc).__name__}")
                 continue
 
             final_path = urlsplit(str(response.url)).path.casefold()
+            last_status, last_final_path, checked_path = response.status_code, final_path, str(path)
+            attempts.append(f"{path} -> {response.status_code} {final_path}")
             log.debug(
                 "[AUTH][VERIFY-RESPONSE] source=%s requested_path=%s status=%s final_path=%s html_chars=%s",
                 self.name,
@@ -449,6 +527,15 @@ class HtmlMarketSource(Source):
             if response.status_code in (401, 403) or re.search(
                 r"/(?:login|signin|sign-in)(?:/|$)", final_path
             ):
+                _record_verify(self, 
+                    False,
+                    "redirected_to_login_or_denied",
+                    check_path=str(path),
+                    status=response.status_code,
+                    final_path=final_path,
+                    redirect_hops=len(response.history),
+                    cookie_names_sent=sent_cookie_names,
+                )
                 return (
                     False,
                     f"سایت «{self.name}» به صفحهٔ ورود هدایت کرد یا دسترسی را رد کرد؛ "
@@ -460,6 +547,12 @@ class HtmlMarketSource(Source):
             html = response.text
             break
         if not html:
+            _record_verify(self, 
+                False,
+                "check_page_unreachable",
+                attempts=attempts[:3],
+                cookie_names_sent=sent_cookie_names,
+            )
             return False, "صفحه‌ی بررسی باز نشد: " + "؛ ".join(errors[:2])
 
         marker_soup = BeautifulSoup(html or "", "lxml")
@@ -483,20 +576,47 @@ class HtmlMarketSource(Source):
 
         # A login-page marker takes precedence when a response contains both
         # (for example, a public page with cached or hidden account-menu markup).
+        evidence: dict[str, object] = {
+            "check_path": checked_path,
+            "status": last_status,
+            "final_path": last_final_path,
+            "html_chars": len(html),
+            "visible_text_chars": len(lowered),
+            "logged_in_markers_configured": len(logged_in),
+            "login_markers_configured": len(login_only),
+            "next_js_shell": "__next_data__" in html.casefold() or 'id="__next"' in html.casefold(),
+            "cookie_names_sent": sent_cookie_names,
+        }
         if has_login_marker:
+            _record_verify(self, False, "login_page_marker_present", **evidence)
             return False, "سایت صفحه‌ی ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن."
         if has_logged_in_marker:
             # Only an explicit logged-in marker proves the session, so only then may
             # rotated cookies be written back (see _persist_refreshed_session).
             self._session_proven = True
+            _record_verify(self, True, "logged_in_marker_present", **evidence)
             return True, "وارد حساب کاربری شدیم ✅"
         if _looks_like_login_page(html, auth):
+            _record_verify(self, False, "login_form_detected", **evidence)
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
+        if getattr(self, "allow_differential_proof", False) and last_status < 400:
+            # The browser just proved this very login. A page that opens with the
+            # cookie but turns an anonymous visitor away shows the HTTP adapter can
+            # use the session even when the server-rendered HTML has no text markers
+            # (typical for client-rendered sites).
+            rejected, probe = await self._anonymous_rejected(checked_path)
+            evidence.update(probe)
+            if rejected:
+                _record_verify(self, True, "accepted_by_anonymous_comparison", **evidence)
+                return True, "نشست پذیرفته شد: صفحه با کوکی باز می‌شود ولی بدون آن به صفحهٔ ورود می‌رود ✅"
+            evidence["anonymous_comparison"] = "inconclusive"
         if auth.get("require_auth_markers"):
+            _record_verify(self, False, "no_logged_in_marker_found", **evidence)
             return (
                 False,
                 "صفحه باز شد، اما نشانه‌ی مشخص ورود به حساب پیدا نشد؛ برای جلوگیری از ارسال اشتباه، کوکی را در «/market» دوباره ثبت و سپس «/test» را اجرا کن.",
             )
+        _record_verify(self, True, "inconclusive_accepted", **evidence)
         return True, "صفحه باز شد و نشانه‌ی «ورود لازم است» نداشت (وضعیت قطعی نیست)."
 
     # -------------------------------------------------------------- health

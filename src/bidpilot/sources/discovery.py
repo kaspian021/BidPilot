@@ -40,7 +40,7 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from ..config import Profile
-from ..jsonparse import parse_json_object
+from ..jsonparse import parse_json_object, salvage_truncated_object
 from ..models import Project
 from ..text import clean_text, truncate
 from . import html_parser as parser
@@ -817,15 +817,30 @@ class DiscoveryAgent:
         answer = await self._complete_json(AGENT_SYSTEM, prompt, max_tokens=STEP_MAX_TOKENS)
         raw_answer = getattr(answer, "text", answer)
         data = parse_json_object(raw_answer)
-        log.info(
-            "[AI-DISCOVERY][MODEL-OUTPUT] source=%s url=%s raw_output=%r parsed_json=%r",
+        salvaged = False
+        if not data:
+            # the model ran out of tokens inside a long "why": the action it already
+            # finished is still a valid decision (see salvage_truncated_object)
+            data = salvage_truncated_object(raw_answer)
+            salvaged = bool(data)
+        log.log(
+            logging.WARNING if salvaged else logging.INFO,
+            "[AI-DISCOVERY][MODEL-OUTPUT] source=%s url=%s finish=%s salvaged_truncated=%s "
+            "raw_output=%r parsed_json=%r",
             self.source_name,
             page.url,
+            getattr(answer, "finish_reason", "") or "",
+            salvaged,
             raw_answer,
             data,
         )
         if not data:
-            raise DiscoveryError("مدل JSON معتبر برنگرداند.")
+            truncated = bool(getattr(answer, "truncated", False))
+            raise DiscoveryError(
+                "خروجی مدل قبل از کامل شدن JSON بریده شد (finish=length)."
+                if truncated
+                else "مدل JSON معتبر برنگرداند."
+            )
         return data
 
     async def _read_project(self, url: str, *, html: str | None = None) -> Project | None:

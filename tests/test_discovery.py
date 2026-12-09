@@ -651,3 +651,32 @@ async def test_ai_discovery_logs_visited_pages_decisions_and_extracted_project(c
     assert "[AI-EXTRACT][NORMALIZED]" in caplog.text
     assert "بودجه: ۲۰ تا ۴۰ میلیون تومان" in caplog.text
     assert "https://ponisha.ir/project/501/flutter-shop" in caplog.text
+
+
+async def test_a_decision_cut_off_inside_why_is_still_used(fetch):
+    """finish=length inside the free-text field must not discard an already finished action."""
+
+    class Truncated(ScriptedLLM):
+        async def complete(self, system, user, *, max_tokens=None, response_format=None):
+            if "استخراج‌کننده" in system:
+                path = re.search(r"# متن صفحه‌ی پروژه \((.*?)\)", user).group(1)
+                from urllib.parse import urlparse
+
+                data = DETAILS.get(urlparse(path).path, {"is_project": False})
+                return _Answer(json.dumps(data, ensure_ascii=False))
+            if "آدرس: https://parscoders.com/project/501" in user:
+                return _Answer(json.dumps({"action": "done", "why": "پروژه را خواندم"}))
+            return _Answer('{"action": "open", "link": 0, "why": "This is the homepage and the user needs')
+
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=fetch,
+        llm=Truncated(),
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    assert [p.external_id for p in result.projects] == ["501"]

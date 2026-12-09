@@ -384,6 +384,63 @@ def save_verified_site_credentials(
     store.update(updates)
 
 
+def _cookie_value_is_safe(value: str) -> bool:
+    return bool(value) and not any(char in value for char in (";", "\r", "\n"))
+
+
+def merge_refreshed_session_cookies(
+    store: SettingsStore,
+    site: str,
+    refreshed: Mapping[str, str],
+    *,
+    chat_id: str | int | None = None,
+) -> bool:
+    """Keep a verified session alive by saving cookie values the site rotated.
+
+    Sites commonly re-issue the session cookie (sliding expiry, token rotation).
+    Without writing the new value back, the stored copy goes stale and the user
+    would have to reconnect.  Only the user's *own* verified cookie session is
+    touched, and only cookies that are already part of it are updated: new,
+    unrelated cookies (analytics, consent, CSRF) are never added, and nothing
+    but the cookie value changes — no username or password is ever involved.
+
+    Returns True when the stored (encrypted) cookie changed.
+    """
+    prefixes = _verified_prefixes(store, site, chat_id)
+    if not prefixes:
+        return False
+    prefix = prefixes[0]
+    if not store.get(f"{prefix}.verified"):
+        return False
+    method = _clean(store.get(f"{prefix}.method")) or "cookie"
+    stored_header = _clean(store.get(f"{prefix}.cookie"))
+    if method != "cookie" or not stored_header:
+        return False
+    cookie_name = _clean(store.get(f"{prefix}.cookie_name")) or DEFAULT_COOKIE_NAME
+    current = parse_cookie_header(stored_header, cookie_name)
+    if not current:
+        return False
+
+    updated = dict(current)
+    for name, value in refreshed.items():
+        name = str(name)
+        value = str(value)
+        if name in updated and value != updated[name] and _cookie_value_is_safe(value):
+            updated[name] = value
+    if updated == current:
+        return False
+
+    from datetime import datetime, timezone
+
+    store.update(
+        {
+            f"{prefix}.cookie": "; ".join(f"{key}={val}" for key, val in updated.items()),
+            f"{prefix}.session_refreshed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    )
+    return True
+
+
 __all__ = [
     "DEFAULT_COOKIE_NAME",
     "METHODS",
@@ -393,6 +450,7 @@ __all__ = [
     "invalidate_credentials_verification",
     "is_owner_chat",
     "mark_credentials_verified",
+    "merge_refreshed_session_cookies",
     "parse_cookie_header",
     "save_site_credentials",
     "save_verified_site_credentials",

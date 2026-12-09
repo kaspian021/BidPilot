@@ -383,9 +383,12 @@ class LoginSession:
                 if urlsplit(raw_url).path.rstrip("/") == "/notification/get-notification-data":
                     return
                 host, path = self._url_location(raw_url)
+                first_party = bool(raw_url) and same_site(raw_url, self.base_url)
                 self._event(
                     "login_browser_console",
-                    logging.WARNING if kind == "error" else logging.INFO,
+                    # a blocked analytics/chat/captcha script is expected noise: only
+                    # the site's own errors may hide a real problem
+                    logging.WARNING if (kind == "error" and first_party) else logging.INFO,
                     site=self.site,
                     console_type=kind,
                     host=host,
@@ -473,9 +476,11 @@ class LoginSession:
                 request_started = self._request_started_monotonic.pop(id(request), None)
                 failure_text = str(getattr(request, "failure", "") or "")
                 failure_match = re.search(r"(?:net::|NS_ERROR_)[A-Z0-9_]+", failure_text)
+                failure_code = failure_match.group(0) if failure_match else "unclassified"
+                expected_failure = (not is_same_site) or failure_code == "net::ERR_ABORTED"
                 self._event(
                     "login_browser_request_failed",
-                    logging.WARNING,
+                    logging.INFO if expected_failure else logging.WARNING,
                     host=host,
                     path=path,
                     method=str(getattr(request, "method", "") or ""),
@@ -483,7 +488,8 @@ class LoginSession:
                     same_site=is_same_site,
                     external_auth_candidate=external_auth_candidate,
                     monitor_external_auth=self._monitor_external_auth,
-                    failure_code=failure_match.group(0) if failure_match else "unclassified",
+                    failure_code=failure_code,
+                    expected_failure=expected_failure,
                     request_elapsed_ms=(
                         int((time.monotonic() - request_started) * 1000)
                         if request_started is not None
@@ -1522,9 +1528,18 @@ class LoginSession:
                     or not submit_visible
                 )
             )
+            click_effect_seen = bool(
+                self._submit_request_count > 0 or self._submit_navigation_seen or url_changed
+            )
             self._event(
                 "login_submit_click_interrupted",
-                logging.WARNING if click_may_have_fired else logging.ERROR,
+                (
+                    logging.INFO
+                    if click_effect_seen
+                    else logging.WARNING
+                    if click_may_have_fired
+                    else logging.ERROR
+                ),
                 site=self.site,
                 **self._exception_fields(exc),
                 elapsed_ms=int((time.monotonic() - started) * 1000),

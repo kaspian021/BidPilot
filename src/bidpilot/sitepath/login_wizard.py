@@ -81,6 +81,7 @@ class LoginWizard:
     method_options: list[Any] = field(default_factory=list)
     values: list[str] = field(default_factory=list)
     bad_attempts: int = 0
+    invalid_attempts: int = 0
     method_lease_claimed: bool = False
     finished: bool = False
 
@@ -269,6 +270,7 @@ class LoginWizard:
                     "ok",
                     "cancelled",
                     "bad_login",
+                    "invalid_input",
                     "captcha",
                     "external_auth",
                     "unsafe_form",
@@ -496,6 +498,20 @@ class LoginWizard:
             if self.bad_attempts >= MAX_BAD_ATTEMPTS:
                 return await self._finish(WizardResult("fallback", reason="bad_login"))
             await self.send("❌ سایت اطلاعات ورود را نپذیرفت. اطلاعات را بررسی کن و دوباره بفرست.")
+            self.inputs, self.values = outcome.inputs or self.inputs, []
+            await self._ask_next()
+            return None
+        if outcome.status == "invalid_input":
+            self.invalid_attempts += 1
+            if self.invalid_attempts >= MAX_BAD_ATTEMPTS:
+                return await self._finish(WizardResult("fallback", reason="invalid_input"))
+            lines = ["⚠️ سایت دکمهٔ ورود را فعال نکرد؛ یعنی مقدار واردشده از نظر خود سایت معتبر نیست و چیزی ارسال نشد."]
+            if outcome.message:
+                lines.append(f"پیام خود سایت: «{escape(outcome.message)}»")
+            if outcome.user_note:
+                lines.append(escape(outcome.user_note))
+            lines.append("لطفاً دوباره بفرست.")
+            await self.send("\n".join(lines))
             self.inputs, self.values = outcome.inputs or self.inputs, []
             await self._ask_next()
             return None

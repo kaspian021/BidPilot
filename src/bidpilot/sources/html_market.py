@@ -180,6 +180,8 @@ class HtmlMarketSource(Source):
         #: Cache successful detail HTML across poll cycles to avoid hammering
         #: the same 25 detail pages every two minutes.
         self._detail_html_cache: dict[str, tuple[float, str]] = {}
+        #: set only when verify_session() saw the site's own logged-in markers
+        self._session_proven = False
         legacy = secrets.model_dump() if hasattr(secrets, "model_dump") else {}
         try:
             from ..per_user import current_chat_id
@@ -484,6 +486,9 @@ class HtmlMarketSource(Source):
         if has_login_marker:
             return False, "سایت صفحه‌ی ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن."
         if has_logged_in_marker:
+            # Only an explicit logged-in marker proves the session, so only then may
+            # rotated cookies be written back (see _persist_refreshed_session).
+            self._session_proven = True
             return True, "وارد حساب کاربری شدیم ✅"
         if _looks_like_login_page(html, auth):
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
@@ -1612,7 +1617,42 @@ class HtmlMarketSource(Source):
             except Exception:  # pragma: no cover - closing must never raise
                 pass
         self._llm_clients.clear()
+        self._persist_refreshed_session()
         await super().aclose()
+
+    def _persist_refreshed_session(self) -> None:
+        """Write session cookies the site rotated during this run back to the user's vault.
+
+        Runs only after the session was proven by the site's own logged-in markers,
+        for the user's own verified cookie session, and never raises.
+        """
+        if not getattr(self, "_session_proven", False) or self._client is None:
+            return
+        if getattr(self.credentials, "method", "") != "cookie" or not self.credentials.verified:
+            return
+        try:
+            host = (urlsplit(self.base_url).hostname or "").casefold()
+            if not host:
+                return
+            refreshed: dict[str, str] = {}
+            for cookie in list(self._client.cookies.jar):
+                domain = str(getattr(cookie, "domain", "") or "").casefold().lstrip(".")
+                if not domain or not (host == domain or host.endswith("." + domain)):
+                    continue  # never take another domain's cookie into this account
+                if getattr(cookie, "value", None):
+                    refreshed[str(cookie.name)] = str(cookie.value)
+            if not refreshed:
+                return
+            from ..credentials import merge_refreshed_session_cookies
+            from ..per_user import current_chat_id
+            from ..settings_store import get_store
+
+            if merge_refreshed_session_cookies(
+                get_store(), self.name, refreshed, chat_id=current_chat_id.get()
+            ):
+                log.info("%s: refreshed session cookie saved (encrypted)", self.name)
+        except Exception as exc:  # noqa: BLE001 - closing the client must never raise
+            log.debug("%s: session refresh not saved (%s)", self.name, type(exc).__name__)
 
 
 def _hidden_inputs(html: str) -> dict[str, str]:

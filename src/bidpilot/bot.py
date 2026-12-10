@@ -3704,6 +3704,10 @@ class BotService:
                         if proposals == 0 and rejected:
                             lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]
                             lines += [f"• {count}× {escape(reason)}" for reason, count in rejected.items()]
+                            if any("بودجه" in reason and "اعلام نشده" in reason for reason in rejected):
+                                lines.append(
+                                    "ℹ️ اگر این سایت بودجه را در صفحه نشان نمی‌دهد، در /filters گزینهٔ «بودجه الزامی» را خاموش کن."
+                                )
                             lines.append("/filters — قاعده‌ها را ببین یا موقتاً خاموش کن.")
                             messages.append("\n".join(lines))
                         reason = str(getattr(generator, "last_llm_error", "") or "")
@@ -3819,6 +3823,10 @@ class BotService:
             if proposals == 0 and rejected:
                 lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]
                 lines += [f"• {count}× {escape(reason)}" for reason, count in rejected.items()]
+                if any("بودجه" in reason and "اعلام نشده" in reason for reason in rejected):
+                    lines.append(
+                        "ℹ️ اگر این سایت بودجه را در صفحه نشان نمی‌دهد، در /filters گزینهٔ «بودجه الزامی» را خاموش کن."
+                    )
                 lines.append("/filters — قاعده‌ها را ببین یا موقتاً خاموش کن.")
                 messages.append("\n".join(lines))
             reason = str(getattr(generator, "last_llm_error", "") or "")

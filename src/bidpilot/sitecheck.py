@@ -138,8 +138,14 @@ async def check_site(
 
         if hasattr(source, "allow_differential_proof"):
             source.allow_differential_proof = bool(browser_proven)
-        _check_event("site_check_started", logging.INFO, name, method=creds.method,
-                     browser_proven=bool(browser_proven), fetch_projects=bool(fetch_projects))
+        _check_event(
+            "site_check_started",
+            logging.INFO,
+            name,
+            method=creds.method,
+            browser_proven=bool(browser_proven),
+            fetch_projects=bool(fetch_projects),
+        )
         ok, detail = await source.verify_session()
         session_ok = bool(ok)
         verify_report = dict(getattr(source, "last_verify_report", {}) or {})

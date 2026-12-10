@@ -1351,8 +1351,7 @@ class LoginSession:
         # Persian digits / spaces / zero-width characters must not make a correct
         # number look wrong to the site. Only the *shape* is ever logged.
         values = [
-            normalize_login_value(item.kind, value)
-            for item, value in zip(phase.inputs, values, strict=True)
+            normalize_login_value(item.kind, value) for item, value in zip(phase.inputs, values, strict=True)
         ]
         self._last_input_shapes = {
             item.kind: value_shape(value)
@@ -2137,9 +2136,9 @@ class LoginSession:
                     and _cookie_matches(str(cookie.get("domain") or ""), host)
                 }
             )[:30],
-            http_only_selected=sorted(
-                {str(cookie["name"]) for cookie in eligible if cookie.get("httpOnly")}
-            )[:30],
+            http_only_selected=sorted({str(cookie["name"]) for cookie in eligible if cookie.get("httpOnly")})[
+                :30
+            ],
             selection="same_site_cookie_jar",
         )
         if self.path.methods and self.path.active_method_id:

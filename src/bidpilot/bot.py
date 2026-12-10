@@ -4292,8 +4292,8 @@ class BotService:
 
             site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
             # Replacing a session always invalidates the old live-test mark.
-            for field in ("verified", "verified_at", "verified_method"):
-                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{cred_field}", None)
             await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
             if not await self._post_setup(chat_id, site=site):
                 from .onboarding import site_cookie_questions
@@ -4805,8 +4805,8 @@ class BotService:
                 return
         if result.status == "ok" and result.cookie_header:
             # A freshly issued cookie is unverified until the site's own adapter accepts it.
-            for field in ("verified", "verified_at", "verified_method"):
-                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{cred_field}", None)
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self._maybe_qualify_referral(chat_id)
@@ -4977,8 +4977,8 @@ class BotService:
                 pass
             from .per_user import set_user
 
-            for field in ("verified", "verified_at", "verified_method"):
-                set_user(self.store, chat_id, f"credentials.{site_name}.{field}", None)
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site_name}.{cred_field}", None)
             return False
         try:
             from .credentials import mark_credentials_verified

@@ -590,6 +590,7 @@ def _extract_between_markers(
     end_markers: list[str] | tuple[str, ...] | None = None,
     *,
     max_chars: int = 12_000,
+    min_chars: int = 20,
 ) -> str:
     """Extract a bounded text section using site-specific heading markers."""
     cleaned = clean_text(text or "")
@@ -613,9 +614,33 @@ def _extract_between_markers(
         if pos >= 0:
             end = min(end, pos)
     result = cleaned[start:end].strip(" \t:-–—|")
-    if len(result) < 20:
+    if len(result) < min_chars:
         return ""
     return result[:max_chars]
+
+
+def _split_flattened_tags(text: str) -> list[str]:
+    """Split a flattened chip run (e.g. «مهارت‌های مورد نیاز …») back into tags.
+
+    Visible text loses the elements' boundaries, so the only separator that
+    survives flattening for Ponisha's bilingual chips is the closing
+    parenthesis («توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)»). Plain
+    comma/pipe lists are split first when the site uses them. Skill matching
+    joins everything into one haystack anyway, so an over-long chunk still
+    matches its keywords — the goal here is simply to not lose the section.
+    """
+
+    chunks = [chunk for chunk in re.split(r"\s*[,،|/]\s*", text.strip()) if chunk.strip()]
+    if len(chunks) == 1:
+        chunks = re.split(r"(?<=\))\s+", text.strip())
+    result: list[str] = []
+    for chunk in chunks:
+        value = clean_text(chunk).strip(" .·•-–—:")
+        if 1 < len(value) <= 60 and value not in result:
+            result.append(value)
+        if len(result) >= 12:
+            break
+    return result
 
 
 def _attr(card: Tag | BeautifulSoup, selectors: list[str] | None, attr: str, default: str = "") -> str:
@@ -1103,6 +1128,22 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     skills = _unique_clean_values(
         s.get_text(" ", strip=True) for s in _all(scoped_root, detail.get("skills"))
     )
+    if not skills and scope is not None:
+        # Ponisha renders skill chips with hashed Chakra classes that generic
+        # selectors never match; when the site opts in, recover the tags from
+        # this project's own scoped text between its section markers. Never
+        # run against page-wide text (it would swallow neighbour cards).
+        skills_fallback_cfg = settings.get("skills_fallback") or {}
+        if skills_fallback_cfg.get("start_markers"):
+            skills_section = _extract_between_markers(
+                scoped_text,
+                skills_fallback_cfg.get("start_markers"),
+                skills_fallback_cfg.get("end_markers"),
+                max_chars=600,
+                min_chars=2,
+            )
+            if skills_section:
+                skills = _split_flattened_tags(skills_section)
     category = _text(scoped_root, detail.get("category"))
     employer = _text(scoped_root, detail.get("employer"))
     page_text = clean_text(soup.get_text(" ", strip=True))[:20_000]

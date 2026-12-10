@@ -1678,7 +1678,8 @@ class BotService:
             self._rule_line(
                 bool(cfg.require_budget),
                 "بودجه اجباری",
-                "پروژه‌ای که بودجه‌اش اعلام نشده باشد بررسی نمی‌شود (قیمت حدسی نمی‌دهم).",
+                "در ارسال واقعی، پروژه‌ای که بودجه‌اش اعلام نشده بررسی نمی‌شود (قیمت حدسی نمی‌دهم). "
+                "پیش‌نمایش و حالت آزمایشی با قیمت پیش‌فرض ادامه می‌دهند.",
             ),
             "",
             self._rule_line(
@@ -3656,7 +3657,10 @@ class BotService:
                                         project.external_id,
                                         type(exc).__name__,
                                     )
-                            decision = filter_preview.evaluate(project)
+                            # A preview never submits, so a missing budget must
+                            # not dead-end the safety-proof cycle (Ponisha
+                            # pages often print no budget at all).
+                            decision = filter_preview.evaluate(project, defer_budget=True)
                             if not decision:
                                 key = decision.reason.split("—")[0].strip()[:90]
                                 rejected[key] = rejected.get(key, 0) + 1
@@ -3698,8 +3702,15 @@ class BotService:
                                 "🧪 <b>پیش‌نمایش پیشنهاد</b>\n"
                                 f"<b>{escape(project.title)}</b>\n"
                                 f"💵 {price.amount:,} تومان | {deadline_line} | 🤖 {escape(proposal.generated_by)}\n"
-                                f"🔗 {escape(project.url)}\n\n"
-                                f"<pre>{escape(proposal.text)}</pre>"
+                                f"🔗 {escape(project.url)}\n"
+                                + (
+                                    "\n⚠️ بودجهٔ این پروژه در سایت اعلام نشده؛ قیمت پیش‌فرض پروفایل "
+                                    "استفاده شد. برای ارسال واقعیِ چنین پروژه‌هایی «بودجه الزامی» را "
+                                    "در /filters خاموش کن.\n"
+                                    if not (project.budget and project.budget.is_known)
+                                    else "\n"
+                                )
+                                + f"<pre>{escape(proposal.text)}</pre>"
                             )
                         if proposals == 0 and rejected:
                             lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]
@@ -3792,7 +3803,10 @@ class BotService:
                             project.external_id,
                             type(exc).__name__,
                         )
-                decision = filter_preview.evaluate(project)
+                # A preview never submits, so a missing budget must not
+                # dead-end the safety-proof cycle (Ponisha pages often print
+                # no budget at all).
+                decision = filter_preview.evaluate(project, defer_budget=True)
                 if not decision:
                     key = decision.reason.split("—")[0].strip()[:90]
                     rejected[key] = rejected.get(key, 0) + 1
@@ -3817,8 +3831,15 @@ class BotService:
                     "🧪 <b>پیش‌نمایش پیشنهاد</b>\n"
                     f"<b>{escape(project.title)}</b>\n"
                     f"💵 {price.amount:,} تومان | {deadline_line} | 🤖 {escape(proposal.generated_by)}\n"
-                    f"🔗 {escape(project.url)}\n\n"
-                    f"<pre>{escape(proposal.text)}</pre>"
+                    f"🔗 {escape(project.url)}\n"
+                    + (
+                        "\n⚠️ بودجهٔ این پروژه در سایت اعلام نشده؛ قیمت پیش‌فرض پروفایل "
+                        "استفاده شد. برای ارسال واقعیِ چنین پروژه‌هایی «بودجه الزامی» را "
+                        "در /filters خاموش کن.\n"
+                        if not (project.budget and project.budget.is_known)
+                        else "\n"
+                    )
+                    + f"<pre>{escape(proposal.text)}</pre>"
                 )
             if proposals == 0 and rejected:
                 lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]

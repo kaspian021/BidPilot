@@ -136,6 +136,11 @@ class RunReport:
             lines.append(f"📝 پیشنهاد برای: {shown}" + (f" و {extra} مورد دیگر" if extra > 0 else ""))
         for reason, count in sorted(self.skip_reasons.items(), key=lambda kv: -kv[1])[:limit]:
             lines.append(f"⏭ {count}× {reason}")
+        if any("بودجه" in reason and "اعلام نشده" in reason for reason in self.skip_reasons):
+            lines.append(
+                "💡 این سایت بودجه را در صفحه نشان نمی‌دهد؛ "
+                "در /filters «بودجه الزامی» را خاموش کن تا بررسی شود."
+            )
         if self.errors:
             lines.append(f"⚠️ {len(self.errors)} خطا: {self.errors[0][:120]}")
         if self.ai_pages:
@@ -363,19 +368,26 @@ class BidPipeline:
     ) -> BidPlan | None:
         """Evaluate one filter stage; return a SKIPPED plan when the project is out."""
         active_filter = evaluator or self.project_filter
+        # A dry-run never submits: defer the unknown-budget rule so sites that
+        # never print a budget (Ponisha) can still complete the safety-proof
+        # cycle with the pricing fallback. Live keeps the rule — a guessed
+        # price must never be sent for real.
+        defer_budget = not self.live
         decision = active_filter.evaluate(
             project,
             listing_stage=evaluator is self.pre_enrich_filter,
+            defer_budget=defer_budget,
         )
         log.debug(
             "[PIPELINE][FILTER] source=%s id=%s title=%r allowed=%s reason=%r "
-            "require_budget=%s require_skill_match=%s profile_skills=%r stage=%s",
+            "require_budget=%s defer_budget=%s require_skill_match=%s profile_skills=%r stage=%s",
             project.source,
             project.external_id,
             project.title,
             decision.allowed,
             decision.reason,
             active_filter.config.require_budget,
+            defer_budget,
             active_filter.config.require_skill_match,
             active_filter.skill_keywords,
             "pre_enrich" if evaluator is self.pre_enrich_filter else "final",

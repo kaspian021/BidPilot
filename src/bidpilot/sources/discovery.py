@@ -41,7 +41,7 @@ from bs4 import BeautifulSoup
 
 from ..config import Profile
 from ..jsonparse import parse_json_object, salvage_truncated_object
-from ..models import Project
+from ..models import Budget, Project
 from ..text import clean_text, truncate
 from . import html_parser as parser
 from .listing_budget import detect_currency, listing_budget
@@ -1059,6 +1059,7 @@ class DiscoveryAgent:
             if page_budget is not None and (page_budget.is_known or page_budget.negotiable)
             else description_budget
         )
+        budget: Budget | None
         if verified_budget is not None and (verified_budget.is_known or verified_budget.negotiable):
             # Prefer deterministic extraction from page evidence to the model's claim.
             budget = verified_budget
@@ -1066,13 +1067,18 @@ class DiscoveryAgent:
             budget_source = "page_text" if verified_budget is page_budget else "description_text"
         else:
             candidate = " ".join(budget_text.split()).casefold()
-            if candidate and candidate in evidence_text:
-                budget = parser.parse_budget_text(budget_text)
-                budget_source = "model_value_verified_in_page" if budget else "missing"
-            else:
+            budget = (
+                parser.parse_budget_text(budget_text) if candidate and candidate in evidence_text else None
+            )
+            if budget is not None and not (budget.is_known or budget.negotiable):
+                # The phrase exists on the page but is not a budget — models
+                # sometimes echo a section heading ("محدوده خدمات مورد انتظار").
                 budget = None
+            if budget is None:
                 budget_text = ""
                 budget_source = "missing"
+            else:
+                budget_source = "model_value_verified_in_page"
 
         deadline = clean_text(str(data.get("deadline_text") or ""))[:100]
         deadline_match = _DEADLINE_RE.search(evidence_text)

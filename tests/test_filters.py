@@ -100,6 +100,33 @@ def test_unknown_budget_is_allowed_when_the_rule_is_off():
     assert flt.evaluate(make_project("ساخت اپلیکیشن فلاتر")).allowed
 
 
+def test_defer_budget_relaxes_only_the_unknown_budget_rule():
+    """Preview/dry-run (defer_budget=True) pass no-budget projects; live does not,
+    and every other rule keeps applying in the deferred flow."""
+    flt = filtered()
+    no_budget = make_project("ساخت اپلیکیشن فلاتر")
+
+    assert not flt.evaluate(no_budget).allowed
+    assert "بودجه" in flt.evaluate(no_budget).reason
+    assert flt.evaluate(no_budget, defer_budget=True).allowed
+
+    # deferring the budget rule must not disable skill matching
+    unrelated = make_project("طراحی لوگو فروشگاه", "طراحی لوگو و بنر تبلیغاتی")
+    decision = flt.evaluate(unrelated, defer_budget=True)
+    assert not decision.allowed
+    assert "مهارت" in decision.reason
+
+    # …nor the budget range rules when a budget *is* stated
+    too_small = make_project("ساخت اپلیکیشن فلاتر", budget=Budget(min=10_000, max=20_000))
+    flt_range = ProjectFilter(
+        FiltersConfig(min_budget=100_000),
+        profile_skills=list(PROFILE.stack),
+    )
+    decision = flt_range.evaluate(too_small, defer_budget=True)
+    assert not decision.allowed
+    assert "حداقل" in decision.reason
+
+
 def test_unrelated_projects_are_rejected():
     dec = filtered().evaluate(
         make_project("طراحی لوگو فروشگاه", "طراحی لوگو و بنر تبلیغاتی", budget=Budget(min=500_000))

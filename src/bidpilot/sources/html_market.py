@@ -527,7 +527,8 @@ class HtmlMarketSource(Source):
             if response.status_code in (401, 403) or re.search(
                 r"/(?:login|signin|sign-in)(?:/|$)", final_path
             ):
-                _record_verify(self, 
+                _record_verify(
+                    self,
                     False,
                     "redirected_to_login_or_denied",
                     check_path=str(path),
@@ -547,7 +548,8 @@ class HtmlMarketSource(Source):
             html = response.text
             break
         if not html:
-            _record_verify(self, 
+            _record_verify(
+                self,
                 False,
                 "check_page_unreachable",
                 attempts=attempts[:3],
@@ -682,6 +684,53 @@ class HtmlMarketSource(Source):
             return False
         return True
 
+    def _route_store(self):
+        from pathlib import Path
+
+        from ..sitepath.route_profile import RouteProfileStore
+
+        return RouteProfileStore(Path(getattr(self.config, "data_dir", "data")) / "sitepaths")
+
+    def _remember_route(self, result: Any, known: Any) -> None:
+        """Keep where the projects live and how their budget is printed, for every later run."""
+        try:
+            if not result.list_url:
+                return
+            from ..sitepath.route_profile import RouteProfile, sanitize_list_url
+
+            path, personal = sanitize_list_url(result.list_url)
+            same = known is not None and (
+                known.list_path,
+                known.budget_where,
+                known.currency,
+            ) == (path, result.budget_where, result.currency)
+            if same:
+                return
+            saved = self._route_store().save_candidate(
+                RouteProfile(
+                    site=self.name,
+                    list_path=path,
+                    budget_where=result.budget_where or "detail",
+                    currency=result.currency,
+                    currency_assumed=result.currency_assumed,
+                    personal_params=personal,
+                    owner_id=str(self._playbook_owner_id or ""),
+                )
+            )
+            log.info(
+                "[ROUTE] source=%s learned list_path=%s budget_where=%s currency=%s assumed=%s "
+                "dropped_personal_params=%s saved=%s",
+                self.name,
+                path,
+                result.budget_where,
+                result.currency,
+                result.currency_assumed,
+                personal,
+                saved,
+            )
+        except Exception:  # noqa: BLE001 - remembering a route must never break a scan
+            log.warning("[ROUTE] source=%s could not save the learned route", self.name, exc_info=True)
+
     async def _discover_with_ai(self) -> list[Project]:
         """Let the model read the site (inside this account) and bring back projects."""
         providers = self._discovery_providers()
@@ -712,6 +761,18 @@ class HtmlMarketSource(Source):
             if budget:
                 client.tokens_per_minute = budget
             self._llm_clients.append(client)
+            seeds = [str(p) for p in (cfg.get("seed_paths") or ["/"])]
+            known_route = self._route_store().usable(self.name, self._playbook_owner_id)
+            if known_route is not None:
+                seeds = [known_route.list_path, *[p for p in seeds if p != known_route.list_path]]
+                log.info(
+                    "[ROUTE] source=%s start_from=%s verified=%s budget_where=%s currency=%s",
+                    self.name,
+                    known_route.list_path,
+                    known_route.verified,
+                    known_route.budget_where,
+                    known_route.currency,
+                )
             agent = DiscoveryAgent(
                 source_name=self.name,
                 base_url=self.base_url,
@@ -719,7 +780,7 @@ class HtmlMarketSource(Source):
                 llm=client,
                 profile=self.config.profile,
                 brief=str(cfg.get("brief") or ""),
-                seed_paths=[str(p) for p in (cfg.get("seed_paths") or ["/"])],
+                seed_paths=seeds,
                 max_steps=int(cfg.get("max_steps") or MAX_STEPS),
                 max_detail_pages=int(cfg.get("max_detail_pages") or MAX_DETAIL_PAGES),
                 max_projects=int(cfg.get("max_projects") or MAX_PROJECTS),
@@ -760,6 +821,7 @@ class HtmlMarketSource(Source):
                 )
             if result.projects:
                 self.last_discovery_error = ""
+                self._remember_route(result, known_route)
                 return result.projects
             log.warning(
                 "[DISCOVERY][EMPTY] source=%s provider=%s visited=%r notes=%r "
@@ -1308,7 +1370,7 @@ class HtmlMarketSource(Source):
             "bid_cfg": {**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
             "auth_cfg": self.settings.get("auth") or {},
         }
-        return await get_manager(getattr(self.config, "data_dir", "data")).submit(
+        outcome = await get_manager(getattr(self.config, "data_dir", "data")).submit(
             site=self.name,
             owner_id=self._playbook_owner_id,
             legacy=lambda: self._submit_bid_builtin(project, proposal, amount, delivery_days),
@@ -1324,6 +1386,13 @@ class HtmlMarketSource(Source):
             },
             learn_kwargs=common,
         )
+        if outcome.status is SubmissionStatus.SUBMITTED:
+            try:
+                if self._route_store().mark_verified(self.name, owner_id=self._playbook_owner_id):
+                    log.info("[ROUTE] source=%s verified by a confirmed proposal", self.name)
+            except Exception:  # noqa: BLE001
+                log.warning("[ROUTE] source=%s could not mark the route verified", self.name, exc_info=True)
+        return outcome
 
     async def _submit_bid_builtin(
         self,

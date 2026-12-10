@@ -44,6 +44,7 @@ from ..jsonparse import parse_json_object, salvage_truncated_object
 from ..models import Project
 from ..text import clean_text, truncate
 from . import html_parser as parser
+from .listing_budget import detect_currency, listing_budget
 
 log = logging.getLogger(__name__)
 
@@ -213,6 +214,8 @@ class PageSnapshot:
     text: str
     links: list[PageLink] = field(default_factory=list)
     is_login: bool = False
+    #: visible text of each project card on a list page, keyed by the project's id
+    cards: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -223,6 +226,11 @@ class DiscoveryResult:
     visited: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     used_llm: bool = True
+    #: what this run learned about the site's route (saved as a shared route profile)
+    list_url: str = ""
+    budget_where: str = ""  # listing | detail | none
+    currency: str = "toman"
+    currency_assumed: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +378,43 @@ def _extract_description(html: str, *, max_chars: int = 12_000) -> str:
     return ""
 
 
+def _card_key(url: str) -> str:
+    return _external_id(url, "")
+
+
+def _listing_cards(soup: Any, url: str, base_url: str) -> dict[str, str]:
+    """Text of every project card on a list page, keyed by project id.
+
+    A card is the largest ancestor of a project link that still holds links to ONE project only,
+    so the budget printed next to a title is read for that title and never for its neighbour.
+    """
+
+    def item_keys(node: Any) -> set[str]:
+        keys: set[str] = set()
+        for anchor in node.find_all("a", href=True):
+            absolute = urljoin(url, str(anchor.get("href") or "")).split("#")[0]
+            if _same_host(absolute, base_url) and _looks_like_item(absolute):
+                keys.add(_card_key(absolute))
+        return keys
+
+    cards: dict[str, str] = {}
+    for anchor in soup.find_all("a", href=True):
+        absolute = urljoin(url, str(anchor.get("href") or "")).split("#")[0]
+        if not (_same_host(absolute, base_url) and _looks_like_item(absolute)):
+            continue
+        key = _card_key(absolute)
+        node = anchor
+        for _ in range(8):
+            parent = node.parent
+            if parent is None or parent.name in {"body", "html", "[document]"} or len(item_keys(parent)) > 1:
+                break
+            node = parent
+        text = clean_text(node.get_text(" ", strip=True))
+        if len(text) <= 1_500 and len(text) > len(cards.get(key, "")):
+            cards[key] = text
+    return cards
+
+
 def digest_html(
     html: str,
     url: str,
@@ -428,6 +473,8 @@ def digest_html(
         links.append(PageLink(index=len(links), url=absolute, label=label or "بدون عنوان"))
         if len(links) >= max_links:
             break
+
+    cards = _listing_cards(soup, url, base_url)
 
     # Keep menu links above, but remove repetitive/hidden UI from the text sent to the model.
     for tag in soup(
@@ -489,7 +536,9 @@ def digest_html(
 
     if not text:
         text = clean_text(body.get_text(" ", strip=True))[:max_text]
-    return PageSnapshot(url=url, title=title, text=text[:max_text], links=links, is_login=is_login)
+    return PageSnapshot(
+        url=url, title=title, text=text[:max_text], links=links, is_login=is_login, cards=cards
+    )
 
 
 def render_links(links: list[PageLink], *, limit: int = 30) -> str:
@@ -560,12 +609,17 @@ class DiscoveryAgent:
         self.page_delay = max(0.0, page_delay)
         self._detail_pages = 0
         self._login_seen = False
+        self._cards: dict[str, str] = {}
+        self._listing_url = ""
+        self._currency, self._currency_assumed = "toman", True
+        self._budget_from_listing = 0
 
     # ------------------------------------------------------------------ public
     async def discover(self) -> DiscoveryResult:
         result = DiscoveryResult()
         self._detail_pages = 0
         self._login_seen = False
+        self._cards, self._listing_url, self._budget_from_listing = {}, "", 0
         queue: deque[str] = deque(self._seeds())
         visited: set[str] = set()
         history: list[str] = []
@@ -632,6 +686,18 @@ class DiscoveryAgent:
             )
             if page.is_login:
                 raise DiscoveryError("سایت فرم ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن.")
+            if page.cards:
+                self._cards.update(page.cards)
+                self._currency, self._currency_assumed = detect_currency(page.text)
+                log.info(
+                    "[AI-DISCOVERY][LIST-CARDS] source=%s url=%s cards=%s currency=%s assumed=%s sample=%r",
+                    self.source_name,
+                    url,
+                    len(page.cards),
+                    self._currency,
+                    self._currency_assumed,
+                    next(iter(page.cards.values()), "")[:160],
+                )
 
             if (
                 self._project_page_like(url, page)
@@ -642,6 +708,7 @@ class DiscoveryAgent:
                 project = await self._read_project(url, html=html)
                 result.llm_calls += 1
                 if project is not None and project.uid not in collected:
+                    self._apply_listing_budget(project)
                     collected[project.uid] = project
                     history.append(f"پروژه خوانده شد: {truncate(project.title, 60)}")
                 continue
@@ -690,6 +757,8 @@ class DiscoveryAgent:
                 if indexes is None and decision.get("link") is not None:
                     indexes = [decision.get("link")]
                 chosen = _pick_many(page.links, indexes)
+                if chosen and page.cards:
+                    self._listing_url = url
                 if not chosen:
                     result.notes.append("مدل پروژه‌ای برای باز کردن انتخاب نکرد.")
                     continue
@@ -703,6 +772,7 @@ class DiscoveryAgent:
                     project = await self._read_project(link.url)
                     result.llm_calls += 1
                     if project is not None and project.uid not in collected:
+                        self._apply_listing_budget(project)
                         collected[project.uid] = project
                         history.append(f"پروژه خوانده شد: {truncate(project.title, 60)}")
                 if self.page_delay:
@@ -713,6 +783,14 @@ class DiscoveryAgent:
 
         result.pages_read += self._detail_pages
         result.projects = list(collected.values())
+        result.list_url = self._listing_url
+        result.currency, result.currency_assumed = self._currency, self._currency_assumed
+        if self._budget_from_listing:
+            result.budget_where = "listing"
+        else:
+            result.budget_where = (
+                "detail" if any(p.budget and p.budget.is_known for p in result.projects) else "none"
+            )
         if not result.projects and self._login_seen:
             raise DiscoveryError("سایت فرم ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن.")
         log.info(
@@ -918,6 +996,31 @@ class DiscoveryAgent:
                 url,
             )
         return project
+
+    def _apply_listing_budget(self, project: Project) -> None:
+        """Some sites print the budget only on the list card, never on the project page."""
+        if project.budget is not None and project.budget.is_known:
+            return
+        card = self._cards.get(project.external_id) or self._cards.get(_card_key(project.url))
+        if not card:
+            return
+        budget = listing_budget(card, currency=self._currency)
+        if budget is None or not budget.is_known:
+            return
+        project.budget = budget
+        project.raw = {
+            **(project.raw or {}),
+            "budget_origin": "listing_card",
+            "budget_text": budget.source_text,
+        }
+        self._budget_from_listing += 1
+        log.info(
+            "[AI-DISCOVERY][BUDGET-FROM-LIST] source=%s id=%s budget=%r currency=%s",
+            self.source_name,
+            project.external_id,
+            budget.model_dump(),
+            self._currency,
+        )
 
     def _to_project(
         self,

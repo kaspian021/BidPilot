@@ -226,3 +226,15 @@ def test_explicit_keywords_override_the_profile():
 
     assert flt.skill_keywords == ["وردپرس"]
     assert flt.describe_keywords() == "وردپرس"
+
+
+def test_short_forbidden_keyword_does_not_match_inside_other_words():
+    from bidpilot.filters import has_keyword
+
+    assert not has_keyword("ارائه راه‌کار مناسب و راهکارهای جدید", ["هک"])
+    assert not has_keyword("چند هکتار زمین", ["هک"])
+    assert has_keyword("تست نفوذ و هک وب‌سایت", ["هک"])
+    assert has_keyword("استخدام هکر", ["هک"])
+    assert has_keyword("web scraping bot", ["scrap"])  # long keywords still match inflections
+    assert has_keyword("scraping", ["scrap"])
+    assert not has_keyword("maintain servers", ["ai"])

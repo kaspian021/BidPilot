@@ -86,6 +86,29 @@ def normalise_keyword(value: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+_WORD_CHAR = r"[^\W_]"
+#: endings a short keyword may carry and still be "the same word" (هکر, هک‌ها, هکی…)
+_SHORT_KEYWORD_ENDINGS = r"(?:ها|های|ی|ای|ان|ر|ران|ی‌ها)?"
+
+
+def has_keyword(text: str, needles: list[str] | tuple[str, ...]) -> bool:
+    """Whole-word keyword test for *exclusion* rules.
+
+    A plain substring test makes «هک» match inside «راه‌کار» and rejects harmless projects. A
+    keyword must start at a word boundary; short ones (≤3 letters) must also end there, apart from
+    common endings. Longer keywords keep matching their inflections (اسکرپ → اسکرپینگ).
+    """
+    haystack = normalise_keyword(text)
+    for needle in needles:
+        word = normalise_keyword(needle)
+        if not word:
+            continue
+        tail = _SHORT_KEYWORD_ENDINGS + f"(?!{_WORD_CHAR})" if len(word.replace(" ", "")) <= 3 else ""
+        if re.search(rf"(?<!{_WORD_CHAR}){re.escape(word)}{tail}", haystack):
+            return True
+    return False
+
+
 def derive_skill_keywords(stack: list[str], role: str = "") -> list[str]:
     """Extract concrete skills from stack items and compound job titles."""
     words: list[str] = []
@@ -209,8 +232,8 @@ class ProjectFilter:
         if cfg.include_keywords and not has_any(haystack, cfg.include_keywords):
             return FilterDecision(False, "هیچ‌کدام از کلیدواژه‌های مورد علاقه در پروژه نیست.")
 
-        if cfg.exclude_keywords and has_any(haystack, cfg.exclude_keywords):
-            matched = [kw for kw in cfg.exclude_keywords if has_any(haystack, [kw])]
+        if cfg.exclude_keywords and has_keyword(haystack, cfg.exclude_keywords):
+            matched = [kw for kw in cfg.exclude_keywords if has_keyword(haystack, [kw])]
             return FilterDecision(False, f"کلیدواژه‌ی ممنوعه پیدا شد: {'، '.join(matched[:3])}")
 
         if cfg.categories_allow:

@@ -202,7 +202,21 @@ class ProjectFilter:
         self.skill_keywords = configured or derive_skill_keywords(profile_skills or [], profile_role)
 
     # ------------------------------------------------------------------ rules
-    def evaluate(self, project: Project, *, listing_stage: bool = False) -> FilterDecision:
+    def evaluate(
+        self,
+        project: Project,
+        *,
+        listing_stage: bool = False,
+        defer_budget: bool = False,
+    ) -> FilterDecision:
+        """Apply the rules; ``defer_budget`` relaxes only the unknown-budget rule.
+
+        ``defer_budget=True`` is for flows that never submit anything for real
+        (🧪 preview / dry-run): a project whose page simply never prints a
+        budget still deserves a proposal with the pricing fallback, so the
+        safety-proof cycle can complete on sites like Ponisha. Live bidding
+        always keeps ``require_budget`` — a guessed price must never be sent.
+        """
         cfg = self.config
         raw = project.raw or {}
 
@@ -243,7 +257,7 @@ class ProjectFilter:
         budget = project.budget
         known = bool(budget and budget.is_known)
 
-        if cfg.require_budget and not known:
+        if cfg.require_budget and not known and not defer_budget:
             return FilterDecision(False, "بودجه‌ی پروژه اعلام نشده است؛ بدون بودجه قیمت‌گذاری نمی‌کنم.")
 
         if known:

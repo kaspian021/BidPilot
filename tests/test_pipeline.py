@@ -189,6 +189,54 @@ async def test_untrusted_ai_page_text_reaches_detail_enrichment_before_exclusion
     await application.close()
 
 
+async def test_dry_run_defers_the_budget_rule_so_a_no_budget_site_can_prove_out(tmp_path):
+    """Ponisha-style pages print no budget at all: dry-run must still generate
+    a proposal (pricing falls back to the profile default), otherwise the
+    safety-proof cycle can never complete and /run stays locked forever."""
+    no_budget_project = {
+        "external_id": "no-budget",
+        "title": "پیاده‌سازی API با پایتون",
+        "description": "ساخت API فروشگاه با پایتون و جنگو",
+        "skills": ["Python"],
+    }
+    config = make_config(tmp_path, submit_mode="dry_run")
+    config.filters.require_budget = True
+    config.sources = [SourceConfig(type="mock", settings={"projects": [no_budget_project], "latency": 0})]
+    application, _ = await build_app(config)
+
+    report = (await application.cycle())[0]
+
+    assert report.dry_run == 1
+    assert report.skipped == 0
+    assert report.proposed  # real proposal text was generated for it
+    await application.close()
+
+
+async def test_live_mode_still_requires_a_budget_and_the_digest_says_why(tmp_path):
+    """The deferral is dry-run-only: a guessed price must never be submitted
+    for real, and the report must point at the /filters toggle."""
+    no_budget_project = {
+        "external_id": "no-budget",
+        "title": "پیاده‌سازی API با پایتون",
+        "description": "ساخت API فروشگاه با پایتون و جنگو",
+        "skills": ["Python"],
+    }
+    config = make_config(tmp_path, submit_mode="live")
+    config.filters.require_budget = True
+    config.sources = [SourceConfig(type="mock", settings={"projects": [no_budget_project], "latency": 0})]
+    application, _ = await build_app(config)
+
+    report = (await application.cycle())[0]
+
+    assert report.submitted == 0
+    assert report.dry_run == 0
+    assert report.skipped == 1
+    digest = "\n".join(report.digest_lines())
+    assert "بودجه" in digest
+    assert "«بودجه الزامی»" in digest  # actionable: /filters toggle hint
+    await application.close()
+
+
 async def test_second_cycle_does_not_rebid(tmp_path):
     application, _ = await build_app(make_config(tmp_path))
     first = (await application.cycle())[0]

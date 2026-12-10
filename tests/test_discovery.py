@@ -605,6 +605,53 @@ def test_model_cannot_replace_a_visible_budget_with_an_invented_one(fetch):
     assert extracted.raw["budget_source"] == "page_text"
 
 
+def test_model_heading_is_not_accepted_as_budget_evidence():
+    """A model sometimes echoes a section heading as budget_text («محدوده
+    خدمات مورد انتظار»). The phrase may exist on the page, but without an
+    amount or a «توافقی» token it is not budget evidence and must be dropped."""
+    from bidpilot.sources.discovery import _extract_description
+
+    html = """
+    <html><head><title>پلتفرم جامع وب و موبایل</title></head><body>
+      <h1>پلتفرم جامع وب و موبایل</h1>
+      <div id="project-description">طراحی و توسعه پلتفرم وب و موبایل با React و Django.
+      محدوده خدمات مورد انتظار شامل تحلیل نیازمندی‌ها، طراحی UI/UX و توسعه بک‌اند است.</div>
+      <div>مهلت: ۳۰ روز</div>
+    </body></html>
+    """
+    url = BASE + "/project/700/platform"
+    page = digest_html(html, url, base_url=BASE, max_text=8_000)
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=lambda _url: None,
+        llm=ScriptedLLM(),
+        profile=PROFILE,
+    )
+    extracted = agent._to_project(
+        url,
+        {
+            "is_project": True,
+            "title": "پلتفرم جامع وب و موبایل",
+            "description": "خلاصه‌ی کوتاه مدل",
+            "budget_text": "محدوده خدمات مورد انتظار",
+            "deadline_text": "۳۰ روز",
+            "skills": ["React"],
+            "category": "",
+            "employer": "",
+        },
+        page,
+        source_description=_extract_description(html),
+    )
+
+    assert extracted is not None
+    assert extracted.budget is None
+    assert extracted.raw["budget_source"] == "missing"
+    assert extracted.raw["budget_text"] == ""
+    # the raw model claim stays available for diagnostics
+    assert extracted.raw["model_budget_text"] == "محدوده خدمات مورد انتظار"
+
+
 def test_project_description_extractor_preserves_late_requirements():
     from bidpilot.sources.discovery import _extract_description
 

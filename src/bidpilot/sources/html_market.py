@@ -1880,9 +1880,7 @@ class HtmlMarketSource(Source):
                     refreshed[str(cookie.name)] = str(cookie.value)
             if not refreshed:
                 return
-            if merge_refreshed_session_cookies(
-                store, self.name, refreshed, chat_id=chat_id
-            ):
+            if merge_refreshed_session_cookies(store, self.name, refreshed, chat_id=chat_id):
                 log.info("%s: refreshed session cookie saved (encrypted)", self.name)
         except Exception as exc:  # noqa: BLE001 - closing the client must never raise
             log.debug("%s: session refresh not saved (%s)", self.name, type(exc).__name__)

@@ -705,6 +705,11 @@ class DiscoveryAgent:
             if page.cards:
                 self._cards.update(page.cards)
                 self._currency, self._currency_assumed = detect_currency(page.text)
+                # A useful listing card can appear later in the crawl (for example
+                # on the homepage after a detail page was already collected).
+                # Revisit prior candidates whenever new scoped card evidence arrives.
+                for existing_project in collected.values():
+                    self._apply_listing_budget(existing_project)
                 log.info(
                     "[AI-DISCOVERY][LIST-CARDS] source=%s url=%s cards=%s currency=%s assumed=%s sample=%r",
                     self.source_name,
@@ -844,9 +849,15 @@ class DiscoveryAgent:
     # ------------------------------------------------------------------ steps
     @staticmethod
     def _project_page_like(url: str, page: PageSnapshot) -> bool:
-        """True for a detail page: a project-ish URL with no list of projects on it."""
+        """Recognize canonical project detail URLs even when they show related projects."""
         if not _looks_like_item(url):
             return False
+        # A canonical /project/<numeric-id> URL is the strongest signal. Detail
+        # pages often render several "related/latest projects" cards below the
+        # actual description; those links must not turn the current detail into
+        # a list page or let the agent collect a neighbouring project instead.
+        if _PROJECT_PATH_RE.search(url):
+            return True
         item_links = sum(1 for link in page.links if _looks_like_item(link.url))
         return item_links < 3
 

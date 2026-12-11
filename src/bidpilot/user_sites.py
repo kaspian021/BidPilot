@@ -19,6 +19,30 @@ from .subscriptions.entitlements import Entitlements
 DEFAULT_SITE = "parscoders"
 
 
+def testing_site_ids() -> set[str]:
+    """site_ids whose registry status is ``testing`` (admin-only temporary)."""
+    try:
+        from .site_registry import get_site_registry
+
+        return {str(r.get("site_id")) for r in get_site_registry().list(status="testing") if r.get("site_id")}
+    except Exception:  # never let registry trouble break site selection
+        return set()
+
+
+def site_visible(store: SettingsStore, chat_id: str | int | None, site: str) -> bool:
+    """A ``testing`` custom site is visible only to platform admins."""
+    if site not in testing_site_ids():
+        return True
+    if chat_id is None:
+        return False
+    try:
+        from .admin import is_admin
+
+        return bool(is_admin(chat_id, store))
+    except Exception:
+        return False
+
+
 def registered_sites(*, include_mock: bool = True) -> list[str]:
     from .sources import available_sources
 
@@ -27,7 +51,10 @@ def registered_sites(*, include_mock: bool = True) -> list[str]:
 
 
 def user_sites(store: SettingsStore, chat_id: str | int) -> list[str]:
-    """The user's selected marketplaces, in priority order (never empty)."""
+    """The user's selected marketplaces, in priority order (never empty).
+
+    Sites still in admin-only ``testing`` are filtered out for non-admins.
+    """
     known = set(registered_sites())
     raw = get_user(store, chat_id, "marketplace.names")
     names = [str(n).strip().lower() for n in raw] if isinstance(raw, (list, tuple)) else []
@@ -41,18 +68,22 @@ def user_sites(store: SettingsStore, chat_id: str | int) -> list[str]:
             names = [str(legacy).strip().lower()]
     out: list[str] = []
     for name in names:
-        if name in known and name not in out:
+        if name in known and name not in out and site_visible(store, chat_id, name):
             out.append(name)
     return out or [DEFAULT_SITE]
 
 
 def set_user_sites(store: SettingsStore, chat_id: str | int, names: list[str]) -> list[str]:
-    """Persist the selection; the first site is also the user's primary site."""
+    """Persist the selection; the first site is also the user's primary site.
+
+    Sites not visible to this user (``testing`` custom sites for non-admins)
+    are dropped — a user can never opt into a site under admin testing.
+    """
     known = set(registered_sites())
     clean: list[str] = []
     for name in names:
         n = str(name).strip().lower()
-        if n in known and n not in clean:
+        if n in known and n not in clean and site_visible(store, chat_id, n):
             clean.append(n)
     if not clean:
         clean = [DEFAULT_SITE]
@@ -160,6 +191,14 @@ def toggle_user_site(store: SettingsStore, chat_id: str | int, site: str, ent: E
         new = [s for s in current if s != site]
         set_user_sites(store, chat_id, new)
         return ToggleResult(True, "removed", new, site)
+    if not site_visible(store, chat_id, site):
+        return ToggleResult(
+            False,
+            "refused_hidden",
+            current,
+            site,
+            message="🧪 این سایت هنوز در تست مدیر است و بعد از تأیید نهایی برای همه فعال می‌شود.",
+        )
     cap = max(1, ent.max_sites)
     if len(current) < cap:
         new = [*current, site]
@@ -182,6 +221,8 @@ __all__ = [
     "set_user_sites",
     "site_auth_mode",
     "site_ready",
+    "site_visible",
+    "testing_site_ids",
     "toggle_user_site",
     "user_sites",
 ]

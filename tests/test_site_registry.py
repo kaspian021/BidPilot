@@ -233,9 +233,16 @@ def test_custom_site_is_invisible_until_admin_approval(tmp_path):
         )
 
     approved = registry.approve(pending["site_id"], admin_id="admin-1")
-    assert approved["status"] == "approved"
+    # Approval only starts the admin-only testing phase — not public visibility.
+    assert approved["status"] == "testing"
     assert approved["approved_by"] == "admin-1"
     assert [x["site_id"] for x in registry.approved()] == [pending["site_id"]]
+
+    published = registry.publish(pending["site_id"], admin_id="admin-1")
+    assert published["status"] == "active"
+    assert published["published_by"] == "admin-1"
+    with pytest.raises(ValueError):
+        registry.publish(pending["site_id"], admin_id="admin-1")
 
 
 def test_pending_custom_site_does_not_persist_a_login_playbook(tmp_path):
@@ -412,25 +419,33 @@ def test_live_bidding_requires_publication_and_a_second_admin_approval(tmp_path)
         registry.enable_bidding(pending["site_id"], admin_id="admin-1")
 
     approved = registry.approve(pending["site_id"], admin_id="admin-1")
-    assert approved["status"] == "approved"
+    assert approved["status"] == "testing"
     assert approved["config"]["bid"]["enabled"] is False
     assert approved["bid_enabled"] is False
 
-    # The person who published a site cannot also grant its live-bid permission.
-    with pytest.raises(ValueError, match="مدیر دوم"):
-        registry.enable_bidding(pending["site_id"], admin_id="admin-1")
-
-    enabled = registry.enable_bidding(pending["site_id"], admin_id="admin-2")
+    # During the admin-only testing phase the testing admin arms live bids
+    # themselves — the site is not public yet, so there is no second admin flow.
+    enabled = registry.enable_bidding(pending["site_id"], admin_id="admin-1")
     assert enabled["bid_enabled"] is True
-    assert enabled["bid_enabled_by"] == "admin-2"
-    assert enabled["config"]["bid"]["enabled"] is True
+    assert enabled["bid_enabled_by"] == "admin-1"
+
+    # Publication carries the tested bid state to the public record.
+    published = registry.publish(pending["site_id"], admin_id="admin-1")
+    assert published["status"] == "active"
+    assert published["bid_enabled"] is True
     assert registry.approved()[0]["config"]["bid"]["enabled"] is True
 
-    disabled = registry.disable_bidding(pending["site_id"], admin_id="admin-3")
+    # After publication the second-admin rule applies to every change.
+    disabled = registry.disable_bidding(pending["site_id"], admin_id="admin-2")
     assert disabled["bid_enabled"] is False
-    assert disabled["bid_disabled_by"] == "admin-3"
+    assert disabled["bid_disabled_by"] == "admin-2"
     assert disabled["config"]["bid"]["enabled"] is False
     assert registry.approved()[0]["config"]["bid"]["browser_submit"] is False
+    with pytest.raises(ValueError, match="مدیر دوم"):
+        registry.enable_bidding(pending["site_id"], admin_id="admin-1")
+    re_enabled = registry.enable_bidding(pending["site_id"], admin_id="admin-2")
+    assert re_enabled["bid_enabled"] is True
+    assert registry.approved()[0]["config"]["bid"]["browser_submit"] is True
 
 
 def test_unverified_marketplace_cannot_enable_live_bidding(tmp_path):
@@ -621,3 +636,77 @@ def test_bid_form_validation_rejects_submitter_attached_to_different_form():
         detail_url="https://marketplace.example.org/projects/123",
     )
     assert ready is False
+
+
+def test_testing_site_is_invisible_to_regular_users(tmp_path, monkeypatch):
+    """The controlled lifecycle: testing = admin-only, published = for everyone."""
+    from bidpilot.settings_store import SettingsStore
+    from bidpilot.user_sites import set_user_sites, site_visible, user_sites
+
+    monkeypatch.setenv("BIDPILOT_SITE_REGISTRY_DIR", str(tmp_path / "site-registry"))
+    reset_site_registry_cache()
+    try:
+        registry = SiteRegistryStore()
+        record = registry.create_pending(
+            "https://stealth-market.example.org",
+            good_analysis(bid_ready=True, bid_validation_note="فرم واقعی بررسی شد."),
+            requested_by="12345",
+        )
+        registry.approve(record["site_id"], admin_id="7806301378")
+        store = SettingsStore(str(tmp_path / "settings.json"))
+
+        # Admin-only while testing; the requester/regular users see nothing.
+        assert site_visible(store, "7806301378", record["site_id"]) is True
+        assert site_visible(store, "12345", record["site_id"]) is False
+
+        set_user_sites(store, "12345", ["ponisha", record["site_id"]])
+        assert record["site_id"] not in user_sites(store, "12345")
+        set_user_sites(store, "7806301378", [record["site_id"], "ponisha"])
+        assert record["site_id"] in user_sites(store, "7806301378")
+
+        # A non-admin can never select a site that is still under testing.
+        assert site_visible(store, "12345", record["site_id"]) is False
+
+        # After final publication everyone sees and can select it.
+        registry.publish(record["site_id"], admin_id="7806301378")
+        assert site_visible(store, "12345", record["site_id"]) is True
+        set_user_sites(store, "12345", ["ponisha", record["site_id"]])
+        assert record["site_id"] in user_sites(store, "12345")
+    finally:
+        reset_site_registry_cache()
+
+
+def test_legacy_approved_status_is_migrated_to_active(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    pending = registry.create_pending("https://old-market.example.org", good_analysis(), requested_by="123")
+    registry.approve(pending["site_id"], admin_id="admin-1")
+
+    path = tmp_path / "sites.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    records[0]["status"] = "approved"  # pre-lifecycle shape
+    records[0].pop("published_by", None)
+    records[0].pop("published_at", None)
+    path.write_text(json.dumps(records), encoding="utf-8")
+
+    migrated = registry.approved()[0]
+    assert migrated["status"] == "active"
+    assert migrated["published_by"] == "admin-1"
+    persisted = json.loads(path.read_text(encoding="utf-8"))[0]
+    assert persisted["status"] == "active"
+    assert persisted["published_by"] == "admin-1"
+
+
+def test_reject_is_allowed_during_testing_but_not_after_publication(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    pending = registry.create_pending("https://short-lived.example.org", good_analysis(), requested_by="123")
+    registry.approve(pending["site_id"], admin_id="admin-1")
+    rejected = registry.reject(pending["site_id"], admin_id="admin-1", reason="fail")
+    assert rejected["status"] == "rejected"
+    with pytest.raises(ValueError):
+        registry.approve(pending["site_id"], admin_id="admin-1")
+
+    other = registry.create_pending("https://live-forever.example.org", good_analysis(), requested_by="123")
+    registry.approve(other["site_id"], admin_id="admin-1")
+    registry.publish(other["site_id"], admin_id="admin-1")
+    with pytest.raises(ValueError):
+        registry.reject(other["site_id"], admin_id="admin-1", reason="too late")

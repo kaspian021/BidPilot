@@ -115,9 +115,21 @@ def _load_manual_adapter(record: dict[str, Any]) -> type[Source] | None:
     if not expected or actual != expected:
         log.error("[SITE_REGISTRY] adapter origin mismatch site_id=%s", site_id)
         return None
+    config_path = Path(getattr(cls, "config_file", package_dir / "config.yaml")).resolve()
+    if config_path != (package_dir / "config.yaml").resolve():
+        log.error("[SITE_REGISTRY] adapter config must live inside its package site_id=%s", site_id)
+        return None
     settings = getattr(cls, "default_settings", None)
     if not isinstance(settings, dict):
         log.error("[SITE_REGISTRY] adapter settings missing site_id=%s", site_id)
+        return None
+    configured_origin = str(settings.get("base_url") or actual).rstrip("/")
+    if configured_origin != expected:
+        log.error("[SITE_REGISTRY] configured origin mismatch site_id=%s", site_id)
+        return None
+    discovery = settings.get("discovery") or {}
+    if str(discovery.get("mode") or "").strip().lower() not in {"selectors", "off"}:
+        log.error("[SITE_REGISTRY] manual adapter must use deterministic discovery site_id=%s", site_id)
         return None
     bid = settings.get("bid") or {}
     if bid.get("enabled") is not True:

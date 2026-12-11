@@ -357,3 +357,20 @@ async def test_http_diagnostics_log_redirects_without_query_values(caplog):
     assert "query-secret" not in caplog.text
     assert "parameter-secret" not in caplog.text
     assert "must-not-be-logged" not in caplog.text
+
+
+def test_registered_site_without_auth_is_ready_without_cookie_or_login_route(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import sources, user_sites
+
+    store = make_store(tmp_path)
+    monkeypatch.setattr(
+        sources,
+        "get_source_class",
+        lambda site: SimpleNamespace(default_settings={"auth": {"mode": "none"}}),
+    )
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: False)
+
+    assert user_sites.site_ready(store, "777", "public-market") is True
+

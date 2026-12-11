@@ -142,7 +142,7 @@ def test_missing_steps_uses_the_requesting_users_marketplace_session(tmp_path, m
     )
     calls = []
 
-    def per_user_credentials(site, _store, *, chat_id=None):
+    def per_user_credentials(site, _store, *, chat_id=None, **kwargs):
         calls.append((site, str(chat_id) if chat_id is not None else None))
         return SimpleNamespace(ready=True)
 

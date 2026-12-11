@@ -19,16 +19,16 @@ from .subscriptions.entitlements import Entitlements
 DEFAULT_SITE = "parscoders"
 
 
-def registered_sites(*, include_mock: bool = True) -> list[str]:
+def registered_sites(*, include_mock: bool = True, chat_id: str | int | None = None) -> list[str]:
     from .sources import available_sources
 
-    names = list(available_sources())
+    names = list(available_sources() if chat_id is None else available_sources(chat_id=chat_id))
     return names if include_mock else [n for n in names if n != "mock"]
 
 
 def user_sites(store: SettingsStore, chat_id: str | int) -> list[str]:
     """The user's selected marketplaces, in priority order (never empty)."""
-    known = set(registered_sites())
+    known = set(registered_sites(chat_id=chat_id))
     raw = get_user(store, chat_id, "marketplace.names")
     names = [str(n).strip().lower() for n in raw] if isinstance(raw, (list, tuple)) else []
     if not names:
@@ -48,7 +48,7 @@ def user_sites(store: SettingsStore, chat_id: str | int) -> list[str]:
 
 def set_user_sites(store: SettingsStore, chat_id: str | int, names: list[str]) -> list[str]:
     """Persist the selection; the first site is also the user's primary site."""
-    known = set(registered_sites())
+    known = set(registered_sites(chat_id=chat_id))
     clean: list[str] = []
     for name in names:
         n = str(name).strip().lower()
@@ -78,7 +78,7 @@ def site_login_path_ready(site: str) -> bool:
         return False
 
 
-def site_auth_mode(site: str) -> str:
+def site_auth_mode(site: str, chat_id: str | int | None = None) -> str:
     """Read the registered adapter's default auth mode without borrowing user settings."""
     try:
         from pathlib import Path
@@ -86,7 +86,9 @@ def site_auth_mode(site: str) -> str:
         from .sources import get_source_class
         from .sources.html_market import load_yaml_settings
 
-        source_class = get_source_class(site)
+        source_class = (
+            get_source_class(site) if chat_id is None else get_source_class(site, chat_id=chat_id)
+        )
         defaults = getattr(source_class, "default_settings", None)
         settings = (
             defaults
@@ -107,7 +109,7 @@ def site_ready(store: SettingsStore, chat_id: str | int, site: str) -> bool:
         site,
         store,
         chat_id=chat_id,
-        method_default=site_auth_mode(site),
+        method_default=site_auth_mode(site, chat_id=chat_id),
     )
     if credentials.method == "none":
         return True
@@ -154,6 +156,30 @@ def toggle_user_site(store: SettingsStore, chat_id: str | int, site: str, ent: E
     """
     site = str(site).strip().lower()
     current = user_sites(store, chat_id)
+    # Admin staging is a controlled test workspace, not a production entitlement.
+    # Selecting it replaces the admin's current site and never consumes a user plan slot.
+    try:
+        from .admin import is_admin
+        from .sources import get_source_class
+
+        source_class = get_source_class(site, chat_id=chat_id)
+        manual_id = str(getattr(source_class, "_bidpilot_manual_site_id", "") or "")
+        if manual_id and is_admin(chat_id, store):
+            from .site_registry import get_site_registry
+
+            record = get_site_registry().get(manual_id)
+            if record and record.get("status") == "staging":
+                set_user_sites(store, chat_id, [site])
+                return ToggleResult(
+                    True,
+                    "switched",
+                    [site],
+                    site,
+                    needs_account=not site_ready(store, chat_id, site),
+                )
+    except Exception:
+        # Ordinary published/built-in selection remains governed by the plan cap.
+        pass
     if site in current:
         if len(current) == 1:
             return ToggleResult(False, "refused_last", current, site)

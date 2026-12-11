@@ -83,6 +83,7 @@ class Application:
                 chat_ids=self.config.notifications.chat_ids,
                 enabled=self.config.notifications.enabled,
                 send_full_proposal=self.config.notifications.send_full_proposal,
+                notify_on_skip=self.config.runtime.notify_on_skip,
             )
         )
         return NotifierDispatcher(notifiers)

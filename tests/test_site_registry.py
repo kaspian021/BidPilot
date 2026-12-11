@@ -5,19 +5,17 @@ import httpx
 import pytest
 import respx
 
-from bidpilot.config import AppConfig, get_secrets
 from bidpilot.site_registry import (
     SiteAnalysis,
     SiteRegistryStore,
+    SiteScreening,
     _analyze_login_profile,
     _fetch_public_html,
     _validate_bid_form,
     derive_public_trust_report,
-    reset_site_registry_cache,
     select_site_discovery_paths,
     validate_site_url,
 )
-from bidpilot.sources import available_sources, create_source, get_source_class
 from bidpilot.sources.html_market import HtmlMarketSource
 
 
@@ -265,49 +263,117 @@ def test_rejected_site_never_enters_approved_registry(tmp_path):
         registry.approve(pending["site_id"], admin_id="admin-1")
 
 
-@pytest.mark.asyncio
-async def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, monkeypatch):
-    monkeypatch.setenv("BIDPILOT_SITE_REGISTRY_DIR", str(tmp_path / "site-registry"))
-    reset_site_registry_cache()
-    registry = SiteRegistryStore()
-    record = registry.create_pending(
-        "https://new-freelance-market.example.org",
-        good_analysis(bid_ready=True, bid_validation_note="فرم واقعی بررسی شد."),
+def _screening_report() -> SiteScreening:
+    return SiteScreening(
+        is_freelance_marketplace=True,
+        confidence=0.96,
+        summary="کارفرما پروژه منتشر می‌کند و فریلنسر می‌تواند پیشنهاد ارسال کند.",
+        evidence=[
+            "فهرست پروژه‌های باز برای فریلنسرها",
+            "فرم ارسال پیشنهاد برای پروژه",
+        ],
+        trust_assessment="صفحات عمومی برای غربالگری اولیه بررسی شدند؛ اعتبار حقوقی و پرداخت نیازمند بررسی مدیر است.",
+    )
+
+
+def test_new_site_request_stores_screening_only_and_never_auto_publishes(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    record = registry.create_request(
+        name="بازار نمونه",
+        base_url="https://new-freelance-market.example.org",
+        screening=_screening_report(),
+        requested_by="telegram-user-42",
+    )
+
+    assert record["status"] == "pending_admin"
+    assert record["requested_by"] == "telegram-user-42"
+    assert "screening" in record
+    assert "config" not in record
+    assert "analysis" not in record
+    assert registry.manual_sites() == []
+    assert registry.manual_sites(include_staging=True) == []
+    assert registry.user_requests("telegram-user-42")[0]["site_id"] == record["site_id"]
+
+    with pytest.raises(ValueError, match="قبلاً ثبت"):
+        registry.create_request(
+            name="نام دوم",
+            base_url="https://new-freelance-market.example.org",
+            screening=_screening_report(),
+            requested_by="another-user",
+        )
+
+
+def test_site_request_must_pass_screening_before_entering_admin_queue(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    bad = SiteScreening(
+        is_freelance_marketplace=False,
+        confidence=0.99,
+        summary="این وب‌سایت فروشگاه اینترنتی است.",
+        evidence=["فروش محصولات"],
+    )
+    with pytest.raises(ValueError, match="شواهد کافی"):
+        registry.create_request(
+            name="فروشگاه",
+            base_url="https://shop.example.org",
+            screening=bad,
+            requested_by="123",
+        )
+    assert registry.list() == []
+
+
+def test_manual_adapter_lifecycle_requires_admin_staging_test_before_publish(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    request = registry.create_request(
+        name="بازار نمونه",
+        base_url="https://manual-market.example.org",
+        screening=_screening_report(),
         requested_by="123",
     )
-    assert record["site_id"] not in available_sources()
-    registry.approve(record["site_id"], admin_id="owner")
+    site_id = request["site_id"]
 
-    assert record["site_id"] in available_sources()
-    cls = get_source_class(record["site_id"])
-    assert cls.default_base_url == "https://new-freelance-market.example.org"
-    assert cls.default_settings["bid"]["enabled"] is False
-    source = create_source(record["site_id"], {}, AppConfig(), get_secrets())
-    monkeypatch.setattr(HtmlMarketSource, "_verified_login_gate", lambda self: (True, ""))
-    assert source.base_url == "https://new-freelance-market.example.org"
-    assert source.settings["list"]["path"] == "/projects"
+    with pytest.raises(ValueError, match="توسعه"):
+        registry.mark_staging(site_id, admin_id="admin-1", adapter_version="abc123")
 
-    # Enabling bidding updates the already-registered class without a restart.
-    registry.enable_bidding(record["site_id"], admin_id="second-admin")
-    available_sources()
-    assert get_source_class(record["site_id"]).default_settings["bid"]["enabled"] is True
+    development = registry.accept_for_development(site_id, admin_id="admin-1")
+    assert development["status"] == "in_development"
+    with pytest.raises(ValueError, match="مرحلهٔ تست"):
+        registry.publish(site_id, admin_id="admin-1")
 
-    # An already-created source instance picks up the server-approved change too.
-    source._playbook_mode = lambda: "off"
-    source._submit_bid_builtin = AsyncMock(return_value="submitted")
-    result = await source.submit_bid(None, None, 100, 3)
-    assert result == "submitted"
-    source._submit_bid_builtin.assert_awaited_once()
+    staging = registry.mark_staging(site_id, admin_id="admin-1", adapter_version="abc123")
+    assert staging["status"] == "staging"
+    assert registry.manual_sites() == []
+    assert registry.manual_sites(include_staging=True)[0]["site_id"] == site_id
+    with pytest.raises(ValueError, match="ارسال واقعی"):
+        registry.publish(site_id, admin_id="admin-1")
 
-    # The emergency stop also reaches already-created source instances.
-    registry.disable_bidding(record["site_id"], admin_id="owner")
-    available_sources()
-    sentinel = object()
-    source.fail = lambda _message: sentinel
-    stopped = await source.submit_bid(None, None, 100, 3)
-    assert stopped is sentinel
-    assert source._submit_bid_builtin.await_count == 1
-    reset_site_registry_cache()
+    # A preview/dry-run cannot satisfy this transition; the registry only accepts
+    # a server-side attestation written after a confirmed SUBMITTED result.
+    passed = registry.record_test_success(site_id, admin_id="admin-1", project_id="765432")
+    assert passed["test_status"] == "passed"
+    assert passed["test_by"] == "admin-1"
+    assert passed["test_project_id"] == "765432"
+
+    published = registry.publish(site_id, admin_id="admin-1")
+    assert published["status"] == "published"
+    assert published["published_by"] == "admin-1"
+    assert registry.manual_sites()[0]["site_id"] == site_id
+    assert registry.manual_sites(include_staging=True)[0]["status"] == "published"
+
+
+def test_rejected_new_request_never_becomes_a_manual_marketplace(tmp_path):
+    registry = SiteRegistryStore(tmp_path)
+    request = registry.create_request(
+        name="بازار نامعتبر",
+        base_url="https://rejected-market.example.org",
+        screening=_screening_report(),
+        requested_by="123",
+    )
+    rejected = registry.reject_request(
+        request["site_id"], admin_id="admin-1", reason="شفافیت کافی ندارد"
+    )
+    assert rejected["status"] == "rejected"
+    assert registry.manual_sites(include_staging=True) == []
+
 
 
 def test_bid_form_validation_requires_live_controls_and_site_success_marker():

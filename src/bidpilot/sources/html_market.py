@@ -179,6 +179,12 @@ class HtmlMarketSource(Source):
         if not isinstance(defaults, dict):
             defaults = load_yaml_settings(self.config_file)
         merged = merge_settings(defaults, settings or {})
+        if getattr(type(self), "_bidpilot_manual_adapter", False):
+            # A manual adapter owns its technical routes and submission contract.
+            # Per-user settings may not redirect it to another host or rewrite its form.
+            for key in ("base_url", "list", "detail", "bid", "auth"):
+                if key in defaults:
+                    merged[key] = defaults[key]
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             # User/source overrides must not be able to unlock or rewrite the
             # administrator-controlled custom-marketplace submission path.
@@ -889,6 +895,11 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        manual_ok, manual_message = self._manual_marketplace_access_allowed()
+        if not manual_ok:
+            self.last_discovery_error = manual_message
+            log.warning("[FETCH][SITE-LIFECYCLE-BLOCK] source=%s", self.name)
+            return []
         # A marketplace under global login-path repair is fully paused in LIVE mode:
         # do not keep polling it or feed stale projects to the bidder.
         if bool(getattr(getattr(self.config, "runtime", None), "live", False)):
@@ -1036,6 +1047,9 @@ class HtmlMarketSource(Source):
           present, state readable) must never be reported as JS-blocked.
           The banner only matters when the state is otherwise unreadable.
         """
+        manual_ok, manual_message = self._manual_marketplace_access_allowed()
+        if not manual_ok:
+            raise SourceError(manual_message)
         detail_cfg = self.settings.get("detail") or {}
         bid_cfg = self.settings.get("bid") or {}
         page_path = self._detail_path(project)
@@ -1321,6 +1335,9 @@ class HtmlMarketSource(Source):
         return form, payload, str(cta_page.url)
 
     def _playbook_mode(self) -> str:
+        # Manually authored marketplace routes must never be learned or replaced by an LLM.
+        if getattr(type(self), "_bidpilot_manual_adapter", False):
+            return "off"
         mode = str((self.settings.get("bid") or {}).get("playbook", "auto")).strip().lower()
         return "off" if mode in {"off", "false", "no", "0"} else "auto"
 
@@ -1347,6 +1364,30 @@ class HtmlMarketSource(Source):
             return None
         return clients[0][1] if len(clients) == 1 else _PlaybookLLMChain(clients)
 
+    def _manual_marketplace_access_allowed(self) -> tuple[bool, str]:
+        """Enforce the site lifecycle at the adapter boundary, not just in Telegram UI."""
+        site_id = str(getattr(type(self), "_bidpilot_manual_site_id", "") or "")
+        if not site_id:
+            return True, ""
+        try:
+            from ..site_registry import get_site_registry
+            from ..admin import is_admin
+            from ..settings_store import get_store
+
+            record = get_site_registry().get(site_id)
+            if not record:
+                return False, "این آداپتر دیگر در رجیستری سایت‌ها ثبت نیست."
+            status = str(record.get("status") or "")
+            chat_id = getattr(self, "_credential_chat_id", None)
+            if status == "published":
+                return True, ""
+            if status == "staging" and chat_id is not None and is_admin(chat_id, get_store()):
+                return True, ""
+            return False, "این سایت هنوز منتشر نشده و فقط در محیط تست ادمین قابل استفاده است."
+        except Exception:
+            log.exception("[SITE_ACCESS] manual adapter status check failed site_id=%s", site_id)
+            return False, "وضعیت مجوز این سایت قابل تأیید نیست؛ ارسال پیشنهاد متوقف شد."
+
     async def submit_bid(
         self,
         project: Project,
@@ -1355,6 +1396,9 @@ class HtmlMarketSource(Source):
         delivery_days: int | None,
     ) -> SubmissionResult:
         """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        manual_ok, manual_reason = self._manual_marketplace_access_allowed()
+        if not manual_ok:
+            return self.fail(manual_reason)
         bid_cfg = self.settings.get("bid") or {}
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
@@ -1394,7 +1438,8 @@ class HtmlMarketSource(Source):
         if not gate_ok:
             return self.fail(gate_message)
         if self._playbook_mode() == "off":
-            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            outcome = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            return outcome
         from ..sitepath import get_manager
 
         detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")

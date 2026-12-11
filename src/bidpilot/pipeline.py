@@ -726,6 +726,7 @@ class BidPipeline:
             log.exception("Submit crashed for %s", project.uid)
             result = SubmissionResult(status=SubmissionStatus.FAILED, message=f"خطای غیرمنتظره: {exc}")
         plan.result = result
+        self._record_manual_staging_test(self.sources[project.source], project, result)
         if result.status == SubmissionStatus.FAILED and (result.payload_debug or {}).get("transient"):
             cache[project.uid] = (proposal, amount, delivery, time.monotonic())
             if len(cache) > 50:
@@ -953,6 +954,33 @@ class BidPipeline:
         key = (reason or "دلیل نامشخص").strip()
         report.skip_reasons[key] = report.skip_reasons.get(key, 0) + 1
         obs.event("project_skipped", reason=key[:200])
+
+    def _record_manual_staging_test(self, source: Source, project: Project, result: SubmissionResult) -> None:
+        """A staging adapter passes only after an administrator's confirmed live submission."""
+        if result.status is not SubmissionStatus.SUBMITTED:
+            return
+        site_id = str(getattr(type(source), "_bidpilot_manual_site_id", "") or "")
+        if not site_id:
+            return
+        chat_id = getattr(source, "_bidpilot_chat_id", None) or getattr(source, "_credential_chat_id", None)
+        if chat_id is None:
+            return
+        try:
+            from .admin import is_admin
+            from .settings_store import get_store
+            from .site_registry import SiteRegistryStore, get_site_registry
+
+            record = get_site_registry().get(site_id)
+            if not record or record.get("status") != "staging" or not is_admin(chat_id, get_store()):
+                return
+            SiteRegistryStore().record_test_success(
+                site_id,
+                admin_id=str(chat_id),
+                project_id=str(project.external_id),
+            )
+        except Exception:
+            # The marketplace's confirmed bid is authoritative; bookkeeping cannot undo it.
+            log.exception("[SITE_TEST] could not record staging success site_id=%s", site_id)
 
     async def _emit_skip(self, project: Project, reason: str, report: RunReport | None = None) -> None:
         if report is not None:

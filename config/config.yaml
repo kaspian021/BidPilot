@@ -27,7 +27,7 @@ runtime:
   max_projects_per_poll: 30
   #: one grouped «گزارش دور» per cycle instead of one message per project
   notify_digest: true
-  notify_on_skip: true
+  notify_on_skip: false
   # اگر سایت پاسخ «JavaScript لازم است» داد، همان منبع این‌قدر مکث می‌کند (با تکرار دو برابر می‌شود)
   javascript_cooldown_seconds: 1800
   request_timeout_seconds: 25.0
@@ -121,7 +121,7 @@ llm:
 notifications:
   enabled: true
   chat_ids: []        # get yours with: bidpilot telegram-whoami   (or set TELEGRAM_CHAT_IDS in .env)
-  send_full_proposal: true
+  send_full_proposal: false
 
 # ---------------------------------------------------------------------------
 # Sources — add a marketplace by adding an entry here

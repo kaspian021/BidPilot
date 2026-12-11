@@ -101,6 +101,7 @@ def _source(store, monkeypatch, *, proven: bool):
     source._llm_clients = []
     source._session_proven = proven
     source._owned_client = True
+    source._credential_chat_id = "200"
     source.credentials = site_credentials("newsite", store, chat_id="200")
     client = httpx.AsyncClient(base_url="https://newsite.example")
     client.cookies.set("sid", "rotated", domain="newsite.example")

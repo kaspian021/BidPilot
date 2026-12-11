@@ -472,4 +472,3 @@ def test_card_budget_is_trusted_only_when_card_identifies_one_matching_project()
     assert oversized is not None
     assert oversized.budget is not None
     assert oversized.raw["budget_origin"] == "unscoped_card"
-

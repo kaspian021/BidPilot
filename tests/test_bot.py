@@ -929,3 +929,64 @@ async def test_login_wizard_input_is_redacted_from_incoming_update_logs(tmp_path
     assert preview == "<redacted-user-secret>"
     assert update_logs[0][3]["preview_redacted"] is True
     assert secret_text not in repr(logged)
+
+
+
+async def test_user_site_request_is_screened_before_admin_queue(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from bidpilot import llm_providers, profile_import, site_registry
+    from bidpilot.site_registry import SiteRegistryStore, SiteScreening
+
+    monkeypatch.setenv("BIDPILOT_SITE_REGISTRY_DIR", str(tmp_path / "site-registry"))
+    service, api, store = make_service(tmp_path, monkeypatch)
+    store.set("telegram.chat_ids", ["777", "7806301378"])
+    _seed_per_user_llm(store, "777")
+
+    class FakeLLM:
+        async def aclose(self):
+            return None
+
+    fake_client = FakeLLM()
+    monkeypatch.setattr(
+        profile_import,
+        "_provider_for_user",
+        AsyncMock(return_value=(object(), object())),
+    )
+    monkeypatch.setattr(llm_providers, "build_client", lambda *_args, **_kwargs: fake_client)
+    screening = SiteScreening(
+        is_freelance_marketplace=True,
+        confidence=0.93,
+        summary="کارفرما پروژه منتشر می‌کند و فریلنسر می‌تواند پیشنهاد ارسال کند.",
+        evidence=["فهرست پروژه‌های باز", "فرم ارسال پیشنهاد"],
+        trust_assessment="غربالگری اولیه؛ بررسی مستقل مدیر لازم است.",
+    )
+    screen = AsyncMock(return_value=screening)
+    monkeypatch.setattr(site_registry, "screen_custom_site", screen)
+
+    await service._begin_site_add("777")
+    assert "نام سایت" in api.last_text
+
+    await service.handle_update(message(777, "بازار نمونه", 101))
+    assert "آدرس اصلی سایت" in api.last_text
+
+    await service.handle_update(message(777, "https://manual-market.example", 102))
+
+    screen.assert_awaited_once_with("https://manual-market.example", fake_client)
+    record = SiteRegistryStore().list()[0]
+    assert record["name"] == "بازار نمونه"
+    assert record["status"] == "pending_admin"
+    assert record["requested_by"] == "777"
+    assert "config" not in record
+    assert "analysis" not in record
+
+    user_texts = [text for chat, text, _ in api.sent if chat == "777"]
+    assert any("در صف بررسی ادمین" in text for text in user_texts)
+    # The request notification to an administrator contains a manual-development
+    # action, never an AI-generated selector or submission configuration.
+    admin_messages = [item for item in api.sent if item[0] == "7806301378"]
+    assert admin_messages
+    admin_text = " ".join(text for _, text, _ in admin_messages)
+    admin_markup = " ".join(str(markup) for _, _, markup in admin_messages)
+    assert "درخواست جدید پس از غربالگری AI" in admin_text
+    assert f"site-review:dev:{record['site_id']}" in admin_markup

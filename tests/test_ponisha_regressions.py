@@ -210,6 +210,7 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
 
     source.client = client
     source._login_route_gate = lambda: (True, "")
+    source._invalidate_expired_session = lambda: None
 
     ok, detail = await HtmlMarketSource.verify_session(source)
 

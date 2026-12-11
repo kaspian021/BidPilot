@@ -1286,7 +1286,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
         selected = user_sites(store, chat_id)
     active = _current_marketplace(store)
     rows: list[dict[str, Any]] = []
-    for name in available_sources(chat_id=chat_id):
+    for name in (available_sources() if chat_id is None else available_sources(chat_id=chat_id)):
         auth_mode = site_auth_mode(name, chat_id=chat_id)
         creds = (
             site_credentials(name, store, chat_id=chat_id, method_default=auth_mode)

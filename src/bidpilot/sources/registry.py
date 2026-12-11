@@ -144,29 +144,32 @@ def validate_manual_adapter_package(site_id: str, expected_base_url: str) -> typ
 def available_sources(chat_id: str | int | None = None) -> list[str]:
     """Built-ins + published adapters; staging adapters only for administrators."""
     _load_builtin()
+    include_staging = _is_admin(chat_id)
+    valid_manual_ids: set[str] = set()
     try:
         from ..site_registry import get_site_registry
 
-        include_staging = _is_admin(chat_id)
         for record in get_site_registry().manual_sites(include_staging=include_staging):
-            status = record.get("status")
+            status = str(record.get("status") or "")
             if status == "staging" and not include_staging:
                 continue
             if status not in {"published", "staging"}:
                 continue
-            _load_manual_adapter(record)
+            if _load_manual_adapter(record) is not None:
+                valid_manual_ids.add(str(record.get("site_id") or ""))
     except Exception:
         log.exception("[SITE_REGISTRY] manual adapter registry refresh failed")
     names = set(_REGISTRY)
-    if not _is_admin(chat_id):
-        for name in list(names):
-            cls = _REGISTRY[name]
-            site_id = str(getattr(cls, "_bidpilot_manual_site_id", "") or "")
-            if not site_id:
-                continue
-            record = _manual_record(site_id)
-            if not record or record.get("status") != "published":
-                names.discard(name)
+    for name in list(names):
+        cls = _REGISTRY[name]
+        site_id = str(getattr(cls, "_bidpilot_manual_site_id", "") or "")
+        if not site_id:
+            continue
+        record = _manual_record(site_id)
+        status = str((record or {}).get("status") or "")
+        visible = status == "published" or (status == "staging" and include_staging)
+        if not visible or site_id not in valid_manual_ids:
+            names.discard(name)
     return sorted(names)
 
 

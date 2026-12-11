@@ -665,3 +665,23 @@ async def test_project_that_keeps_failing_is_put_on_cooldown(tmp_path, monkeypat
     finally:
         pipeline_module._SUBMIT_FAILURES.clear()
         await application.close()
+
+
+
+async def test_transient_session_probe_error_does_not_park_authentication(tmp_path):
+    application, notifier = await build_app(make_config(tmp_path))
+    source = application.sources["mock"]
+
+    async def unavailable_verification():
+        source.last_verify_report = {"reason_code": "anonymous_probe_unavailable"}
+        return False, "مقایسه ناشناس به‌دلیل ReadTimeout کامل نشد؛ در چرخه بعد تکرار می‌شود."
+
+    source.verify_session = unavailable_verification
+
+    report = (await application.cycle())[0]
+
+    assert report.errors
+    assert report.authentication_failed is False
+    assert report.fetched == 0
+    assert notifier.kinds(EventKind.ERROR)
+    await application.close()

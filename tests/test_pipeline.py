@@ -684,3 +684,95 @@ async def test_transient_session_probe_error_does_not_park_authentication(tmp_pa
     assert report.fetched == 0
     assert notifier.kinds(EventKind.ERROR)
     await application.close()
+
+
+
+def test_manual_staging_test_requires_confirmed_live_submission_and_admin(monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import admin as admin_module
+    from bidpilot import site_registry as site_registry_module
+    from bidpilot import settings_store as settings_store_module
+    from bidpilot.models import Project, SubmissionResult, SubmissionStatus
+    from bidpilot.pipeline import Pipeline
+
+    class ManualSource:
+        _bidpilot_manual_site_id = "manual-market"
+        _bidpilot_chat_id = "admin-123"
+
+    calls = []
+    record = {"site_id": "manual-market", "status": "staging"}
+
+    class Registry:
+        def get(self, site_id):
+            assert site_id == "manual-market"
+            return record
+
+    class Store:
+        def record_test_success(self, site_id, *, admin_id, project_id):
+            calls.append((site_id, admin_id, project_id))
+
+    monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
+    monkeypatch.setattr(site_registry_module, "SiteRegistryStore", Store)
+    monkeypatch.setattr(settings_store_module, "get_store", lambda: object())
+    monkeypatch.setattr(admin_module, "is_admin", lambda chat_id, store: chat_id == "admin-123")
+
+    pipeline = object.__new__(Pipeline)
+    source = ManualSource()
+    project = Project(source="manual-market", external_id="project-42", title="test")
+
+    pipeline._record_manual_staging_test(
+        source,
+        project,
+        SubmissionResult(status=SubmissionStatus.DRY_RUN, message="not submitted"),
+    )
+    pipeline._record_manual_staging_test(
+        source,
+        project,
+        SubmissionResult(status=SubmissionStatus.FAILED, message="rejected"),
+    )
+    assert calls == []
+
+    pipeline._record_manual_staging_test(
+        source,
+        project,
+        SubmissionResult(status=SubmissionStatus.SUBMITTED, message="proposal accepted"),
+    )
+    assert calls == [("manual-market", "admin-123", "project-42")]
+
+
+def test_manual_staging_test_does_not_pass_for_a_regular_user(monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import admin as admin_module
+    from bidpilot import site_registry as site_registry_module
+    from bidpilot import settings_store as settings_store_module
+    from bidpilot.models import Project, SubmissionResult, SubmissionStatus
+    from bidpilot.pipeline import Pipeline
+
+    class ManualSource:
+        _bidpilot_manual_site_id = "manual-market"
+        _bidpilot_chat_id = "ordinary-user"
+
+    calls = []
+
+    class Registry:
+        def get(self, _site_id):
+            return {"site_id": "manual-market", "status": "staging"}
+
+    class Store:
+        def record_test_success(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
+    monkeypatch.setattr(site_registry_module, "SiteRegistryStore", Store)
+    monkeypatch.setattr(settings_store_module, "get_store", lambda: object())
+    monkeypatch.setattr(admin_module, "is_admin", lambda *_args, **_kwargs: False)
+
+    pipeline = object.__new__(Pipeline)
+    pipeline._record_manual_staging_test(
+        ManualSource(),
+        Project(source="manual-market", external_id="project-43", title="test"),
+        SubmissionResult(status=SubmissionStatus.SUBMITTED, message="proposal accepted"),
+    )
+    assert calls == []

@@ -1453,8 +1453,7 @@ class HtmlMarketSource(Source):
                 raise RuntimeError("no credentials")
             cookies = (await self.client()).cookies
         except Exception:  # noqa: BLE001 - builtin flow will report the real problem
-            outcome = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
-                return outcome
+            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
         common = {
             "page_url": page_url,
             "base_url": self.base_url,
@@ -1485,7 +1484,6 @@ class HtmlMarketSource(Source):
                     log.info("[ROUTE] source=%s verified by a confirmed proposal", self.name)
             except Exception:  # noqa: BLE001
                 log.warning("[ROUTE] source=%s could not mark the route verified", self.name, exc_info=True)
-        self._record_manual_staging_test(outcome, project)
         return outcome
 
     async def _submit_bid_builtin(

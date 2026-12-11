@@ -154,6 +154,30 @@ def toggle_user_site(store: SettingsStore, chat_id: str | int, site: str, ent: E
     """
     site = str(site).strip().lower()
     current = user_sites(store, chat_id)
+    # Admin staging is a controlled test workspace, not a production entitlement.
+    # Selecting it replaces the admin's current site and never consumes a user plan slot.
+    try:
+        from .admin import is_admin
+        from .sources import get_source_class
+
+        source_class = get_source_class(site, chat_id=chat_id)
+        manual_id = str(getattr(source_class, "_bidpilot_manual_site_id", "") or "")
+        if manual_id and is_admin(chat_id, store):
+            from .site_registry import get_site_registry
+
+            record = get_site_registry().get(manual_id)
+            if record and record.get("status") == "staging":
+                set_user_sites(store, chat_id, [site])
+                return ToggleResult(
+                    True,
+                    "switched",
+                    [site],
+                    site,
+                    needs_account=not site_ready(store, chat_id, site),
+                )
+    except Exception:
+        # Ordinary published/built-in selection remains governed by the plan cap.
+        pass
     if site in current:
         if len(current) == 1:
             return ToggleResult(False, "refused_last", current, site)

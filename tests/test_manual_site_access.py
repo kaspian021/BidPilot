@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from bidpilot import admin as admin_module
+from bidpilot import site_registry as site_registry_module
+from bidpilot import settings_store as settings_store_module
+from bidpilot.sources.html_market import HtmlMarketSource
+
+
+def _manual_source(chat_id: str):
+    cls = type(
+        "ManualMarketForTest",
+        (HtmlMarketSource,),
+        {
+            "_bidpilot_manual_adapter": True,
+            "_bidpilot_manual_site_id": "manual-market",
+        },
+    )
+    source = object.__new__(cls)
+    source._credential_chat_id = chat_id
+    source.name = "manual-market"
+    return source
+
+
+def test_staging_adapter_is_available_only_to_admin(monkeypatch):
+    record = {"site_id": "manual-market", "status": "staging"}
+
+    class Registry:
+        def get(self, site_id):
+            assert site_id == "manual-market"
+            return record
+
+    monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
+    monkeypatch.setattr(settings_store_module, "get_store", lambda: object())
+    monkeypatch.setattr(admin_module, "is_admin", lambda chat_id, _store: chat_id == "admin-1")
+
+    allowed, reason = HtmlMarketSource._manual_marketplace_access_allowed(
+        _manual_source("admin-1")
+    )
+    assert allowed is True
+    assert reason == ""
+
+    denied, reason = HtmlMarketSource._manual_marketplace_access_allowed(
+        _manual_source("regular-user")
+    )
+    assert denied is False
+    assert "محیط تست ادمین" in reason
+
+
+def test_published_adapter_is_available_to_every_user(monkeypatch):
+    class Registry:
+        def get(self, site_id):
+            return {"site_id": site_id, "status": "published"}
+
+    monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
+    monkeypatch.setattr(settings_store_module, "get_store", lambda: object())
+    monkeypatch.setattr(admin_module, "is_admin", lambda *_args, **_kwargs: False)
+
+    allowed, reason = HtmlMarketSource._manual_marketplace_access_allowed(
+        _manual_source("regular-user")
+    )
+    assert allowed is True
+    assert reason == ""
+
+
+def test_manual_source_fails_closed_when_request_record_disappears(monkeypatch):
+    class Registry:
+        def get(self, _site_id):
+            return None
+
+    monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
+
+    allowed, reason = HtmlMarketSource._manual_marketplace_access_allowed(
+        _manual_source("admin-1")
+    )
+    assert allowed is False
+    assert "رجیستری" in reason

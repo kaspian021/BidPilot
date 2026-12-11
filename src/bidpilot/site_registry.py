@@ -383,7 +383,7 @@ class SiteScreening(BaseModel):
     @field_validator("summary", "trust_assessment")
     @classmethod
     def _clean_report_text(cls, value: str) -> str:
-        value = re.sub(r"\\s+", " ", str(value or "")).strip()
+        value = re.sub(r"\s+", " ", str(value or "")).strip()
         if any(ord(ch) < 32 for ch in value):
             raise ValueError("screening report contains control characters")
         return value
@@ -393,9 +393,9 @@ class SiteScreening(BaseModel):
     def _grounded_evidence_shape(cls, values: list[str]) -> list[str]:
         clean: list[str] = []
         for raw in values:
-            item = re.sub(r"\\s+", " ", str(raw or "")).strip()
+            item = re.sub(r"\s+", " ", str(raw or "")).strip()
             if item and len(item) <= 180 and not re.search(
-                r"(password\\s*[=:]|cookie\\s*[=:]|token\\s*[=:])", item, re.I
+                r"(password\s*[=:]|cookie\s*[=:]|token\s*[=:])", item, re.I
             ):
                 clean.append(item)
         return clean
@@ -463,8 +463,8 @@ class SiteRegistryStore:
         requested_by: str,
     ) -> dict[str, Any]:
         """Create a screened request. No selectors, adapter config or bid route are accepted."""
-        clean_name = re.sub(r"\\s+", " ", str(name or "")).strip()
-        if not re.fullmatch(r"[\\w\\u0600-\\u06ff .()\\-]{2,70}", clean_name):
+        clean_name = re.sub(r"\s+", " ", str(name or "")).strip()
+        if not re.fullmatch(r"[\w\u0600-\u06ff .()\-]{2,70}", clean_name):
             raise ValueError("نام سایت باید بین ۲ تا ۷۰ نویسه و شامل حروف معتبر باشد.")
         if not screening.is_freelance_marketplace or screening.confidence < 0.80 or not screening.evidence:
             raise ValueError("شواهد کافی برای ثبت درخواست یک بازار فریلنسری وجود ندارد.")
@@ -605,7 +605,7 @@ class SiteRegistryStore:
                 record["status"] = "rejected"
                 record["reviewed_by"] = str(admin_id)
                 record["reviewed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                record["review_reason"] = re.sub(r"[\\x00-\\x1f<>]", "", str(reason or ""))[:240]
+                record["review_reason"] = re.sub(r"[\x00-\x1f<>]", "", str(reason or ""))[:240]
                 self._save(records)
                 return dict(record)
             raise KeyError("درخواست سایت پیدا نشد.")
@@ -861,9 +861,9 @@ def _page_snapshot(url: str, html: str) -> tuple[str, dict[str, Any], list[tuple
         label = raw.find("label", attrs={"for": node_id}) if node_id else None
         if label is None:
             label = node.find_parent("label")
-        label_text = re.sub(r"\\s+", " ", label.get_text(" ", strip=True)) if label else ""
+        label_text = re.sub(r"\s+", " ", label.get_text(" ", strip=True)) if label else ""
         button_text = (
-            re.sub(r"\\s+", " ", node.get_text(" ", strip=True))
+            re.sub(r"\s+", " ", node.get_text(" ", strip=True))
             if node.name == "button" or node.get("role") == "button"
             else ""
         )
@@ -1358,9 +1358,9 @@ async def screen_custom_site(base_url: str, llm: Any) -> SiteScreening:
     response = await llm.complete(
         _SCREENING_SYSTEM,
         _SCREENING_PROMPT
-        + "\\n\\n<UNTRUSTED_PUBLIC_SITE_EVIDENCE>\\n"
+        + "\n\n<UNTRUSTED_PUBLIC_SITE_EVIDENCE>\n"
         + evidence_blob
-        + "\\n</UNTRUSTED_PUBLIC_SITE_EVIDENCE>",
+        + "\n</UNTRUSTED_PUBLIC_SITE_EVIDENCE>",
         max_tokens=900,
     )
     raw = parse_json_object(getattr(response, "text", "") or "")

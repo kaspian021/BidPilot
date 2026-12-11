@@ -692,7 +692,7 @@ def test_manual_staging_test_requires_confirmed_live_submission_and_admin(monkey
     from bidpilot import site_registry as site_registry_module
     from bidpilot import settings_store as settings_store_module
     from bidpilot.models import Project, SubmissionResult, SubmissionStatus
-    from bidpilot.pipeline import Pipeline
+    from bidpilot.pipeline import BidPipeline
 
     class ManualSource:
         _bidpilot_manual_site_id = "manual-market"
@@ -715,7 +715,7 @@ def test_manual_staging_test_requires_confirmed_live_submission_and_admin(monkey
     monkeypatch.setattr(settings_store_module, "get_store", lambda: object())
     monkeypatch.setattr(admin_module, "is_admin", lambda chat_id, store: chat_id == "admin-123")
 
-    pipeline = object.__new__(Pipeline)
+    pipeline = object.__new__(BidPipeline)
     source = ManualSource()
     project = Project(source="manual-market", external_id="project-42", title="test")
 

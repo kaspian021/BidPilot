@@ -184,4 +184,3 @@ async def test_previously_verified_spa_session_can_be_reproved_by_anonymous_comp
     assert source._session_proven is True
     assert source.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
     source._anonymous_rejected.assert_awaited_once_with("/dashboard")
-

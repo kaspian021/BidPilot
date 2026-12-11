@@ -375,6 +375,10 @@ class SiteScreening(BaseModel):
         default="شواهد عمومی برای ارزیابی قطعی اعتبار کافی نیست؛ بررسی مستقل مدیر لازم است.",
         max_length=500,
     )
+    # These are server-computed from the pages actually fetched, never trusted from the LLM.
+    trust_signals: list[str] = Field(default_factory=list, max_length=8)
+    trust_risks: list[str] = Field(default_factory=list, max_length=8)
+    checked_pages: list[dict[str, str]] = Field(default_factory=list, max_length=9)
 
     @field_validator("summary", "trust_assessment")
     @classmethod
@@ -1235,6 +1239,7 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     raw.pop("bid_validation_note", None)
     raw.pop("trust_signals", None)
     raw.pop("trust_risks", None)
+    raw.pop("checked_pages", None)
     try:
         analysis = SiteAnalysis.model_validate(raw)
     except ValidationError as exc:
@@ -1390,11 +1395,14 @@ async def screen_custom_site(base_url: str, llm: Any) -> tuple[SiteScreening, li
     screening = screening.model_copy(
         update={
             "evidence": grounded[:8],
+            "trust_signals": signals,
+            "trust_risks": risks,
+            "checked_pages": report_pages,
             "trust_assessment": (
                 screening.trust_assessment.rstrip()
                 + " این بررسی فقط غربالگری اولیه از صفحات عمومی است و اعتبار حقوقی، امنیت پرداخت یا خوش‌حسابی سایت را اثبات نمی‌کند."
             )[:500],
         }
     )
-    return screening, [{"pages": report_pages, "trust_signals": signals, "trust_risks": risks}]
+    return screening
 

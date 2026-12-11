@@ -186,7 +186,6 @@ async def test_previously_verified_spa_session_can_be_reproved_by_anonymous_comp
     source._anonymous_rejected.assert_awaited_once_with("/dashboard")
 
 
-
 @pytest.mark.asyncio
 async def test_anonymous_probe_timeout_is_temporary_not_expired_session():
     from types import SimpleNamespace

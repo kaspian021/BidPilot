@@ -627,9 +627,9 @@ class HtmlMarketSource(Source):
             self._invalidate_expired_session()
             _record_verify(self, False, "login_form_detected", **evidence)
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
+        previously_verified = bool(getattr(getattr(self, "credentials", None), "verified", False))
         differential_proof_allowed = bool(
-            getattr(self, "allow_differential_proof", False)
-            or getattr(getattr(self, "credentials", None), "verified", False)
+            getattr(self, "allow_differential_proof", False) or previously_verified
         )
         if differential_proof_allowed and last_status < 400:
             # A fresh browser login or previously verified cookie may use the
@@ -641,9 +641,10 @@ class HtmlMarketSource(Source):
                 self._session_proven = True
                 _record_verify(self, True, "accepted_by_anonymous_comparison", **evidence)
                 return True, "نشست پذیرفته شد: صفحه با کوکی باز می‌شود ولی بدون آن به صفحهٔ ورود می‌رود ✅"
-            if probe.get("anonymous_probe_error"):
-                # The authenticated page loaded, but the anonymous comparison failed
-                # at the transport layer. This is not evidence that the cookie expired.
+            if previously_verified and probe.get("anonymous_probe_error"):
+                # A stored, previously verified cookie is not expired merely because
+                # this cycle's anonymous comparison hit a transport error. A new
+                # browser login still needs affirmative proof before it can be trusted.
                 evidence["anonymous_comparison"] = "unavailable"
                 _record_verify(self, False, "anonymous_probe_unavailable", **evidence)
                 return (

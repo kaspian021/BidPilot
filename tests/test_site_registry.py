@@ -336,13 +336,15 @@ def test_manual_adapter_lifecycle_requires_admin_staging_test_before_publish(tmp
 
     development = registry.accept_for_development(site_id, admin_id="admin-1")
     assert development["status"] == "in_development"
-    with pytest.raises(ValueError, match="ارسال واقعی"):
+    with pytest.raises(ValueError, match="مرحلهٔ تست"):
         registry.publish(site_id, admin_id="admin-1")
 
     staging = registry.mark_staging(site_id, admin_id="admin-1", adapter_version="abc123")
     assert staging["status"] == "staging"
     assert registry.manual_sites() == []
     assert registry.manual_sites(include_staging=True)[0]["site_id"] == site_id
+    with pytest.raises(ValueError, match="ارسال واقعی"):
+        registry.publish(site_id, admin_id="admin-1")
 
     # A preview/dry-run cannot satisfy this transition; the registry only accepts
     # a server-side attestation written after a confirmed SUBMITTED result.

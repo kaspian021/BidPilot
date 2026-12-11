@@ -37,6 +37,7 @@ from .sources.base import (
     Source,
     SourceError,
     SubscriptionRequiredError,
+    TransientSourceError,
 )
 from .text import parse_days
 

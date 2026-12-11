@@ -973,10 +973,20 @@ class DiscoveryAgent:
             return None
         raw_answer = getattr(answer, "text", answer)
         data = parse_json_object(raw_answer)
-        log.info(
-            "[AI-EXTRACT][MODEL-OUTPUT] source=%s url=%s raw_output=%r parsed_json=%r",
+        salvaged = False
+        if not data:
+            # finish=length can cut the JSON after the fields that matter; keep the
+            # pairs the model already finished (same rule as the agent-decision path).
+            # Enrichment later re-reads the scoped details, so the recovered fields
+            # are provisional but grounded.
+            data = salvage_truncated_object(raw_answer)
+            salvaged = bool(data)
+        log.log(
+            logging.WARNING if salvaged else logging.INFO,
+            "[AI-EXTRACT][MODEL-OUTPUT] source=%s url=%s salvaged_truncated=%s raw_output=%r parsed_json=%r",
             self.source_name,
             url,
+            salvaged,
             raw_answer,
             data,
         )

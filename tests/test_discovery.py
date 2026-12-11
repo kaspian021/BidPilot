@@ -727,3 +727,36 @@ async def test_a_decision_cut_off_inside_why_is_still_used(fetch):
     result = await agent.discover()
 
     assert [p.external_id for p in result.projects] == ["501"]
+
+
+async def test_an_extract_cut_off_mid_json_is_salvaged(fetch, caplog):
+    """finish=length inside the extract JSON must keep the finished fields, not drop the project."""
+
+    class Truncated(ScriptedLLM):
+        async def complete(self, system, user, *, max_tokens=None, response_format=None):
+            if "استخراج‌کننده" in system:
+                path = re.search(r"# متن صفحه‌ی پروژه \((.*?)\)", user).group(1)
+                from urllib.parse import urlparse
+
+                data = DETAILS.get(urlparse(path).path, {"is_project": False})
+                raw = json.dumps(data, ensure_ascii=False)
+                # cut like finish=length: mid-object, after every pair but the last
+                return _Answer(raw[: raw.rfind(",")])
+            return await super().complete(
+                system, user, max_tokens=max_tokens, response_format=response_format
+            )
+
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=fetch,
+        llm=Truncated(),
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    assert [p.external_id for p in result.projects] == ["501"]
+    assert result.projects[0].title == "ساخت اپلیکیشن فروشگاهی با Flutter"
+    assert "salvaged_truncated=True" in caplog.text

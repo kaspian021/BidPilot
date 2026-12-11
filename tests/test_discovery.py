@@ -760,3 +760,74 @@ async def test_an_extract_cut_off_mid_json_is_salvaged(fetch, caplog):
     assert [p.external_id for p in result.projects] == ["501"]
     assert result.projects[0].title == "ساخت اپلیکیشن فروشگاهی با Flutter"
     assert "salvaged_truncated=True" in caplog.text
+
+
+async def test_a_not_project_answer_on_a_project_url_is_retried(fetch):
+    class Flaky(ScriptedLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extract_calls = 0
+
+        async def complete(self, system, user, *, max_tokens=None, response_format=None):
+            if "استخراج‌کننده" in system:
+                self.extract_calls += 1
+                if self.extract_calls == 1:
+                    return _Answer(json.dumps({"is_project": False}))
+                path = re.search(r"# متن صفحه‌ی پروژه \((.*?)\)", user).group(1)
+                from urllib.parse import urlparse
+
+                data = DETAILS.get(urlparse(path).path, {"is_project": False})
+                return _Answer(json.dumps(data, ensure_ascii=False))
+            return await super().complete(
+                system, user, max_tokens=max_tokens, response_format=response_format
+            )
+
+    llm = Flaky()
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=fetch,
+        llm=llm,
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    # the false answer on the site's own /project/<id> URL costs one retry,
+    # then the project is extracted normally instead of being dropped
+    assert [p.external_id for p in result.projects] == ["501"]
+    assert llm.extract_calls == 2
+
+
+async def test_a_failed_extract_call_keeps_the_project_page(fetch):
+    class Failing(ScriptedLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extract_calls = 0
+
+        async def complete(self, system, user, *, max_tokens=None, response_format=None):
+            if "استخراج‌کننده" in system:
+                self.extract_calls += 1
+                raise ConnectionError("getaddrinfo failed")
+            return await super().complete(
+                system, user, max_tokens=max_tokens, response_format=response_format
+            )
+
+    llm = Failing()
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=fetch,
+        llm=llm,
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    # transient network must not discard a canonical project page: the page
+    # title keeps the candidate and enrichment fills the real fields later
+    assert [p.external_id for p in result.projects] == ["501"]
+    assert result.projects[0].title == "ساخت اپلیکیشن فروشگاهی با Flutter"
+    assert llm.extract_calls == 1

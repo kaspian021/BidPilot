@@ -213,6 +213,13 @@ def setup_file_logging(
 
         obs.enable_events(False)
         purge_diagnostics()
+        # Console goes back to the quiet default — verbose output is a logging-panel choice.
+        for h in list(root.handlers):
+            if getattr(h, "_bidpilot_console", False):
+                try:
+                    h.setLevel(logging.INFO)
+                except Exception:
+                    pass
         return
 
     # Enabled — create handler
@@ -241,6 +248,14 @@ def setup_file_logging(
 
         handler.addFilter(obs.ContextFilter())
         root.addHandler(handler)
+        # With logging enabled in the admin panel the console follows the chosen
+        # level too (DEBUG shows up live), not just the rotating file.
+        for h in list(root.handlers):
+            if getattr(h, "_bidpilot_console", False):
+                try:
+                    h.setLevel(level_val)
+                except Exception:
+                    pass
         obs.install(logging.INFO, console=False, events=True)
         # Lower root level if needed so DEBUG can flow to file
         if root.level > level_val:

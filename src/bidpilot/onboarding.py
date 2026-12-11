@@ -452,11 +452,17 @@ def site_label(site: str) -> str:
     return site
 
 
-def _marketplace_choices() -> list[Choice]:
+def _marketplace_choices(
+    store: SettingsStore | None = None, chat_id: str | int | None = None
+) -> list[Choice]:
     from .sources import available_sources
+    from .user_sites import site_visible
 
     choices: list[Choice] = []
     for name in available_sources():
+        # Custom sites still in admin-only testing are hidden from regular users.
+        if store is not None and chat_id is not None and not site_visible(store, chat_id, name):
+            continue
         label, description = SITE_LABELS.get(
             name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot")
         )
@@ -492,7 +498,7 @@ def site_method(store: SettingsStore, site: str | None = None) -> str:
     return str(site_credential(store, "method", site) or "cookie")
 
 
-def marketplace_questions(store: SettingsStore) -> list[Question]:
+def marketplace_questions(store: SettingsStore, chat_id: str | int | None = None) -> list[Question]:
     """The general setup wizard chooses a marketplace only; login is site-specific."""
     return [
         Question(
@@ -500,7 +506,7 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
             prompt="روی کدام سایت فریلنسری پیشنهاد بدهیم؟",
             kind="choice",
             stage="market",
-            choices=_marketplace_choices(),
+            choices=_marketplace_choices(store, chat_id),
             dynamic_default=_market_default,
             help=(
                 "بعد از انتخاب، صفحهٔ ورود همین سایت به‌صورت اختصاصی تحلیل می‌شود؛ "
@@ -862,7 +868,7 @@ def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -
             kind="choice",
             stage="market",
             key_fn=lambda s: user_key(chat_id, "marketplace.login_site"),
-            choices=_marketplace_choices(),
+            choices=_marketplace_choices(store, chat_id),
             dynamic_default=_default,
             help=(
                 "روش ورود برای هر سایت جداگانه تحلیل و ذخیره می‌شود. "
@@ -1011,12 +1017,12 @@ def mode_questions(store: SettingsStore) -> list[Question]:
     ]
 
 
-def all_questions(store: SettingsStore) -> list[Question]:
+def all_questions(store: SettingsStore, chat_id: str | int | None = None) -> list[Question]:
     """The full catalogue in the order it should be asked."""
     return [
         *telegram_questions(store),
         *llm_questions(store),
-        *marketplace_questions(store),
+        *marketplace_questions(store, chat_id),
         *profile_questions(store),
         *style_questions(store),
         *pricing_questions(store),
@@ -1276,7 +1282,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     from .credentials import site_credentials
     from .sitepath.login_manager import get_login_manager
     from .sources import available_sources
-    from .user_sites import site_auth_mode
+    from .user_sites import site_auth_mode, site_visible
 
     login_manager = get_login_manager()
     selected: list[str] = []
@@ -1284,9 +1290,23 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
         from .user_sites import user_sites
 
         selected = user_sites(store, chat_id)
+    # registry status per custom site (None for the curated built-ins)
+    statuses: dict[str, str] = {}
+    try:
+        from .site_registry import get_site_registry
+
+        statuses = {
+            str(r.get("site_id")): str(r.get("status") or "")
+            for r in get_site_registry().list()
+            if r.get("site_id")
+        }
+    except Exception:
+        statuses = {}
     active = _current_marketplace(store)
     rows: list[dict[str, Any]] = []
     for name in available_sources():
+        if chat_id is not None and not site_visible(store, chat_id, name):
+            continue
         auth_mode = site_auth_mode(name)
         creds = (
             site_credentials(name, store, chat_id=chat_id, method_default=auth_mode)
@@ -1319,6 +1339,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
                 "login_state": path_state.get("login_state", "unlearned"),
                 "method": creds.method,
                 "summary": summary,
+                "status": statuses.get(name),
             }
         )
     if chat_id is not None:

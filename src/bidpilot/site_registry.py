@@ -375,7 +375,14 @@ _SITE_REGISTRY_LOCK = threading.RLock()
 
 
 class SiteRegistryStore:
-    """Atomic, shared-on-this-install store for pending and approved site metadata."""
+    """Atomic, shared-on-this-install store for pending and approved site metadata.
+
+    Lifecycle of a request (controlled registration — no user self-publish):
+
+    ``pending_review`` → ``testing`` (admin approves; the source loads but is
+    visible ONLY to admins) → ``active`` (admin publishes after real bid tests;
+    visible to every user). ``rejected`` is terminal for the request.
+    """
 
     def __init__(self, root: str | Path | None = None) -> None:
         default = os.environ.get("BIDPILOT_SITE_REGISTRY_DIR", "data/site_registry")
@@ -465,6 +472,11 @@ class SiteRegistryStore:
             return [dict(x) for x in records]
 
     def approve(self, site_id: str, *, admin_id: str) -> dict[str, Any]:
+        """Approve a pending request → ``testing`` (admin-only temporary site).
+
+        The site becomes loadable for the approving admin to run real bid
+        tests; regular users still cannot see it until :meth:`publish`.
+        """
         with self._lock:
             records = self._load()
             for record in records:
@@ -472,7 +484,7 @@ class SiteRegistryStore:
                     if record.get("status") != "pending_review":
                         raise ValueError("این درخواست دیگر در انتظار تأیید نیست.")
                     analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
-                    record["status"] = "approved"
+                    record["status"] = "testing"
                     record["approved_by"] = str(admin_id)
                     record["approved_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     record["bid_ready"] = analysis.bid_ready
@@ -489,14 +501,34 @@ class SiteRegistryStore:
                     return dict(record)
             raise KeyError("درخواست سایت پیدا نشد.")
 
+    def publish(self, site_id: str, *, admin_id: str) -> dict[str, Any]:
+        """Finalize a tested site → ``active``: visible and usable by ALL users.
+
+        Only allowed from ``testing``, i.e. after the admin has verified real
+        proposal submission through the hand-built site path.
+        """
+        with self._lock:
+            records = self._load()
+            for record in records:
+                if record.get("site_id") == site_id:
+                    if record.get("status") != "testing":
+                        raise ValueError("فقط سایتی که در تست مدیر است را می‌توان نهایی و منتشر کرد.")
+                    record["status"] = "active"
+                    record["published_by"] = str(admin_id)
+                    record["published_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    self._save(records)
+                    return dict(record)
+            raise KeyError("درخواست سایت پیدا نشد.")
+
     def enable_bidding(self, site_id: str, *, admin_id: str) -> dict[str, Any]:
-        """Enable live bids only after publication and a server-verified form inspection."""
+        """Enable live bids: any admin during ``testing``; second admin once ``active``."""
         with self._lock:
             records = self._load()
             for record in records:
                 if record.get("site_id") != site_id:
                     continue
-                if record.get("status") != "approved":
+                status = str(record.get("status") or "")
+                if status not in ("testing", "active"):
                     raise ValueError("ابتدا باید انتشار سایت توسط مدیر تأیید شود.")
                 analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
                 if not analysis.bid_ready:
@@ -505,7 +537,7 @@ class SiteRegistryStore:
                         + analysis.bid_validation_note
                     )
                 approved_by = str(record.get("approved_by") or "")
-                if approved_by and str(admin_id) == approved_by:
+                if status == "active" and approved_by and str(admin_id) == approved_by:
                     raise ValueError("فعال‌سازی ارسال زنده باید پس از آزمون، توسط مدیر دوم انجام شود.")
                 if record.get("bid_enabled"):
                     raise ValueError("ارسال پیشنهاد برای این سایت قبلاً فعال شده است.")
@@ -528,8 +560,8 @@ class SiteRegistryStore:
             for record in records:
                 if record.get("site_id") != site_id:
                     continue
-                if record.get("status") != "approved":
-                    raise ValueError("فقط سایت منتشرشده را می‌توان تغییر داد.")
+                if record.get("status") not in ("testing", "active"):
+                    raise ValueError("فقط سایت منتشرشده یا در تست مدیر را می‌توان تغییر داد.")
                 if not record.get("bid_enabled"):
                     raise ValueError("ارسال پیشنهاد برای این سایت از قبل خاموش است.")
                 analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
@@ -548,7 +580,7 @@ class SiteRegistryStore:
             records = self._load()
             for record in records:
                 if record.get("site_id") == site_id:
-                    if record.get("status") != "pending_review":
+                    if record.get("status") not in ("pending_review", "testing"):
                         raise ValueError("این درخواست دیگر در انتظار بررسی نیست.")
                     record["status"] = "rejected"
                     record["approved_by"] = str(admin_id)
@@ -559,13 +591,24 @@ class SiteRegistryStore:
             raise KeyError("درخواست سایت پیدا نشد.")
 
     def approved(self) -> list[dict[str, Any]]:
-        """Return approved sites, migrating legacy records to the read-only default."""
+        """Loadable sites: ``active`` (everyone) + ``testing`` (admin-only).
+
+        Legacy records with status ``approved`` are migrated to ``active``.
+        """
         with self._lock:
             records = self._load()
             changed = False
             approved: list[dict[str, Any]] = []
             for record in records:
-                if record.get("status") != "approved":
+                status = str(record.get("status") or "")
+                if status == "approved":
+                    # Legacy lifecycle had no testing phase — treat as published.
+                    record["status"] = "active"
+                    record.setdefault("published_by", record.get("approved_by"))
+                    record.setdefault("published_at", record.get("approved_at"))
+                    status = "active"
+                    changed = True
+                if status not in ("active", "testing"):
                     continue
                 try:
                     analysis = SiteAnalysis.model_validate(record.get("analysis") or {})

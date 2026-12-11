@@ -86,9 +86,10 @@ def admin_main_keyboard() -> dict:
                 {"text": "📈 گزارشات", "callback_data": "admin:reports"},
             ],
             [
+                {"text": "🌐 سایت‌ها و درخواست‌ها", "callback_data": "admin:sites"},
                 {"text": "⚙️ سیستم و فیلترها", "callback_data": "admin:system"},
-                {"text": "🔧 پیشرفته", "callback_data": "admin:advanced"},
             ],
+            [{"text": "🔧 پیشرفته", "callback_data": "admin:advanced"}],
             [{"text": "📜 مرکز لاگ‌ها — فعال/غیرفعال", "callback_data": "admin:logs"}],
             [
                 {"text": "📢 پیام همگانی", "callback_data": "admin:broadcast"},
@@ -643,3 +644,207 @@ def logs_clear_confirm_keyboard() -> dict:
             ],
         ]
     }
+
+
+# ── sites & registration requests ──────────────────────────────────
+SITE_STATUS_META: dict[str, tuple[str, str]] = {
+    "pending_review": ("⏳", "در انتظار بررسی"),
+    "testing": ("🧪", "در تست مدیر — فقط برای شما"),
+    "active": ("🟢", "فعال برای همه"),
+    "rejected": ("❌", "رد شده"),
+}
+
+
+def site_status_line(record: dict[str, Any]) -> str:
+    status = str(record.get("status") or "")
+    emoji, label = SITE_STATUS_META.get(status, ("•", status))
+    bid = " · ارسال زنده روشن" if record.get("bid_enabled") else ""
+    return f"{emoji} {esc(label)}{bid}"
+
+
+def site_review_text(record: dict[str, Any], heading: str | None = None) -> str:
+    """The full AI-analysis card for a registration request (shared by push & dashboard)."""
+    from .site_registry import SiteAnalysis
+
+    analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
+    site_id = str(record.get("site_id") or "")
+    login_profile = analysis.login_profile
+    login_method_lines: list[str] = []
+    if login_profile is not None and login_profile.methods:
+        for method in login_profile.methods:
+            inputs = [item.label for phase in method.phases for item in phase.inputs]
+            login_method_lines.append(
+                f"• {esc(method.label)}: {esc(method.description)}؛ فیلدها: {esc('، '.join(inputs))}"
+            )
+    elif login_profile is not None:
+        inputs = [item.label for phase in login_profile.phases for item in phase.inputs]
+        login_method_lines.append("• روش مشاهده‌شده: " + esc("، ".join(inputs)))
+    login_methods_text = (
+        "\n".join(login_method_lines)
+        if login_method_lines
+        else "روش ورود هنگام اتصال حساب و با بررسی زندهٔ فرم سایت تشخیص داده می‌شود."
+    )
+    head = heading or "🧪 <b>تحلیل سایت کامل شد — منتظر تأیید مدیر</b>"
+    return (
+        f"{head}\n"
+        f"نام: <b>{esc(record.get('name'))}</b>\n"
+        f"دامنه: <code>{esc(record.get('base_url'))}</code>\n"
+        f"شناسه: <code>{esc(site_id)}</code>\n"
+        f"اطمینان AI: {float(analysis.confidence):.0%}\n"
+        f"صفحه ورود: <code>{esc(analysis.login_path)}</code>\n"
+        "روش ورود: تشخیص زنده هنگام اتصال حساب\n"
+        + login_methods_text
+        + "\nدر مرحله ثبت سایت هیچ رمز یا کد ورودی دریافت نمی‌شود؛ فرم واقعی هنگام اتصال حساب بررسی خواهد شد.\n"
+        + f"فهرست پروژه‌ها: <code>{esc(analysis.listing_path)}</code>\n"
+        f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
+        f"نتیجه بررسی فرم: {esc(analysis.bid_validation_note)}\n"
+        f"ارزیابی عمومی اعتبار: {esc(analysis.trust_assessment)}\n"
+        "صفحات شفافیت پیدا‌شده: "
+        + (
+            "، ".join(esc(item) for item in analysis.trust_signals)
+            if analysis.trust_signals
+            else "هیچ صفحهٔ مشخصی از فهرست معیارها پیدا نشد"
+        )
+        + "\n"
+        "مواردی که در صفحات عمومی پیدا نشد: "
+        + (
+            "، ".join(esc(item) for item in analysis.trust_risks)
+            if analysis.trust_risks
+            else "موردی از فهرست معیارهای عمومی شناسایی نشد"
+        )
+        + "\n"
+        "تذکر: این بررسی فقط نشانه‌های قابل مشاهدهٔ وب‌سایت را می‌سنجد و اعتبار واقعی، سابقهٔ شکایت، "
+        "توان مالی یا پرداخت امن را اثبات نمی‌کند؛ پیش از انتشار، مدیر باید مستقلاً بررسی کند.\n"
+        "انتشار سایت به‌تنهایی اجازه ارسال پیشنهاد نمی‌دهد؛ ارسال زنده خاموش می‌ماند و فقط پس از "
+        "آزمون مستقل و فعال‌سازی جداگانه توسط مدیر روشن می‌شود."
+    )
+
+
+def admin_sites_text(records: list[dict[str, Any]]) -> str:
+    counts = {"pending_review": 0, "testing": 0, "active": 0, "rejected": 0}
+    for r in records:
+        status = str(r.get("status") or "")
+        if status in counts:
+            counts[status] += 1
+    lines = [
+        h2("🌐 سایت‌ها و درخواست‌ها", "ثبت کنترل‌شده سایت جدید"),
+        "هر درخواست اول با هوش مصنوعی بررسی می‌شود، سپس <b>فقط برای شما</b> تست می‌شود "
+        "و در نهایت برای همه کاربران منتشر می‌شود.",
+        "",
+        f"⏳ در انتظار بررسی: <b>{counts['pending_review']}</b>",
+        f"🧪 در تست مدیر: <b>{counts['testing']}</b>",
+        f"🟢 فعال: <b>{counts['active']}</b>",
+        f"❌ رد شده: <b>{counts['rejected']}</b>",
+        hr(),
+        "<i>برای جزئیات و عملیات، روی بخش مورد نظر بزن.</i>",
+    ]
+    return "\n".join(lines)
+
+
+def admin_sites_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "⏳ در انتظار بررسی", "callback_data": "admin:sites:pending"}],
+            [{"text": "🧪 در تست مدیر", "callback_data": "admin:sites:testing"}],
+            [{"text": "🟢 فعال", "callback_data": "admin:sites:active"}],
+            [{"text": "❌ رد شده", "callback_data": "admin:sites:rejected"}],
+            [{"text": "↩️ پنل ادمین", "callback_data": "admin:main"}],
+        ]
+    }
+
+
+_SITE_SECTIONS: dict[str, tuple[str, str]] = {
+    "pending": ("pending_review", "⏳ در انتظار بررسی"),
+    "testing": ("testing", "🧪 در تست مدیر"),
+    "active": ("active", "🟢 فعال برای همه"),
+    "rejected": ("rejected", "❌ رد شده"),
+}
+
+
+def admin_site_list_text(section: str, records: list[dict[str, Any]]) -> str:
+    status, title = _SITE_SECTIONS.get(section, (section, section))
+    items = [r for r in records if str(r.get("status") or "") == status]
+    lines = [h2(title, f"{len(items)} سایت")]
+    if not items:
+        lines.append("موردی نیست.")
+    for r in items:
+        conf = 0.0
+        try:
+            conf = float((r.get("analysis") or {}).get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        lines.append(f"• <b>{esc(r.get('name'))}</b> — <code>{esc(r.get('base_url'))}</code> · AI {conf:.0%}")
+    return "\n".join(lines)
+
+
+def admin_site_list_keyboard(section: str, records: list[dict[str, Any]]) -> dict:
+    status, _title = _SITE_SECTIONS.get(section, (section, section))
+    items = [r for r in records if str(r.get("status") or "") == status]
+    kb: list[list[dict[str, str]]] = []
+    for r in items:
+        site_id = str(r.get("site_id") or "")
+        emoji = SITE_STATUS_META.get(str(r.get("status") or ""), ("•", ""))[0]
+        kb.append(
+            [
+                {
+                    "text": f"{emoji} {esc(r.get('name') or site_id)}",
+                    "callback_data": f"admin:sites:show:{site_id}",
+                }
+            ]
+        )
+    kb.append([{"text": "↩️ همه بخش‌ها", "callback_data": "admin:sites"}])
+    return {"inline_keyboard": kb}
+
+
+def admin_site_detail_text(record: dict[str, Any]) -> str:
+    status_line = site_status_line(record)
+    return site_review_text(
+        record, heading=f"{status_line}\n<b>{esc(record.get('name'))}</b> — جزئیات درخواست"
+    )
+
+
+def admin_site_detail_keyboard(record: dict[str, Any]) -> dict:
+    site_id = str(record.get("site_id") or "")
+    status = str(record.get("status") or "")
+    kb: list[list[dict[str, str]]] = []
+    if status == "pending_review":
+        kb.append(
+            [
+                {"text": "✅ تأیید و شروع تست موقت", "callback_data": f"site-review:approve:{site_id}"},
+                {"text": "❌ رد درخواست", "callback_data": f"site-review:reject:{site_id}"},
+            ]
+        )
+    elif status == "testing":
+        kb.append(
+            [{"text": "🚀 ثبت نهایی و انتشار برای همه", "callback_data": f"site-review:publish:{site_id}"}]
+        )
+        if record.get("bid_enabled"):
+            kb.append(
+                [{"text": "⛔ خاموش‌کردن ارسال زنده", "callback_data": f"site-review:bid-off:{site_id}"}]
+            )
+        elif record.get("bid_ready"):
+            kb.append(
+                [
+                    {
+                        "text": "🚀 فعال‌سازی ارسال زنده (برای تست)",
+                        "callback_data": f"site-review:bid-on:{site_id}",
+                    }
+                ]
+            )
+        kb.append([{"text": "❌ رد و بستن درخواست", "callback_data": f"site-review:reject:{site_id}"}])
+    elif status == "active":
+        if record.get("bid_enabled"):
+            kb.append(
+                [{"text": "⛔ خاموش‌کردن فوری ارسال زنده", "callback_data": f"site-review:bid-off:{site_id}"}]
+            )
+        elif record.get("bid_ready"):
+            kb.append(
+                [
+                    {
+                        "text": "🚀 فعال‌سازی ارسال زنده (مدیر دوم)",
+                        "callback_data": f"site-review:bid-on:{site_id}",
+                    }
+                ]
+            )
+    kb.append([{"text": "↩️ همه بخش‌ها", "callback_data": "admin:sites"}])
+    return {"inline_keyboard": kb}

@@ -196,9 +196,15 @@ def create_source(
     *,
     chat_id: str | int | None = None,
 ) -> Source:
-    return get_source_class(name, chat_id=chat_id)(
+    source = get_source_class(name, chat_id=chat_id)(
         settings=settings, config=config, secrets=secrets, client=client
     )
+    requester = _requester(chat_id)
+    try:
+        source._bidpilot_chat_id = requester
+    except Exception:
+        pass
+    return source
 
 
 __all__ = ["register_source", "available_sources", "get_source_class", "create_source", "validate_manual_adapter_package"]

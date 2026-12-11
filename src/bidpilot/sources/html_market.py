@@ -644,7 +644,7 @@ class HtmlMarketSource(Source):
                 self._session_proven = True
                 _record_verify(self, True, "accepted_by_anonymous_comparison", **evidence)
                 return True, "نشست پذیرفته شد: صفحه با کوکی باز می‌شود ولی بدون آن به صفحهٔ ورود می‌رود ✅"
-            if previously_verified and probe.get("anonymous_probe_error"):
+            if previously_verified and probe.get("anonymous_probe_timeout"):
                 # A stored, previously verified cookie is not expired merely because
                 # this cycle's anonymous comparison hit a transport error. A new
                 # browser login still needs affirmative proof before it can be trusted.

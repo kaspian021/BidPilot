@@ -746,7 +746,7 @@ def test_manual_staging_test_does_not_pass_for_a_regular_user(monkeypatch):
     from bidpilot import site_registry as site_registry_module
     from bidpilot import settings_store as settings_store_module
     from bidpilot.models import Project, SubmissionResult, SubmissionStatus
-    from bidpilot.pipeline import Pipeline
+    from bidpilot.pipeline import BidPipeline
 
     class ManualSource:
         _bidpilot_manual_site_id = "manual-market"
@@ -767,7 +767,7 @@ def test_manual_staging_test_does_not_pass_for_a_regular_user(monkeypatch):
     monkeypatch.setattr(settings_store_module, "get_store", lambda: object())
     monkeypatch.setattr(admin_module, "is_admin", lambda *_args, **_kwargs: False)
 
-    pipeline = object.__new__(Pipeline)
+    pipeline = object.__new__(BidPipeline)
     pipeline._record_manual_staging_test(
         ManualSource(),
         Project(source="manual-market", external_id="project-43", title="test"),

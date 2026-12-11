@@ -402,7 +402,7 @@ def test_sites_overview_marks_no_auth_site_ready_and_skips_login_requirement(tmp
     monkeypatch.setattr(
         sources,
         "get_source_class",
-        lambda site: SimpleNamespace(default_settings={"auth": {"mode": "none"}}),
+        lambda site, chat_id=None: SimpleNamespace(default_settings={"auth": {"mode": "none"}}),
     )
     monkeypatch.setattr(LoginPathManager, "is_available", lambda self, site: False)
 

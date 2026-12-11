@@ -123,7 +123,7 @@ def _load_manual_adapter(record: dict[str, Any]) -> type[Source] | None:
     if bid.get("enabled") is not True:
         log.error("[SITE_REGISTRY] manual adapter has no explicit bid-enabled config site_id=%s", site_id)
         return None
-    if str(bid.get("playbook") or "off").strip().lower() not in {"off", "false", "no", "0"}:
+    if str(bid.get("playbook") or "").strip().lower() not in {"off", "false", "no", "0"}:
         log.error("[SITE_REGISTRY] manual adapter must use its hand-written submission flow site_id=%s", site_id)
         return None
     if getattr(cls, "_bidpilot_manual_adapter", False) is not True:

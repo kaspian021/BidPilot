@@ -459,7 +459,10 @@ class HtmlMarketSource(Source):
             ) as anonymous:
                 response = await anonymous.get(path)
         except Exception as exc:  # noqa: BLE001
-            return False, {"anonymous_probe_error": type(exc).__name__}
+            return False, {
+                "anonymous_probe_error": type(exc).__name__,
+                "anonymous_probe_timeout": isinstance(exc, (httpx.TimeoutException, TimeoutError)),
+            }
         final_path = urlsplit(str(response.url)).path.casefold()
         rejected = response.status_code in (401, 403) or bool(
             re.search(r"/(?:login|signin|sign-in)(?:/|$)", final_path)

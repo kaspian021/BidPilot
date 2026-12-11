@@ -445,18 +445,18 @@ def site_label(site: str) -> str:
         from .site_registry import get_site_registry
 
         record = get_site_registry().get(site)
-        if record and record.get("status") == "approved":
+        if record and record.get("status") in {"published", "staging"}:
             return str(record.get("name") or site)
     except Exception:
         pass
     return site
 
 
-def _marketplace_choices() -> list[Choice]:
+def _marketplace_choices(chat_id: str | int | None = None) -> list[Choice]:
     from .sources import available_sources
 
     choices: list[Choice] = []
-    for name in available_sources():
+    for name in available_sources(chat_id=chat_id):
         label, description = SITE_LABELS.get(
             name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot")
         )
@@ -862,7 +862,7 @@ def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -
             kind="choice",
             stage="market",
             key_fn=lambda s: user_key(chat_id, "marketplace.login_site"),
-            choices=_marketplace_choices(),
+            choices=_marketplace_choices(chat_id),
             dynamic_default=_default,
             help=(
                 "روش ورود برای هر سایت جداگانه تحلیل و ذخیره می‌شود. "
@@ -1286,8 +1286,8 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
         selected = user_sites(store, chat_id)
     active = _current_marketplace(store)
     rows: list[dict[str, Any]] = []
-    for name in available_sources():
-        auth_mode = site_auth_mode(name)
+    for name in available_sources(chat_id=chat_id):
+        auth_mode = site_auth_mode(name, chat_id=chat_id)
         creds = (
             site_credentials(name, store, chat_id=chat_id, method_default=auth_mode)
             if chat_id is not None

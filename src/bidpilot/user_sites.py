@@ -22,7 +22,7 @@ DEFAULT_SITE = "parscoders"
 def registered_sites(*, include_mock: bool = True, chat_id: str | int | None = None) -> list[str]:
     from .sources import available_sources
 
-    names = list(available_sources(chat_id=chat_id))
+    names = list(available_sources() if chat_id is None else available_sources(chat_id=chat_id))
     return names if include_mock else [n for n in names if n != "mock"]
 
 
@@ -86,7 +86,9 @@ def site_auth_mode(site: str, chat_id: str | int | None = None) -> str:
         from .sources import get_source_class
         from .sources.html_market import load_yaml_settings
 
-        source_class = get_source_class(site, chat_id=chat_id)
+        source_class = (
+            get_source_class(site) if chat_id is None else get_source_class(site, chat_id=chat_id)
+        )
         defaults = getattr(source_class, "default_settings", None)
         settings = (
             defaults

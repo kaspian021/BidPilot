@@ -368,7 +368,7 @@ def test_registered_site_without_auth_is_ready_without_cookie_or_login_route(tmp
     monkeypatch.setattr(
         sources,
         "get_source_class",
-        lambda site: SimpleNamespace(default_settings={"auth": {"mode": "none"}}),
+        lambda site, chat_id=None: SimpleNamespace(default_settings={"auth": {"mode": "none"}}),
     )
     monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: False)
 
@@ -398,7 +398,7 @@ def test_sites_overview_marks_no_auth_site_ready_and_skips_login_requirement(tmp
     from bidpilot.sitepath.login_manager import LoginPathManager
 
     store = make_store(tmp_path)
-    monkeypatch.setattr(sources, "available_sources", lambda: ["public-market"])
+    monkeypatch.setattr(sources, "available_sources", lambda chat_id=None: ["public-market"])
     monkeypatch.setattr(
         sources,
         "get_source_class",

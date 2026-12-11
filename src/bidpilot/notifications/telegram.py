@@ -8,7 +8,7 @@ import httpx
 
 from ..models import Event
 from .base import Notifier
-from .formatting import render_event
+from .formatting import render_user_event
 
 log = logging.getLogger(__name__)
 
@@ -22,7 +22,8 @@ class TelegramNotifier(Notifier):
         chat_ids: list[str],
         *,
         enabled: bool = True,
-        send_full_proposal: bool = True,
+        send_full_proposal: bool = False,
+        notify_on_skip: bool = False,
         client: httpx.AsyncClient | None = None,
         timeout: float = 20.0,
     ) -> None:
@@ -30,6 +31,7 @@ class TelegramNotifier(Notifier):
         self.chat_ids = [str(c) for c in chat_ids if str(c).strip()]
         self.enabled = bool(enabled and token and self.chat_ids)
         self.send_full_proposal = send_full_proposal
+        self.notify_on_skip = notify_on_skip
         self._client = client
         self.timeout = timeout
         if not self.enabled:
@@ -52,7 +54,13 @@ class TelegramNotifier(Notifier):
     async def send(self, event: Event) -> bool:
         if not self.enabled:
             return False
-        text = render_event(event, full_proposal=self.send_full_proposal)
+        text = render_user_event(
+            event,
+            full_proposal=self.send_full_proposal,
+            notify_on_skip=self.notify_on_skip,
+        )
+        if not text:
+            return True
         client = await self._get_client()
         all_ok = True
         for chat_id in self.chat_ids:

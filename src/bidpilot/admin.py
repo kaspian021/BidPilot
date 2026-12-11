@@ -77,6 +77,7 @@ def admin_main_keyboard() -> dict:
                 {"text": "👥 مدیریت کاربران", "callback_data": "admin:users"},
                 {"text": "💳 پلن‌ها و قیمت", "callback_data": "admin:plans"},
             ],
+            [{"text": "🌐 مدیریت بازارها و آداپترها", "callback_data": "admin:sites"}],
             [
                 {"text": "💰 منطق درآمدی", "callback_data": "admin:revenue"},
                 {"text": "💳 درگاه‌ها", "callback_data": "admin:gateways"},

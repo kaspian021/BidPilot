@@ -967,10 +967,10 @@ async def test_user_site_request_is_screened_before_admin_queue(tmp_path, monkey
     await service._begin_site_add("777")
     assert "نام سایت" in api.last_text
 
-    await service.handle_update(message(777, "بازار نمونه", 101))
+    await service._process_site_add_input("777", "بازار نمونه")
     assert "آدرس اصلی سایت" in api.last_text
 
-    await service.handle_update(message(777, "https://manual-market.example", 102))
+    await service._process_site_add_input("777", "https://manual-market.example")
 
     screen.assert_awaited_once_with("https://manual-market.example", fake_client)
     record = SiteRegistryStore().list()[0]

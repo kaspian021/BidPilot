@@ -1329,7 +1329,7 @@ Assess visible contact/legal/payment/refund/dispute transparency, but never clai
 If evidence is incomplete, say so and lower confidence. Do not speculate about whether a site is legitimate.
 """
 
-async def screen_custom_site(base_url: str, llm: Any) -> tuple[SiteScreening, list[dict[str, Any]]]:
+async def screen_custom_site(base_url: str, llm: Any) -> SiteScreening:
     """Screen a public marketplace for business fit; never create adapter selectors or submission config."""
     base_url = validate_site_url(base_url)
     host = urlsplit(base_url).hostname or ""

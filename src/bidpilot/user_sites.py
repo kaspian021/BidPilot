@@ -78,7 +78,7 @@ def site_login_path_ready(site: str) -> bool:
         return False
 
 
-def _site_auth_mode(site: str) -> str:
+def site_auth_mode(site: str) -> str:
     """Read the registered adapter's default auth mode without borrowing user settings."""
     try:
         from pathlib import Path
@@ -107,7 +107,7 @@ def site_ready(store: SettingsStore, chat_id: str | int, site: str) -> bool:
         site,
         store,
         chat_id=chat_id,
-        method_default=_site_auth_mode(site),
+        method_default=site_auth_mode(site),
     )
     if credentials.method == "none":
         return True
@@ -180,6 +180,7 @@ __all__ = [
     "plan_sites",
     "registered_sites",
     "set_user_sites",
+    "site_auth_mode",
     "site_ready",
     "toggle_user_site",
     "user_sites",

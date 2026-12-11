@@ -364,3 +364,63 @@ def test_ponisha_does_not_import_unscoped_related_project_details():
     assert enriched.employer_deadline == ""
     assert enriched.raw["detail_scope_required"] is True
     assert enriched.raw["detail_scope_found"] is False
+
+
+def test_ponisha_detail_without_scope_preserves_budget_from_the_listing_card():
+    html = """
+    <html><body>
+      <aside><span class="budget">50,000,000 تومان</span></aside>
+      <main><p>صفحه جزئیات پروژه اصلی هنوز رندر نشده است.</p></main>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="listing-budget-1",
+        title="پروژه اصلی",
+        budget=Budget(min=2_000_000, max=2_000_000, source_text="2,000,000 تومان"),
+        raw={"budget_text": "2,000,000 تومان", "budget_origin": "listing_card"},
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "prefer_detail_heading": True,
+        "detail_fields": {"description": [".description"], "budget": [".budget"], "skills": []},
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.raw["detail_scope_found"] is False
+    assert enriched.budget is not None
+    assert enriched.budget.min == 2_000_000
+    assert enriched.budget.max == 2_000_000
+
+
+@pytest.mark.asyncio
+async def test_missing_ponisha_detail_keeps_only_a_proven_listing_card_budget():
+    source = object.__new__(HtmlMarketSource)
+    source.settings = {
+        "list": {"detail_mode": "on_demand"},
+        "detail": {"require_project_scope_for_details": True},
+    }
+    source._prune_detail_cache = lambda: None
+
+    async def missing_detail(project, settings):
+        return project
+
+    source._enrich_one = missing_detail
+    project = Project(
+        source="ponisha",
+        external_id="missing-detail-card-budget",
+        title="پروژه اصلی",
+        description="شرح آلوده‌ی کل صفحه",
+        budget=Budget(min=2_000_000, max=2_000_000),
+        raw={"budget_text": "2,000,000 تومان", "budget_origin": "listing_card"},
+    )
+
+    enriched = await HtmlMarketSource.enrich_project(source, project)
+
+    assert enriched.description == ""
+    assert enriched.budget is not None
+    assert enriched.budget.min == 2_000_000
+    assert enriched.skills == []
+

@@ -1276,6 +1276,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     from .credentials import site_credentials
     from .sitepath.login_manager import get_login_manager
     from .sources import available_sources
+    from .user_sites import site_auth_mode
 
     login_manager = get_login_manager()
     selected: list[str] = []
@@ -1286,20 +1287,22 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     active = _current_marketplace(store)
     rows: list[dict[str, Any]] = []
     for name in available_sources():
+        auth_mode = site_auth_mode(name)
         creds = (
-            site_credentials(name, store, chat_id=chat_id)
+            site_credentials(name, store, chat_id=chat_id, method_default=auth_mode)
             if chat_id is not None
-            else site_credentials(name, store)
+            else site_credentials(name, store, method_default=auth_mode)
         )
+        login_required = creds.method != "none"
         path_state = (
             login_manager.state(name) if name != "mock" else {"login_state": "ready", "has_path": True}
         )
-        path_ready = name == "mock" or login_manager.is_available(name)
+        path_ready = name == "mock" or not login_required or login_manager.is_available(name)
         if path_ready:
             # The adaptive login engine reads the live DOM on every attempt;
             # there is no longer a shared selector playbook to "learn" first.
             path_state = {**path_state, "login_state": "ready", "has_path": True}
-        summary = "بدون نیاز به ورود" if name == "mock" else creds.summary
+        summary = "بدون نیاز به ورود" if name == "mock" or not login_required else creds.summary
         if name != "mock" and creds.ready and not creds.verified:
             summary += " · نشست هنوز از طریق سایت تأیید نشده"
         if name != "mock" and path_state.get("login_state") == "manual_only":
@@ -1311,7 +1314,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
                 "site": name,
                 "label": site_label(name),
                 "active": (name in selected) if chat_id is not None else name == active,
-                "ready": name == "mock" or (creds.verified_ready and path_ready),
+                "ready": name == "mock" or not login_required or (creds.verified_ready and path_ready),
                 "login_path_ready": path_ready,
                 "login_state": path_state.get("login_state", "unlearned"),
                 "method": creds.method,
@@ -1421,8 +1424,12 @@ def readiness(store: SettingsStore) -> dict[str, Any]:
         creds_ok = True
     else:
         from .credentials import site_credentials
+        from .user_sites import site_auth_mode
 
-        creds_ok = site_credentials(marketplace, store).ready
+        auth_mode = site_auth_mode(marketplace)
+        creds_ok = auth_mode == "none" or site_credentials(
+            marketplace, store, method_default=auth_mode
+        ).ready
     return {
         "site": marketplace,
         "telegram": bool(store.get("telegram.bot_token") and store.get("telegram.chat_ids")),
@@ -1467,8 +1474,12 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
         creds_ok = True
     else:
         from .credentials import site_credentials
+        from .user_sites import site_auth_mode
 
-        creds_ok = site_credentials(marketplace, store, chat_id=chat_id).ready
+        auth_mode = site_auth_mode(marketplace)
+        creds_ok = auth_mode == "none" or site_credentials(
+            marketplace, store, chat_id=chat_id, method_default=auth_mode
+        ).ready
     # Per-user profile name
     full_name = get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
     return {

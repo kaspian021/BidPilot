@@ -287,7 +287,7 @@ async def test_site_check_prints_the_project_count_only_once(tmp_path, monkeypat
     reset_store_cache()
     store = SettingsStore(str(tmp_path / "settings.json"))
     store.update({"marketplace.name": "parscoders", "credentials.parscoders.method": "cookie"})
-    monkeypatch.setattr(sitecheck, "site_credentials", lambda name, store=None: _ReadyCreds())
+    monkeypatch.setattr(sitecheck, "site_credentials", lambda name, store=None, **kwargs: _ReadyCreds())
     monkeypatch.setattr(sitecheck, "create_source", lambda *a, **k: _FakeHtmlSource())
 
     check = await sitecheck.check_site(store, config_path=str(ROOT / "config" / "config.yaml"))

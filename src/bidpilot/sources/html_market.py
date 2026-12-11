@@ -1034,9 +1034,6 @@ class HtmlMarketSource(Source):
     requires_bid_status_check = True
 
     async def check_bid_status(self, project: Project) -> bool | None:
-        manual_ok, manual_message = self._manual_marketplace_access_allowed()
-        if not manual_ok:
-            raise SourceError(manual_message)
         """Inspect the project page before generating or posting another bid.
 
         Two deliberate orderings live here:
@@ -1050,6 +1047,9 @@ class HtmlMarketSource(Source):
           present, state readable) must never be reported as JS-blocked.
           The banner only matters when the state is otherwise unreadable.
         """
+        manual_ok, manual_message = self._manual_marketplace_access_allowed()
+        if not manual_ok:
+            raise SourceError(manual_message)
         detail_cfg = self.settings.get("detail") or {}
         bid_cfg = self.settings.get("bid") or {}
         page_path = self._detail_path(project)

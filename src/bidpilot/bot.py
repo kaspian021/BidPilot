@@ -4626,6 +4626,9 @@ class BotService:
                                          [{"text": "داشبورد مدیریت سایت‌ها", "callback_data": "admin:sites"}]]},
                 )
             elif action == "publish":
+                # Revalidate the checked-in adapter at publication time as well;
+                # a package removed or changed after staging must not go public.
+                validate_manual_adapter_package(site_id, str(current.get("base_url") or ""))
                 record = registry.publish(site_id, admin_id=str(chat_id))
                 available_sources()
                 await self.send(

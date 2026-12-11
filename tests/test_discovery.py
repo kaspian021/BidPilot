@@ -259,9 +259,7 @@ async def test_detail_url_stays_a_detail_page_with_related_project_links(fetch):
 
 async def test_listing_budget_found_on_a_later_page_updates_collected_project(fetch):
     """A later homepage card must backfill the budget of an already-read detail."""
-    detail_without_budget = PROJECT_501.replace(
-        '<div>بودجه: ۲۰ تا ۴۰ میلیون تومان</div>', ""
-    )
+    detail_without_budget = PROJECT_501.replace("<div>بودجه: ۲۰ تا ۴۰ میلیون تومان</div>", "")
     card_page = """
     <html><body>
       <article class="project-card">

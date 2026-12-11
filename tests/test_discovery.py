@@ -226,6 +226,79 @@ async def test_agent_reads_a_project_the_model_opened_directly(fetch):
     assert result.llm_calls == 1
 
 
+async def test_detail_url_stays_a_detail_page_with_related_project_links(fetch):
+    """Related-project widgets must not make a canonical project URL look like a list."""
+    from bidpilot.sources.discovery import _PROJECT_PATH_RE
+
+    related_links = "".join(
+        f'<a href="/project/{600 + i}/related-{i}">پروژه مرتبط {i}</a>' for i in range(3)
+    )
+    detail_html = PROJECT_501.replace("</body>", f"<aside>{related_links}</aside></body>")
+
+    async def with_related_projects(url: str) -> str:
+        if url.endswith("/project/501/flutter-shop"):
+            return detail_html
+        return await fetch(url)
+
+    llm = ScriptedLLM()
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=with_related_projects,
+        llm=llm,
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    assert _PROJECT_PATH_RE.search(BASE + "/project/501/flutter-shop")
+    assert [p.external_id for p in result.projects] == ["501"]
+    # One model call is sufficient for extraction; no browsing decision is needed.
+    assert result.llm_calls == 1
+    assert len(llm.calls) == 1
+
+
+async def test_listing_budget_found_on_a_later_page_updates_collected_project(fetch):
+    """A later homepage card must backfill the budget of an already-read detail."""
+    detail_without_budget = PROJECT_501.replace(
+        '<div>بودجه: ۲۰ تا ۴۰ میلیون تومان</div>', ""
+    )
+    card_page = """
+    <html><body>
+      <article class="project-card">
+        <a href="/project/501/flutter-shop">ساخت اپلیکیشن فروشگاهی با Flutter</a>
+        <span>بودجه: از 20,000,000 تا 40,000,000 تومان</span>
+      </article>
+    </body></html>
+    """
+
+    async def delayed_card_fetch(url: str) -> str:
+        if url.endswith("/project/501/flutter-shop"):
+            return detail_without_budget
+        if url.endswith("/budget-list"):
+            return card_page
+        return await fetch(url)
+
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=delayed_card_fetch,
+        llm=ScriptedLLM(),
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop", "/budget-list"],
+        max_steps=3,
+    )
+
+    result = await agent.discover()
+
+    assert [p.external_id for p in result.projects] == ["501"]
+    project = result.projects[0]
+    assert project.budget is not None
+    assert (project.budget.min, project.budget.max) == (20_000_000, 40_000_000)
+    assert project.raw["budget_origin"] == "listing_card"
+
+
 async def test_a_login_wall_mid_run_is_an_error_not_an_empty_result(fetch):
     async def half_broken(url: str) -> str:
         if url.endswith("/project/501/flutter-shop"):

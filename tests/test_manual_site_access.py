@@ -97,7 +97,11 @@ def test_source_registry_exposes_staging_only_to_admin(monkeypatch):
     monkeypatch.setattr(registry_module, "_load_builtin", lambda: None)
     monkeypatch.setattr(registry_module, "_manual_record", lambda _site_id: record)
     monkeypatch.setattr(registry_module, "_is_admin", lambda chat_id=None: str(chat_id) == "admin-1")
-    monkeypatch.setattr(registry_module, "_load_manual_adapter", lambda _record: FakeManualSource)
+    def load_manual_adapter(_record):
+        FakeManualSource._bidpilot_manual_site_id = "manual-market"
+        return FakeManualSource
+
+    monkeypatch.setattr(registry_module, "_load_manual_adapter", load_manual_adapter)
     monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
 
     assert "manual-market" not in registry_module.available_sources(chat_id="regular-user")

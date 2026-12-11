@@ -601,11 +601,19 @@ class HtmlMarketSource(Source):
         if _looks_like_login_page(html, auth):
             _record_verify(self, False, "login_form_detected", **evidence)
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
-        if getattr(self, "allow_differential_proof", False) and last_status < 400:
-            # The browser just proved this very login. A page that opens with the
-            # cookie but turns an anonymous visitor away shows the HTTP adapter can
-            # use the session even when the server-rendered HTML has no text markers
-            # (typical for client-rendered sites).
+        # A page that opens with the cookie but turns an anonymous visitor away
+        # shows the HTTP adapter can use the session even when the server-rendered
+        # HTML has no text markers. Two triggers: the browser just proved this
+        # very login (`allow_differential_proof`), or the check page rendered so
+        # little text that marker absence proves nothing — client-rendered shells
+        # (ponisha's Next.js dashboard: ~90 visible chars) never contain the
+        # configured markers, so without this their stored sessions could NEVER
+        # verify and every /run fell back into an OTP re-login loop. Text-rich
+        # pages keep the conservative browser-proof gate; expired cookies are
+        # still rejected above by the redirect-to-login check, and a public page
+        # (anonymous also gets it) stays inconclusive below.
+        thin_shell = bool(evidence.get("next_js_shell")) or int(evidence.get("visible_text_chars") or 0) < 200
+        if (getattr(self, "allow_differential_proof", False) or thin_shell) and last_status < 400:
             rejected, probe = await self._anonymous_rejected(checked_path)
             evidence.update(probe)
             if rejected:

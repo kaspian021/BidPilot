@@ -155,10 +155,13 @@ async def test_redirect_to_login_reports_cause_and_cookie_names_only():
 
 
 @pytest.mark.asyncio
-async def test_client_rendered_page_without_markers_is_explained_not_guessed():
+async def test_client_rendered_page_without_markers_is_explained_not_guessed(monkeypatch):
     shell = '<html><body><div id="__next"></div><script id="__NEXT_DATA__">{}</script></body></html>'
     source = make_source(lambda request: httpx.Response(200, text=shell))
     source.settings["auth"]["logged_in_markers"] = ["خروج"]
+    # the shell comparison is attempted for thin pages, but an anonymous visitor
+    # gets the very same shell → inconclusive → still explained, never guessed
+    _anonymous_transport(monkeypatch, lambda request: httpx.Response(200, text=shell))
 
     ok, _ = await source.verify_session()
 
@@ -166,6 +169,7 @@ async def test_client_rendered_page_without_markers_is_explained_not_guessed():
     assert not ok and report["reason_code"] == "no_logged_in_marker_found"
     assert report["next_js_shell"] is True
     assert report["visible_text_chars"] == 0
+    assert report["anonymous_comparison"] == "inconclusive"
 
 
 @pytest.mark.asyncio
@@ -180,7 +184,7 @@ async def test_marker_proves_session_and_marks_it_proven():
 
 
 @pytest.mark.asyncio
-async def test_anonymous_comparison_accepts_only_right_after_browser_proof(monkeypatch):
+async def test_anonymous_comparison_runs_for_shells_and_after_browser_proof(monkeypatch):
     shell = "<html><body><div id='__next'></div></body></html>"
 
     def authed(request):
@@ -202,8 +206,32 @@ async def test_anonymous_comparison_accepts_only_right_after_browser_proof(monke
     assert ok and proven.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
     assert not proven._session_proven  # weaker proof: never enables cookie write-back
 
+    # a shell renders no text by construction, so a stored session may prove
+    # itself by comparison even without a fresh browser login — otherwise every
+    # /run on ponisha's Next.js dashboard fell into an OTP re-login loop
     ok, _ = await unproven.verify_session()
-    assert not ok and unproven.last_verify_report["reason_code"] == "no_logged_in_marker_found"
+    assert ok and unproven.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
+    assert not unproven._session_proven
+
+
+@pytest.mark.asyncio
+async def test_text_rich_page_without_markers_still_needs_browser_proof(monkeypatch):
+    # enough rendered text that a missing marker is meaningful evidence
+    page = "<html><body>" + ("خط ناوبری و منوی عمومی سایت " * 12) + "</body></html>"
+
+    def authed(request):
+        return httpx.Response(200, text=page)
+
+    source = make_source(authed, allow_differential=False)
+    source.settings["auth"]["logged_in_markers"] = ["خروج"]
+    # if the gate wrongly opened, a rejecting probe would flip this to a pass
+    _anonymous_transport(monkeypatch, lambda request: httpx.Response(401, text="denied"))
+
+    ok, _ = await source.verify_session()
+
+    assert not ok
+    assert source.last_verify_report["reason_code"] == "no_logged_in_marker_found"
+    assert "anonymous_comparison" not in source.last_verify_report
 
 
 @pytest.mark.asyncio

@@ -208,8 +208,13 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
     async def client():
         return Client()
 
+    async def anonymous_rejected(path):
+        # a public page opens for the anonymous probe too → comparison inconclusive
+        return False, {"anonymous_status": 200, "anonymous_final_path": path}
+
     source.client = client
     source._login_route_gate = lambda: (True, "")
+    source._anonymous_rejected = anonymous_rejected
 
     ok, detail = await HtmlMarketSource.verify_session(source)
 

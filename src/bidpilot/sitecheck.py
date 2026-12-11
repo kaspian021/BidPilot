@@ -91,7 +91,9 @@ async def check_site(
 
     ``browser_proven`` is True only right after the login wizard's own browser saw
     the login succeed; it lets sites whose HTML has no text markers (client-rendered
-    pages) be accepted by comparing the page with and without the cookie.
+    pages) be accepted by comparing the page with and without the cookie. Thin
+    client-rendered shells run that comparison even without ``browser_proven``,
+    because their marker absence can never prove anything either way.
     """
     from .per_user import user_scope
 

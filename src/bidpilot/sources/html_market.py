@@ -1335,6 +1335,9 @@ class HtmlMarketSource(Source):
         return form, payload, str(cta_page.url)
 
     def _playbook_mode(self) -> str:
+        # Manually authored marketplace routes must never be learned or replaced by an LLM.
+        if getattr(type(self), "_bidpilot_manual_adapter", False):
+            return "off"
         mode = str((self.settings.get("bid") or {}).get("playbook", "auto")).strip().lower()
         return "off" if mode in {"off", "false", "no", "0"} else "auto"
 

@@ -65,6 +65,108 @@ def test_ponisha_detail_scope_replaces_ai_title_and_contaminated_description():
     assert enriched.raw["detail_scope_found"] is True
 
 
+def test_ponisha_skills_fall_back_to_scoped_text_when_selectors_miss():
+    """Live Ponisha renders chips with hashed Chakra classes, so the generic
+    `.project-skills .tag` selectors miss; the section's own text still holds
+    the tags and must be recovered from inside the project scope."""
+    html = """
+    <html><head><title>طراحی و توسعه دستیار هوشمند مدیریت قراردادها | پونیشا</title></head>
+    <body>
+      <div class="css-1depv4d">
+        <h1>طراحی و توسعه دستیار هوشمند مدیریت قراردادها</h1>
+        <p>زمان باقی‌مانده برای ارسال پیشنهاد</p>
+        <div class="description">
+          دستیار هوشمندی برای مدیریت قراردادهای شرکت طراحی و توسعه شود و اطلاعات مهم
+          قراردادها را استخراج کند. هزینه پیشنهادی را اعلام کنید.
+        </div>
+        <h3>مهارت‌های مورد نیاز</h3>
+        <div><a href="#">توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)</a></div>
+        <div><a href="#">پیاده‌سازی RAG (RAG Implementation)</a></div>
+        <div><a href="#">Document AI (OCR+LLM)</a></div>
+        <div><a href="#">استخراج داده از اسناد</a></div>
+        <h4>توضیحات بیشتر</h4>
+        <p>aut.civil کارفرما این پروژه است.</p>
+      </div>
+      <aside>
+        <a href="/project/765111/system">پروژه مرتبط</a>
+        <a href="/project/765112/system">پروژه مرتبط دیگر</a>
+      </aside>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="765818",
+        title="طراحی و توسعه دستیار هوشمند مدیریت قراردادها",
+        skills=["مهارت قدیمی"],
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "prefer_detail_heading": True,
+        "prefer_scoped_description_fallback": True,
+        "detail_fields": {
+            "description": [".project-description"],
+            "budget": [".project-budget"],
+            "skills": [".project-skills .tag"],
+            "category": [".project-category"],
+            "employer": [".project-owner"],
+        },
+        "description_fallback": {
+            "start_markers": ["زمان باقی‌مانده برای ارسال پیشنهاد"],
+            "end_markers": ["مهارت‌های مورد نیاز", "توضیحات بیشتر"],
+        },
+        "skills_fallback": {
+            "start_markers": ["مهارت‌های مورد نیاز"],
+            "end_markers": ["توضیحات بیشتر", "سرویس‌های مرتبط"],
+        },
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.raw["detail_scope_found"] is True
+    assert "دستیار هوشمندی برای مدیریت" in enriched.description
+    assert "پیاده‌سازی RAG (RAG Implementation)" in enriched.skills
+    assert "توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)" in enriched.skills
+    assert "Document AI (OCR+LLM)" in enriched.skills
+    assert "استخراج داده از اسناد" in enriched.skills
+    # the section ends at its marker: the employer block is not a skill
+    assert "aut.civil" not in enriched.skills
+    # stale listing-stage skills are replaced by the scoped section
+    assert "مهارت قدیمی" not in enriched.skills
+    # this page never renders money → budget stays unknown
+    assert enriched.budget is None
+
+
+def test_ponisha_skills_fallback_never_runs_without_project_scope():
+    html = """
+    <html><body>
+      <p>مهارت‌های مورد نیاز Django React</p>
+      <p>عنوان این پروژه در صفحه نیست؛ این متن متعلق به کارت کناری است.</p>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="1",
+        title="عنوانی که در صفحه نیست",
+        skills=["قدیمی"],
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "detail_fields": {"skills": [".project-skills .tag"]},
+        "skills_fallback": {
+            "start_markers": ["مهارت‌های مورد نیاز"],
+            "end_markers": ["توضیحات بیشتر"],
+        },
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.raw["detail_scope_found"] is False
+    # fail-closed: no scope means no skills, not a page-wide grab
+    assert enriched.skills == []
+
+
 @pytest.mark.asyncio
 async def test_ponisha_public_http_200_without_account_markers_is_not_login():
     settings = load_default_settings()

@@ -155,6 +155,23 @@ detail:
       - "آخرین پروژه های"
       - "آخرین پروژه‌های"
       - "فرصت انتخاب پیشنهادها"
+  # Ponisha renders skill chips with hashed Chakra classes (css-*), so the
+  # generic selectors above never match. Recover the tags from this project's
+  # scoped text instead — only when selectors came back empty.
+  skills_fallback:
+    start_markers:
+      - "مهارت‌های مورد نیاز"
+      - "مهارت های مورد نیاز"
+      - "مهارت‌های موردنیاز"
+      - "مهارت های موردنیاز"
+    end_markers:
+      - "توضیحات بیشتر"
+      - "سرویس‌های مرتبط"
+      - "سرویس های مرتبط"
+      - "فریلنسرهایی که در این پروژه پیشنهاد ارسال کرده‌اند"
+      - "آخرین پروژه های"
+      - "آخرین پروژه‌های"
+      - "فرصت انتخاب پیشنهادها"
 
 # --- bidding ----------------------------------------------------------------
 bid:

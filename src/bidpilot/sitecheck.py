@@ -110,15 +110,17 @@ async def check_site(
             chosen = None
     name = str(chosen or store.get("marketplace.name") or DEFAULT_SITE).strip().lower()
     label = site_label(name)
+    source_settings = _source_settings(cfg, name)
+    auth_mode = str((source_settings.get("auth") or {}).get("mode") or "cookie").strip().lower()
     creds = (
-        site_credentials(name, store, chat_id=chat_id)
+        site_credentials(name, store, chat_id=chat_id, method_default=auth_mode)
         if chat_id is not None
-        else site_credentials(name, store)
+        else site_credentials(name, store, method_default=auth_mode)
     )
 
     try:
         with user_scope(chat_id):
-            source = create_source(name, _source_settings(cfg, name), cfg, secrets)
+            source = create_source(name, source_settings, cfg, secrets)
     except Exception as exc:  # unknown source / broken config
         return SiteCheck(name, label, False, f"سایت ساخته نشد: {exc}", method=creds.method)
 
@@ -137,7 +139,7 @@ async def check_site(
             )
 
         if hasattr(source, "allow_differential_proof"):
-            source.allow_differential_proof = bool(browser_proven)
+            source.allow_differential_proof = bool(browser_proven or creds.verified)
         _check_event(
             "site_check_started",
             logging.INFO,

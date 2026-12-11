@@ -130,3 +130,57 @@ def test_no_login_required_sites_do_not_need_a_shared_login_path(monkeypatch):
     source.settings = {"auth": {"mode": "none"}}
     ok, reason = source._verified_login_gate()
     assert ok and not reason
+
+
+@pytest.mark.asyncio
+async def test_previously_verified_spa_session_can_be_reproved_by_anonymous_comparison():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from bidpilot.sources.html_market import HtmlMarketSource
+
+    source = SimpleNamespace(
+        name="newsite",
+        base_url="https://newsite.example",
+        settings={
+            "auth": {
+                "mode": "cookie",
+                "check_path": "/dashboard",
+                "logged_in_markers": ["Sign out"],
+                "login_markers": ["Sign in"],
+                "require_auth_markers": True,
+            }
+        },
+        credentials=SimpleNamespace(ready=True, verified=True),
+        allow_differential_proof=False,
+        _session_proven=False,
+    )
+    source._login_route_gate = lambda: (True, "")
+
+    class Client:
+        async def get(self, path):
+            return SimpleNamespace(
+                status_code=200,
+                url=f"https://newsite.example{path}",
+                text="<html><body><div id='__next'>Loading account…</div></body></html>",
+                history=[],
+            )
+
+    async def get_client():
+        return Client()
+
+    source.client = get_client
+    source._anonymous_rejected = AsyncMock(
+        return_value=(
+            True,
+            {"anonymous_status": 302, "anonymous_final_path": "/login"},
+        )
+    )
+
+    ok, detail = await HtmlMarketSource.verify_session(source)
+
+    assert ok is True
+    assert "پذیرفته شد" in detail
+    assert source._session_proven is True
+    assert source.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
+    source._anonymous_rejected.assert_awaited_once_with("/dashboard")

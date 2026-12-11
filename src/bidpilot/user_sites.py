@@ -78,10 +78,39 @@ def site_login_path_ready(site: str) -> bool:
         return False
 
 
+def site_auth_mode(site: str) -> str:
+    """Read the registered adapter's default auth mode without borrowing user settings."""
+    try:
+        from pathlib import Path
+
+        from .sources import get_source_class
+        from .sources.html_market import load_yaml_settings
+
+        source_class = get_source_class(site)
+        defaults = getattr(source_class, "default_settings", None)
+        settings = (
+            defaults
+            if isinstance(defaults, dict)
+            else load_yaml_settings(getattr(source_class, "config_file", Path("config.yaml")))
+        )
+        auth = settings.get("auth") if isinstance(settings, dict) else {}
+        mode = str((auth or {}).get("mode") or "cookie").strip().lower()
+        return mode if mode in {"cookie", "credentials", "none"} else "cookie"
+    except Exception:  # noqa: BLE001 - unknown settings must not imply anonymous access
+        return "cookie"
+
+
 def site_ready(store: SettingsStore, chat_id: str | int, site: str) -> bool:
     if site == "mock":
         return True
-    credentials = site_credentials(site, store, chat_id=chat_id)
+    credentials = site_credentials(
+        site,
+        store,
+        chat_id=chat_id,
+        method_default=site_auth_mode(site),
+    )
+    if credentials.method == "none":
+        return True
     return credentials.verified_ready and site_login_path_ready(site)
 
 
@@ -151,6 +180,7 @@ __all__ = [
     "plan_sites",
     "registered_sites",
     "set_user_sites",
+    "site_auth_mode",
     "site_ready",
     "toggle_user_site",
     "user_sites",

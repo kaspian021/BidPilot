@@ -210,6 +210,7 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
 
     source.client = client
     source._login_route_gate = lambda: (True, "")
+    source._invalidate_expired_session = lambda: None
 
     ok, detail = await HtmlMarketSource.verify_session(source)
 
@@ -364,3 +365,110 @@ def test_ponisha_does_not_import_unscoped_related_project_details():
     assert enriched.employer_deadline == ""
     assert enriched.raw["detail_scope_required"] is True
     assert enriched.raw["detail_scope_found"] is False
+
+
+def test_ponisha_detail_without_scope_preserves_budget_from_the_listing_card():
+    html = """
+    <html><body>
+      <aside><span class="budget">50,000,000 تومان</span></aside>
+      <main><p>صفحه جزئیات پروژه اصلی هنوز رندر نشده است.</p></main>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="listing-budget-1",
+        title="پروژه اصلی",
+        budget=Budget(min=2_000_000, max=2_000_000, source_text="2,000,000 تومان"),
+        raw={"budget_text": "2,000,000 تومان", "budget_origin": "listing_card"},
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "prefer_detail_heading": True,
+        "detail_fields": {"description": [".description"], "budget": [".budget"], "skills": []},
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.raw["detail_scope_found"] is False
+    assert enriched.budget is not None
+    assert enriched.budget.min == 2_000_000
+    assert enriched.budget.max == 2_000_000
+
+
+@pytest.mark.asyncio
+async def test_missing_ponisha_detail_keeps_only_a_proven_listing_card_budget():
+    source = object.__new__(HtmlMarketSource)
+    source.settings = {
+        "list": {"detail_mode": "on_demand"},
+        "detail": {"require_project_scope_for_details": True},
+    }
+    source._prune_detail_cache = lambda: None
+
+    async def missing_detail(project, settings):
+        return project
+
+    source._enrich_one = missing_detail
+    project = Project(
+        source="ponisha",
+        external_id="missing-detail-card-budget",
+        title="پروژه اصلی",
+        description="شرح آلوده‌ی کل صفحه",
+        budget=Budget(min=2_000_000, max=2_000_000),
+        raw={"budget_text": "2,000,000 تومان", "budget_origin": "listing_card"},
+    )
+
+    enriched = await HtmlMarketSource.enrich_project(source, project)
+
+    assert enriched.description == ""
+    assert enriched.budget is not None
+    assert enriched.budget.min == 2_000_000
+    assert enriched.skills == []
+
+
+def test_card_budget_is_trusted_only_when_card_identifies_one_matching_project():
+    from bs4 import BeautifulSoup
+
+    from bidpilot.sources.html_parser import parse_project_card
+
+    settings = {
+        "id_regex": r"/project/(\d+)",
+        "fields": {
+            "title": ["a"],
+            "link": ["a"],
+            "budget": [".budget"],
+        },
+    }
+    one_card = BeautifulSoup(
+        """
+        <article class="card">
+          <a href="/project/123">پروژه اصلی</a>
+          <span class="budget">2,000,000 تومان</span>
+        </article>
+        """,
+        "lxml",
+    ).select_one("article")
+    project = parse_project_card(one_card, settings, "ponisha", "https://ponisha.ir")
+
+    assert project is not None
+    assert project.external_id == "123"
+    assert project.budget is not None and project.budget.min == 2_000_000
+    assert project.raw["budget_origin"] == "listing_card"
+
+    oversized_card = BeautifulSoup(
+        """
+        <section>
+          <article>
+            <a href="/project/123">پروژه اصلی</a>
+            <a href="/project/124">پروژه مرتبط</a>
+            <span class="budget">2,000,000 تومان</span>
+          </article>
+        </section>
+        """,
+        "lxml",
+    ).select_one("article")
+    oversized = parse_project_card(oversized_card, settings, "ponisha", "https://ponisha.ir")
+
+    assert oversized is not None
+    assert oversized.budget is not None
+    assert oversized.raw["budget_origin"] == "unscoped_card"

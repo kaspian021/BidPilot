@@ -355,6 +355,8 @@ class SiteAnalysis(BaseModel):
                 "check_path": self.listing_path,
                 "logged_in_markers": ["خروج", "داشبورد", "پروفایل من"],
                 "login_markers": ["ورود به حساب", "فراموشی رمز", "بازیابی رمز"],
+                # New marketplaces must prove account state; HTTP 200 on a public SPA shell is not enough.
+                "require_auth_markers": True,
             },
         }
 

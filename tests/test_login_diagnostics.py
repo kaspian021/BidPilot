@@ -196,11 +196,12 @@ async def test_anonymous_comparison_accepts_only_right_after_browser_proof(monke
     # build the cookie-carrying clients first; only the later anonymous probe is redirected
     proven = make_source(authed, allow_differential=True)
     unproven = make_source(authed, allow_differential=False)
+    unproven.credentials.verified = False
     _anonymous_transport(monkeypatch, anonymous)
 
     ok, _ = await proven.verify_session()
     assert ok and proven.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
-    assert not proven._session_proven  # weaker proof: never enables cookie write-back
+    assert proven._session_proven  # differential proof must permit same-user cookie refresh
 
     ok, _ = await unproven.verify_session()
     assert not ok and unproven.last_verify_report["reason_code"] == "no_logged_in_marker_found"

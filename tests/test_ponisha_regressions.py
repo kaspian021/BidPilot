@@ -431,7 +431,7 @@ def test_card_budget_is_trusted_only_when_card_identifies_one_matching_project()
     from bidpilot.sources.html_parser import parse_project_card
 
     settings = {
-        "id_regex": r"/project/(\\d+)",
+        "id_regex": r"/project/(\d+)",
         "fields": {
             "title": ["a"],
             "link": ["a"],

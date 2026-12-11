@@ -938,7 +938,10 @@ def parse_project_card(
         # Sites like ParsCoders print «چهار ساعت پیش» as bare card text with no
         # date class, so fall back to scanning the card text itself.
         published_at=parse_published(_text(card, fields.get("published_at")) or card_text),
-        raw={"budget_text": budget_text},
+        raw={
+            "budget_text": budget_text,
+            "budget_origin": "listing_card" if budget is not None and budget.is_known else "not_found",
+        },
     )
 
 
@@ -1269,10 +1272,15 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
 
     if require_detail_scope:
         # Never retain AI-extracted whole-page text or metadata when this exact
-        # project's DOM scope could not be established. The final filter also
-        # receives an explicit fail-closed marker below.
+        # project's DOM scope could not be established. A budget parsed from this
+        # project's own listing card is separately scoped evidence, however, and
+        # must survive a missing/JS-only detail response.
         update["description"] = description if scope is not None else ""
-        update["budget"] = budget if budget and budget.is_known else None
+        listing_budget_is_trusted = (project.raw or {}).get("budget_origin") == "listing_card"
+        if budget and budget.is_known:
+            update["budget"] = budget
+        elif not listing_budget_is_trusted:
+            update["budget"] = None
         update["skills"] = skills[:12]
         update["category"] = category or None
         update["employer"] = employer or None

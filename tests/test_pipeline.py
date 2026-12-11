@@ -667,7 +667,6 @@ async def test_project_that_keeps_failing_is_put_on_cooldown(tmp_path, monkeypat
         await application.close()
 
 
-
 async def test_transient_session_probe_error_does_not_park_authentication(tmp_path):
     application, notifier = await build_app(make_config(tmp_path))
     source = application.sources["mock"]

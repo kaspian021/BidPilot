@@ -226,7 +226,10 @@ async def test_anonymous_probe_timeout_is_temporary_not_expired_session():
 
     source.client = get_client
     source._anonymous_rejected = AsyncMock(
-        return_value=(False, {"anonymous_probe_error": "ReadTimeout"})
+        return_value=(
+            False,
+            {"anonymous_probe_error": "ReadTimeout", "anonymous_probe_timeout": True},
+        )
     )
 
     ok, detail = await HtmlMarketSource.verify_session(source)

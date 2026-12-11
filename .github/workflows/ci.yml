@@ -34,6 +34,10 @@ jobs:
       - name: Smoke test (offline demo)
         run: bidpilot demo
 
+      - name: Temporary formatter diff
+        if: matrix.python-version == "3.10"
+        run: ruff format --diff src/bidpilot/onboarding.py src/bidpilot/sources/html_market.py tests/test_html_market_login_gate.py tests/test_multi_site.py tests/test_ponisha_regressions.py tests/test_session_refresh.py || true
+
       - name: Lint & format
         run: |
           ruff check src tests

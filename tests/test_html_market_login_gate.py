@@ -184,3 +184,56 @@ async def test_previously_verified_spa_session_can_be_reproved_by_anonymous_comp
     assert source._session_proven is True
     assert source.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
     source._anonymous_rejected.assert_awaited_once_with("/dashboard")
+
+
+
+@pytest.mark.asyncio
+async def test_anonymous_probe_timeout_is_temporary_not_expired_session():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from bidpilot.sources.html_market import HtmlMarketSource
+
+    source = SimpleNamespace(
+        name="ponisha",
+        base_url="https://ponisha.ir",
+        settings={
+            "auth": {
+                "mode": "cookie",
+                "check_path": "/dashboard",
+                "logged_in_markers": ["خروج از حساب"],
+                "login_markers": ["ورود"],
+                "require_auth_markers": True,
+            }
+        },
+        credentials=SimpleNamespace(ready=True, verified=True),
+        allow_differential_proof=False,
+        _session_proven=False,
+    )
+    source._login_route_gate = lambda: (True, "")
+
+    class Client:
+        async def get(self, path):
+            return SimpleNamespace(
+                status_code=200,
+                url=f"https://ponisha.ir{path}",
+                text="<html><body><div id='__next'>Loading account…</div></body></html>",
+                history=[],
+            )
+
+    async def get_client():
+        return Client()
+
+    source.client = get_client
+    source._anonymous_rejected = AsyncMock(
+        return_value=(False, {"anonymous_probe_error": "ReadTimeout"})
+    )
+
+    ok, detail = await HtmlMarketSource.verify_session(source)
+
+    assert ok is False
+    assert "چرخهٔ بعد" in detail
+    assert source._session_proven is False
+    assert source.credentials.verified is True
+    assert source.last_verify_report["reason_code"] == "anonymous_probe_unavailable"
+    source._anonymous_rejected.assert_awaited_once_with("/dashboard")

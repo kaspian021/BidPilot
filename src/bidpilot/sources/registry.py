@@ -126,6 +126,21 @@ def _load_manual_adapter(record: dict[str, Any]) -> type[Source] | None:
     return cls
 
 
+def validate_manual_adapter_package(site_id: str, expected_base_url: str) -> type[Source]:
+    """Load a hand-written package during staging and verify its registered origin."""
+    record = _manual_record(str(site_id))
+    if not record or record.get("status") not in {"in_development", "staging"}:
+        raise ValueError("درخواست سایت باید ابتدا به مرحلهٔ توسعه رسیده باشد.")
+    if str(record.get("base_url") or "").rstrip("/") != str(expected_base_url or "").rstrip("/"):
+        raise ValueError("دامنهٔ مورد انتظار با درخواست ثبت‌شده مطابقت ندارد.")
+    cls = _load_manual_adapter(record)
+    if cls is None:
+        raise ValueError(
+            "بستهٔ آداپتر دستی معتبر نیست. وجود adapter.py، config.yaml، ثبت Source و تنظیمات ارسال لازم است."
+        )
+    return cls
+
+
 def available_sources(chat_id: str | int | None = None) -> list[str]:
     """Built-ins + published adapters; staging adapters only for administrators."""
     _load_builtin()
@@ -184,4 +199,4 @@ def create_source(
     )
 
 
-__all__ = ["register_source", "available_sources", "get_source_class", "create_source"]
+__all__ = ["register_source", "available_sources", "get_source_class", "create_source", "validate_manual_adapter_package"]

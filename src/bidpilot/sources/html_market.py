@@ -641,6 +641,16 @@ class HtmlMarketSource(Source):
                 self._session_proven = True
                 _record_verify(self, True, "accepted_by_anonymous_comparison", **evidence)
                 return True, "نشست پذیرفته شد: صفحه با کوکی باز می‌شود ولی بدون آن به صفحهٔ ورود می‌رود ✅"
+            if probe.get("anonymous_probe_error"):
+                # The authenticated page loaded, but the anonymous comparison failed
+                # at the transport layer. This is not evidence that the cookie expired.
+                evidence["anonymous_comparison"] = "unavailable"
+                _record_verify(self, False, "anonymous_probe_unavailable", **evidence)
+                return (
+                    False,
+                    "بررسی موقت نشست به‌دلیل خطای ارتباطی در درخواست ناشناس کامل نشد؛ "
+                    "این خطا به‌تنهایی انقضای کوکی را ثابت نمی‌کند و در چرخهٔ بعد دوباره بررسی می‌شود.",
+                )
             evidence["anonymous_comparison"] = "inconclusive"
         if auth.get("require_auth_markers"):
             _record_verify(self, False, "no_logged_in_marker_found", **evidence)

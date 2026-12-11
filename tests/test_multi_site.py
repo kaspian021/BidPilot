@@ -374,3 +374,85 @@ def test_registered_site_without_auth_is_ready_without_cookie_or_login_route(tmp
 
     assert user_sites.site_ready(store, "777", "public-market") is True
 
+
+def test_onboarding_readiness_marks_no_auth_site_ready_without_cookie(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import onboarding, sources
+
+    store = make_store(tmp_path)
+    monkeypatch.setattr(onboarding, "_current_marketplace", lambda store: "public-market")
+    monkeypatch.setattr(
+        sources,
+        "get_source_class",
+        lambda site: SimpleNamespace(default_settings={"auth": {"mode": "none"}}),
+    )
+
+    assert onboarding.readiness(store)["credentials"] is True
+
+
+def test_sites_overview_marks_no_auth_site_ready_and_skips_login_requirement(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import onboarding, sources
+    from bidpilot.sitepath.login_manager import LoginPathManager
+
+    store = make_store(tmp_path)
+    monkeypatch.setattr(sources, "available_sources", lambda: ["public-market"])
+    monkeypatch.setattr(
+        sources,
+        "get_source_class",
+        lambda site: SimpleNamespace(default_settings={"auth": {"mode": "none"}}),
+    )
+    monkeypatch.setattr(LoginPathManager, "is_available", lambda self, site: False)
+
+    rows = onboarding.sites_overview(store, "777")
+
+    assert rows[0]["ready"] is True
+    assert rows[0]["login_path_ready"] is True
+    assert rows[0]["method"] == "none"
+    assert rows[0]["summary"] == "بدون نیاز به ورود"
+
+
+@pytest.mark.asyncio
+async def test_site_check_uses_registered_no_auth_mode_without_requesting_cookie(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import sitecheck
+
+    store = make_store(tmp_path)
+    store.set("telegram.chat_ids", ["777"])
+    monkeypatch.setattr(
+        sitecheck,
+        "_site_env",
+        lambda store, config_path: (SimpleNamespace(), SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        sitecheck,
+        "_source_settings",
+        lambda cfg, site: {"auth": {"mode": "none"}},
+    )
+
+    class PublicSource:
+        async def verify_session(self):
+            return True, "این سایت ورود لازم ندارد."
+
+        async def healthcheck(self):
+            return True, "۳ پروژه پیدا شد."
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(sitecheck, "create_source", lambda *args, **kwargs: PublicSource())
+
+    result = await sitecheck.check_site(
+        store,
+        site="public-market",
+        chat_id="777",
+        fetch_projects=False,
+    )
+
+    assert result.ok is True
+    assert result.method == "none"
+    assert result.session_ok is True
+

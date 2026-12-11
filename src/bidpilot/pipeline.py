@@ -328,9 +328,12 @@ class BidPipeline:
         except Exception as exc:  # fetch/auth failure for the whole source
             detail = str(exc).strip() or type(exc).__name__
             report.errors.append(detail)
-            report.authentication_failed = isinstance(exc, AuthenticationRequiredError) or any(
-                marker in detail.casefold()
-                for marker in ("احراز هویت", "نشست منقضی", "وارد حساب کاربری", "ورود به حساب")
+            report.authentication_failed = isinstance(exc, AuthenticationRequiredError) or (
+                not isinstance(exc, TransientSourceError)
+                and any(
+                    marker in detail.casefold()
+                    for marker in ("احراز هویت", "نشست منقضی", "وارد حساب کاربری", "ورود به حساب")
+                )
             )
             report.subscription_required = isinstance(exc, SubscriptionRequiredError) or any(
                 marker in detail.casefold()

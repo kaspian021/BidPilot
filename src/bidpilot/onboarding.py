@@ -1303,7 +1303,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
             # there is no longer a shared selector playbook to "learn" first.
             path_state = {**path_state, "login_state": "ready", "has_path": True}
         summary = "بدون نیاز به ورود" if name == "mock" or not login_required else creds.summary
-        if name != "mock" and creds.ready and not creds.verified:
+        if name != "mock" and login_required and creds.ready and not creds.verified:
             summary += " · نشست هنوز از طریق سایت تأیید نشده"
         if name != "mock" and path_state.get("login_state") == "manual_only":
             summary += " · ورود خودکار امن نیست؛ اتصال نشست دستی"

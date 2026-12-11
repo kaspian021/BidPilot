@@ -107,7 +107,7 @@ def site_ready(store: SettingsStore, chat_id: str | int, site: str) -> bool:
         site,
         store,
         chat_id=chat_id,
-        method_default=site_auth_mode(site),
+        method_default=site_auth_mode(site, chat_id=chat_id),
     )
     if credentials.method == "none":
         return True

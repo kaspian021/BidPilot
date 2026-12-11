@@ -424,3 +424,51 @@ async def test_missing_ponisha_detail_keeps_only_a_proven_listing_card_budget():
     assert enriched.budget.min == 2_000_000
     assert enriched.skills == []
 
+
+def test_card_budget_is_trusted_only_when_card_identifies_one_matching_project():
+    from bs4 import BeautifulSoup
+
+    from bidpilot.sources.html_parser import parse_project_card
+
+    settings = {
+        "id_regex": r"/project/(\\d+)",
+        "fields": {
+            "title": ["a"],
+            "link": ["a"],
+            "budget": [".budget"],
+        },
+    }
+    one_card = BeautifulSoup(
+        """
+        <article class="card">
+          <a href="/project/123">پروژه اصلی</a>
+          <span class="budget">2,000,000 تومان</span>
+        </article>
+        """,
+        "lxml",
+    ).select_one("article")
+    project = parse_project_card(one_card, settings, "ponisha", "https://ponisha.ir")
+
+    assert project is not None
+    assert project.external_id == "123"
+    assert project.budget is not None and project.budget.min == 2_000_000
+    assert project.raw["budget_origin"] == "listing_card"
+
+    oversized_card = BeautifulSoup(
+        """
+        <section>
+          <article>
+            <a href="/project/123">پروژه اصلی</a>
+            <a href="/project/124">پروژه مرتبط</a>
+            <span class="budget">2,000,000 تومان</span>
+          </article>
+        </section>
+        """,
+        "lxml",
+    ).select_one("article")
+    oversized = parse_project_card(oversized_card, settings, "ponisha", "https://ponisha.ir")
+
+    assert oversized is not None
+    assert oversized.budget is not None
+    assert oversized.raw["budget_origin"] == "unscoped_card"
+

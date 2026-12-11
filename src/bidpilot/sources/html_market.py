@@ -179,6 +179,12 @@ class HtmlMarketSource(Source):
         if not isinstance(defaults, dict):
             defaults = load_yaml_settings(self.config_file)
         merged = merge_settings(defaults, settings or {})
+        if getattr(type(self), "_bidpilot_manual_adapter", False):
+            # A manual adapter owns its technical routes and submission contract.
+            # Per-user settings may not redirect it to another host or rewrite its form.
+            for key in ("base_url", "list", "detail", "bid", "auth"):
+                if key in defaults:
+                    merged[key] = defaults[key]
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             # User/source overrides must not be able to unlock or rewrite the
             # administrator-controlled custom-marketplace submission path.
@@ -889,6 +895,11 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        manual_ok, manual_message = self._manual_marketplace_access_allowed()
+        if not manual_ok:
+            self.last_discovery_error = manual_message
+            log.warning("[FETCH][SITE-LIFECYCLE-BLOCK] source=%s", self.name)
+            return []
         # A marketplace under global login-path repair is fully paused in LIVE mode:
         # do not keep polling it or feed stale projects to the bidder.
         if bool(getattr(getattr(self.config, "runtime", None), "live", False)):
@@ -1023,6 +1034,9 @@ class HtmlMarketSource(Source):
     requires_bid_status_check = True
 
     async def check_bid_status(self, project: Project) -> bool | None:
+        manual_ok, manual_message = self._manual_marketplace_access_allowed()
+        if not manual_ok:
+            raise SourceError(manual_message)
         """Inspect the project page before generating or posting another bid.
 
         Two deliberate orderings live here:

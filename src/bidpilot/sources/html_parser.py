@@ -860,7 +860,7 @@ def parse_project_card(
     budget_selector_text = _text(card, fields.get("budget"))
     budget_text = budget_selector_text
     budget = _parse_amount(budget_text)
-    budget_origin = "configured_selector" if budget is not None and budget.is_known else "not_found"
+    budget_origin = "not_found"
     if budget is None or not budget.is_known:
         found, evidence, origin = _find_budget_in_markup(
             card, fields.get("budget"), settings.get("budget_regex")
@@ -869,6 +869,16 @@ def parse_project_card(
             budget = found
             budget_text = evidence or found.source_text or found.as_text()
             budget_origin = origin
+    # A configured selector may still point at an oversized page wrapper.
+    # Only give this amount trusted provenance when the selected card links to
+    # exactly one project and that identifier matches the project's own URL.
+    card_project_ids = _project_link_ids(card, settings.get("id_regex", DEFAULT_ID_REGEX))
+    if budget is not None and budget.is_known:
+        budget_origin = (
+            "listing_card"
+            if len(card_project_ids) == 1 and external_id in card_project_ids
+            else "unscoped_card"
+        )
 
     skills = _unique_clean_values(s.get_text(" ", strip=True) for s in _all(card, fields.get("skills")))
     description = _text(card, fields.get("description"))

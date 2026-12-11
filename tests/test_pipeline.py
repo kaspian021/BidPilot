@@ -688,8 +688,6 @@ async def test_transient_session_probe_error_does_not_park_authentication(tmp_pa
 
 
 def test_manual_staging_test_requires_confirmed_live_submission_and_admin(monkeypatch):
-    from types import SimpleNamespace
-
     from bidpilot import admin as admin_module
     from bidpilot import site_registry as site_registry_module
     from bidpilot import settings_store as settings_store_module

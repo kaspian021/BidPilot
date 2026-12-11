@@ -1347,6 +1347,58 @@ class HtmlMarketSource(Source):
             return None
         return clients[0][1] if len(clients) == 1 else _PlaybookLLMChain(clients)
 
+    def _manual_marketplace_access_allowed(self) -> tuple[bool, str]:
+        """Enforce the site lifecycle at the adapter boundary, not just in Telegram UI."""
+        site_id = str(getattr(type(self), "_bidpilot_manual_site_id", "") or "")
+        if not site_id:
+            return True, ""
+        try:
+            from ..site_registry import get_site_registry
+            from ..admin import is_admin
+            from ..settings_store import get_store
+
+            record = get_site_registry().get(site_id)
+            if not record:
+                return False, "این آداپتر دیگر در رجیستری سایت‌ها ثبت نیست."
+            status = str(record.get("status") or "")
+            chat_id = getattr(self, "_credential_chat_id", None)
+            if status == "published":
+                return True, ""
+            if status == "staging" and chat_id is not None and is_admin(chat_id, get_store()):
+                return True, ""
+            return False, "این سایت هنوز منتشر نشده و فقط در محیط تست ادمین قابل استفاده است."
+        except Exception:
+            log.exception("[SITE_ACCESS] manual adapter status check failed site_id=%s", site_id)
+            return False, "وضعیت مجوز این سایت قابل تأیید نیست؛ ارسال پیشنهاد متوقف شد."
+
+    def _record_manual_staging_test(self, result: SubmissionResult, project: Project) -> None:
+        """A staging test passes only after the site confirms a real proposal submission."""
+        if result.status is not SubmissionStatus.SUBMITTED:
+            return
+        site_id = str(getattr(type(self), "_bidpilot_manual_site_id", "") or "")
+        if not site_id:
+            return
+        try:
+            from ..site_registry import SiteRegistryStore, get_site_registry
+            from ..admin import is_admin
+            from ..settings_store import get_store
+
+            chat_id = getattr(self, "_credential_chat_id", None)
+            record = get_site_registry().get(site_id)
+            if not record or record.get("status") != "staging":
+                return
+            if chat_id is None or not is_admin(chat_id, get_store()):
+                log.warning("[SITE_TEST] ignored non-admin staging success site_id=%s", site_id)
+                return
+            SiteRegistryStore().record_test_success(
+                site_id,
+                admin_id=str(chat_id),
+                project_id=str(getattr(project, "external_id", "") or ""),
+            )
+        except Exception:
+            # A test attestation failure must never turn a confirmed marketplace bid into failure.
+            log.exception("[SITE_TEST] could not record successful staging test site_id=%s", site_id)
+
     async def submit_bid(
         self,
         project: Project,
@@ -1355,6 +1407,9 @@ class HtmlMarketSource(Source):
         delivery_days: int | None,
     ) -> SubmissionResult:
         """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        manual_ok, manual_reason = self._manual_marketplace_access_allowed()
+        if not manual_ok:
+            return self.fail(manual_reason)
         bid_cfg = self.settings.get("bid") or {}
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
@@ -1394,7 +1449,9 @@ class HtmlMarketSource(Source):
         if not gate_ok:
             return self.fail(gate_message)
         if self._playbook_mode() == "off":
-            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            outcome = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            self._record_manual_staging_test(outcome, project)
+            return outcome
         from ..sitepath import get_manager
 
         detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
@@ -1408,7 +1465,9 @@ class HtmlMarketSource(Source):
                 raise RuntimeError("no credentials")
             cookies = (await self.client()).cookies
         except Exception:  # noqa: BLE001 - builtin flow will report the real problem
-            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            outcome = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            self._record_manual_staging_test(outcome, project)
+            return outcome
         common = {
             "page_url": page_url,
             "base_url": self.base_url,
@@ -1439,6 +1498,7 @@ class HtmlMarketSource(Source):
                     log.info("[ROUTE] source=%s verified by a confirmed proposal", self.name)
             except Exception:  # noqa: BLE001
                 log.warning("[ROUTE] source=%s could not mark the route verified", self.name, exc_info=True)
+        self._record_manual_staging_test(outcome, project)
         return outcome
 
     async def _submit_bid_builtin(

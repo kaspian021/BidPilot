@@ -455,4 +455,3 @@ async def test_site_check_uses_registered_no_auth_mode_without_requesting_cookie
     assert result.ok is True
     assert result.method == "none"
     assert result.session_ok is True
-

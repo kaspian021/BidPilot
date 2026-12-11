@@ -1241,6 +1241,7 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     raw.pop("trust_risks", None)
     raw.pop("checked_pages", None)
     raw.pop("checked_pages", None)
+    raw.pop("checked_pages", None)
     try:
         analysis = SiteAnalysis.model_validate(raw)
     except ValidationError as exc:
@@ -1393,16 +1394,20 @@ async def screen_custom_site(base_url: str, llm: Any) -> SiteScreening:
         len(signals),
         len(risks),
     )
+    observed = "، ".join(signals[:5]) if signals else "نشانهٔ مثبتی از معیارهای بررسی‌شده در صفحات دریافت‌شده پیدا نشد"
+    missing = "، ".join(risks[:5]) if risks else "معیارهای شفافیت بررسی‌شده در صفحات عمومی موجود بودند"
+    server_trust_assessment = (
+        f"بر اساس صفحات عمومی دریافت‌شده، موارد مشاهده‌شده: {observed}. "
+        f"موارد پیدا‌نشده: {missing}. "
+        "این غربالگری، هویت حقوقی، امنیت پرداخت، خوش‌حسابی یا نبود شکایت را اثبات نمی‌کند؛ بررسی مستقل مدیر الزامی است."
+    )[:500]
     screening = screening.model_copy(
         update={
             "evidence": grounded[:8],
             "trust_signals": signals,
             "trust_risks": risks,
             "checked_pages": report_pages,
-            "trust_assessment": (
-                screening.trust_assessment.rstrip()
-                + " این بررسی فقط غربالگری اولیه از صفحات عمومی است و اعتبار حقوقی، امنیت پرداخت یا خوش‌حسابی سایت را اثبات نمی‌کند."
-            )[:500],
+            "trust_assessment": server_trust_assessment,
         }
     )
     return screening

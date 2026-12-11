@@ -64,6 +64,67 @@ def _bid_block(bid: BidPlan) -> str:
     return "\n".join(lines)
 
 
+def render_user_event(
+    event: Event,
+    *,
+    full_proposal: bool = False,
+    notify_on_skip: bool = False,
+) -> str:
+    """Compact, user-facing Telegram copy; diagnostics remain in console/admin logs."""
+    if event.kind is EventKind.NEW_PROJECT:
+        return ""
+    if event.kind is EventKind.BID_SKIPPED and not notify_on_skip:
+        return ""
+    if event.kind is EventKind.ERROR:
+        source = str(event.title or "").replace("خطا در منبع", "").strip()
+        detail = str(event.body or "")
+        analysis = analyze_error(detail)
+        lines = ["⚠️ <b>در اجرای ربات مشکلی پیش آمد</b>"]
+        if source:
+            lines.append(f"سایت: <b>{_e(source)}</b>")
+        if analysis.get("category") not in (None, "", "unknown"):
+            if analysis.get("title"):
+                lines.append(f"علت: {_e(str(analysis['title']))}")
+            if analysis.get("action"):
+                lines.append(f"اقدام پیشنهادی: {_e(str(analysis['action']))}")
+        elif any(token in detail.casefold() for token in ("readtimeout", "timeout", "timed out")):
+            lines.append("اتصال موقتاً پاسخ نداد؛ این چرخه بدون ارسال ناایمن متوقف شد و تلاش بعدی طبق زمان‌بندی انجام می‌شود.")
+        elif any(token in detail for token in ("نشست", "کوکی", "احراز هویت", "ورود به حساب")):
+            lines.append("وضعیت ورود سایت نیاز به بررسی دارد؛ از بخش «سایت‌ها» وضعیت حساب را بررسی کن.")
+        else:
+            lines.append("این چرخه با احتیاط متوقف شد. جزئیات فنی در کنسول و لاگ ادمین ثبت شده است.")
+        lines.append("<i>گزارش فنی برای جلوگیری از شلوغی در پیام تلگرام نمایش داده نمی‌شود.</i>")
+        return "\n".join(lines)
+
+    if event.kind is EventKind.DIGEST:
+        return "📊 <b>گزارش فعالیت</b>\n" + _e(truncate(event.body or event.title, 2_500))
+
+    if event.kind is EventKind.BID_SUBMITTED:
+        parts = ["🚀 <b>پیشنهاد با موفقیت ثبت شد</b>"]
+    elif event.kind is EventKind.BID_DRY_RUN:
+        parts = ["🧪 <b>پیشنهاد آماده شد؛ هنوز ارسال نشده است</b>"]
+    elif event.kind is EventKind.BID_SKIPPED:
+        parts = ["⏭ <b>این پروژه بررسی شد و پیشنهاد ارسال نشد</b>"]
+    else:
+        return _e(truncate(event.body or event.title, 500))
+
+    project = event.project or (event.bid.project if event.bid else None)
+    if project is not None:
+        parts.append(f"<b>{_e(project.title)}</b>")
+        if project.url:
+            parts.append(f"<a href=\"{_e(project.url)}\">مشاهده پروژه</a>")
+    bid = event.bid
+    if bid is not None:
+        parts.append(f"💵 قیمت پیشنهادی: <b>{_e(format_toman(bid.amount))}</b>")
+        if bid.delivery_days:
+            parts.append(f"⏱ زمان تحویل: {to_persian_digits(str(bid.delivery_days))} روز")
+        if bid.result and bid.result.message and event.kind is not EventKind.BID_SUBMITTED:
+            parts.append(_e(truncate(bid.result.message, 240)))
+        if full_proposal and bid.proposal and bid.proposal.text:
+            parts.extend(["", "<b>متن پیشنهاد</b>", _e(truncate(bid.proposal.text, 2_800))])
+    return "\n".join(parts)
+
+
 def render_event(event: Event, *, full_proposal: bool = True) -> str:
     header = {
         EventKind.NEW_PROJECT: "🆕 پروژه جدید",

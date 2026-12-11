@@ -137,7 +137,7 @@ async def check_site(
             )
 
         if hasattr(source, "allow_differential_proof"):
-            source.allow_differential_proof = bool(browser_proven)
+            source.allow_differential_proof = bool(browser_proven or creds.verified)
         _check_event(
             "site_check_started",
             logging.INFO,

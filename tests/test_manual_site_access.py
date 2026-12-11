@@ -115,3 +115,48 @@ def test_source_registry_exposes_staging_only_to_admin(monkeypatch):
         raise AssertionError("a regular user must not resolve an admin-only staging adapter")
 
     assert registry_module.get_source_class("manual-market", chat_id="admin-1") is FakeManualSource
+
+
+
+def test_admin_can_enter_staging_workspace_without_user_plan_slot(monkeypatch):
+    from types import SimpleNamespace
+
+    from bidpilot import admin as admin_module
+    from bidpilot import site_registry as site_registry_module
+    from bidpilot import sources as sources_module
+    from bidpilot import user_sites as user_sites_module
+
+    class StagingSource:
+        _bidpilot_manual_site_id = "manual-market"
+
+    selected = []
+
+    monkeypatch.setattr(user_sites_module, "user_sites", lambda *_args: ["parscoders"])
+    monkeypatch.setattr(
+        user_sites_module,
+        "set_user_sites",
+        lambda _store, _chat_id, names: selected.extend(names) or list(names),
+    )
+    monkeypatch.setattr(user_sites_module, "site_ready", lambda *_args: False)
+    monkeypatch.setattr(sources_module, "get_source_class", lambda *_args, **_kwargs: StagingSource)
+    monkeypatch.setattr(admin_module, "is_admin", lambda *_args, **_kwargs: True)
+
+    class Registry:
+        def get(self, site_id):
+            assert site_id == "manual-market"
+            return {"site_id": site_id, "status": "staging"}
+
+    monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
+
+    result = user_sites_module.toggle_user_site(
+        object(),
+        "admin-1",
+        "manual-market",
+        SimpleNamespace(max_sites=1),
+    )
+
+    assert result.ok is True
+    assert result.action == "switched"
+    assert result.sites == ["manual-market"]
+    assert result.needs_account is True
+    assert selected == ["manual-market"]

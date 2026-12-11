@@ -230,9 +230,7 @@ async def test_detail_url_stays_a_detail_page_with_related_project_links(fetch):
     """Related-project widgets must not make a canonical project URL look like a list."""
     from bidpilot.sources.discovery import _PROJECT_PATH_RE
 
-    related_links = "".join(
-        f'<a href="/project/{600 + i}/related-{i}">پروژه مرتبط {i}</a>' for i in range(3)
-    )
+    related_links = "".join(f'<a href="/project/{600 + i}/related-{i}">پروژه مرتبط {i}</a>' for i in range(3))
     detail_html = PROJECT_501.replace("</body>", f"<aside>{related_links}</aside></body>")
 
     async def with_related_projects(url: str) -> str:

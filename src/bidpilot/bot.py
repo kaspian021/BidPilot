@@ -1825,21 +1825,26 @@ class BotService:
             ]
         }
         keyboard["inline_keyboard"].append([{"text": "➕ افزودن سایت جدید", "callback_data": "sites:add"}])
-        pending = []
         try:
             from .site_registry import get_site_registry
 
-            pending = [
-                item
-                for item in get_site_registry().list(status="pending_review")
-                if str(item.get("requested_by")) == str(chat_id)
-            ]
+            requests = get_site_registry().user_requests(chat_id)
+            status_labels = {
+                "pending_admin": "در صف بررسی ادمین",
+                "in_development": "پذیرفته شده؛ در حال توسعه",
+                "staging": "در حال تست ادمین؛ هنوز عمومی نیست",
+                "published": "منتشر شده و قابل استفاده",
+                "rejected": "رد شده",
+            }
+            if requests:
+                lines.extend(["", "<b>درخواست‌های ثبت‌شدهٔ تو</b>"])
+                for item in requests[-5:]:
+                    status = status_labels.get(str(item.get("status")), str(item.get("status") or "نامشخص"))
+                    lines.append(
+                        f"• <b>{escape(str(item.get('name') or 'سایت جدید'))}</b> — {escape(status)}"
+                    )
         except Exception:
-            pending = []
-        for item in pending:
-            lines.append(
-                f"⌛ {escape(str(item.get('name') or item.get('base_url') or 'سایت جدید'))} — در انتظار بررسی مدیر"
-            )
+            log.exception("[SITES] could not read user's site requests")
         await self.send(chat_id, "\n".join(lines), keyboard)
 
     async def _cmd_site(self, chat_id: str, name: str) -> None:
@@ -1850,9 +1855,10 @@ class BotService:
         from .sources import available_sources
         from .user_sites import toggle_user_site
 
-        if name.lower() not in available_sources():
+        available = available_sources(chat_id=chat_id)
+        if name.lower() not in available:
             options = "، ".join(
-                f"{site_label(item)} = {item}" for item in available_sources() if item != "mock"
+                f"{site_label(item)} = {item}" for item in available if item != "mock"
             )
             await self.send(
                 chat_id,
@@ -2325,6 +2331,9 @@ class BotService:
         if cmd == "main":
             stats = await self._admin_stats()
             await self.send(chat_id, admin_ui.admin_main_text(stats), admin_ui.admin_main_keyboard())
+            return
+        if cmd == "sites":
+            await self._admin_sites_dashboard(chat_id)
             return
         if cmd == "users" or cmd.startswith("users:"):
             parts = cmd.split(":")

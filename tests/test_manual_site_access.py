@@ -81,7 +81,7 @@ def test_source_registry_exposes_staging_only_to_admin(monkeypatch):
     from bidpilot.sources import registry as registry_module
 
     class FakeManualSource:
-        pass
+        _bidpilot_manual_site_id = "manual-market"
 
     record = {
         "site_id": "manual-market",

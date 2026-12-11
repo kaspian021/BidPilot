@@ -456,7 +456,7 @@ def _marketplace_choices(chat_id: str | int | None = None) -> list[Choice]:
     from .sources import available_sources
 
     choices: list[Choice] = []
-    for name in available_sources(chat_id=chat_id):
+    for name in (available_sources() if chat_id is None else available_sources(chat_id=chat_id)):
         label, description = SITE_LABELS.get(
             name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot")
         )

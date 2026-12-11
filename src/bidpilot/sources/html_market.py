@@ -1385,34 +1385,6 @@ class HtmlMarketSource(Source):
             log.exception("[SITE_ACCESS] manual adapter status check failed site_id=%s", site_id)
             return False, "وضعیت مجوز این سایت قابل تأیید نیست؛ ارسال پیشنهاد متوقف شد."
 
-    def _record_manual_staging_test(self, result: SubmissionResult, project: Project) -> None:
-        """A staging test passes only after the site confirms a real proposal submission."""
-        if result.status is not SubmissionStatus.SUBMITTED:
-            return
-        site_id = str(getattr(type(self), "_bidpilot_manual_site_id", "") or "")
-        if not site_id:
-            return
-        try:
-            from ..site_registry import SiteRegistryStore, get_site_registry
-            from ..admin import is_admin
-            from ..settings_store import get_store
-
-            chat_id = getattr(self, "_credential_chat_id", None)
-            record = get_site_registry().get(site_id)
-            if not record or record.get("status") != "staging":
-                return
-            if chat_id is None or not is_admin(chat_id, get_store()):
-                log.warning("[SITE_TEST] ignored non-admin staging success site_id=%s", site_id)
-                return
-            SiteRegistryStore().record_test_success(
-                site_id,
-                admin_id=str(chat_id),
-                project_id=str(getattr(project, "external_id", "") or ""),
-            )
-        except Exception:
-            # A test attestation failure must never turn a confirmed marketplace bid into failure.
-            log.exception("[SITE_TEST] could not record successful staging test site_id=%s", site_id)
-
     async def submit_bid(
         self,
         project: Project,
@@ -1464,7 +1436,6 @@ class HtmlMarketSource(Source):
             return self.fail(gate_message)
         if self._playbook_mode() == "off":
             outcome = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
-            self._record_manual_staging_test(outcome, project)
             return outcome
         from ..sitepath import get_manager
 
@@ -1480,8 +1451,7 @@ class HtmlMarketSource(Source):
             cookies = (await self.client()).cookies
         except Exception:  # noqa: BLE001 - builtin flow will report the real problem
             outcome = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
-            self._record_manual_staging_test(outcome, project)
-            return outcome
+                return outcome
         common = {
             "page_url": page_url,
             "base_url": self.base_url,

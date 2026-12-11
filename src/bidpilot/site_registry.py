@@ -1240,6 +1240,7 @@ async def analyze_custom_site(base_url: str, llm: Any) -> SiteAnalysis:
     raw.pop("trust_signals", None)
     raw.pop("trust_risks", None)
     raw.pop("checked_pages", None)
+    raw.pop("checked_pages", None)
     try:
         analysis = SiteAnalysis.model_validate(raw)
     except ValidationError as exc:

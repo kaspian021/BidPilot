@@ -174,4 +174,3 @@ def test_expired_session_invalidates_only_the_owner_of_that_source(tmp_path, mon
     assert site_credentials("newsite", store, chat_id="300").verified is True
     assert source.credentials.verified is False
     assert source._session_proven is False
-

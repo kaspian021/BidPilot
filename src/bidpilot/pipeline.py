@@ -37,6 +37,7 @@ from .sources.base import (
     Source,
     SourceError,
     SubscriptionRequiredError,
+    TransientSourceError,
 )
 from .text import parse_days
 
@@ -242,7 +243,15 @@ class BidPipeline:
                 )
                 if not session_ok:
                     detail = session_detail or "وضعیت ورود تأیید نشد."
-                    raise SourceError(f"ارسال واقعی متوقف شد؛ احراز هویت «{source.name}» تأیید نشد: {detail}")
+                    verify_report = getattr(source, "last_verify_report", {}) or {}
+                    if verify_report.get("reason_code") == "anonymous_probe_unavailable":
+                        raise TransientSourceError(
+                            f"بررسی نشست «{source.name}» به‌دلیل خطای موقت ارتباط کامل نشد؛ "
+                            f"در این نوبت هیچ پروژه‌ای جست‌وجو یا پیشنهادی ارسال نشد. {detail}"
+                        )
+                    raise AuthenticationRequiredError(
+                        f"ارسال واقعی متوقف شد؛ احراز هویت «{source.name}» تأیید نشد: {detail}"
+                    )
 
             # A full hourly/daily/monthly cap means nothing can be sent until it frees
             # up: do not even read the marketplace (saves requests, LLM calls and the
@@ -319,9 +328,12 @@ class BidPipeline:
         except Exception as exc:  # fetch/auth failure for the whole source
             detail = str(exc).strip() or type(exc).__name__
             report.errors.append(detail)
-            report.authentication_failed = isinstance(exc, AuthenticationRequiredError) or any(
-                marker in detail.casefold()
-                for marker in ("احراز هویت", "نشست منقضی", "وارد حساب کاربری", "ورود به حساب")
+            report.authentication_failed = isinstance(exc, AuthenticationRequiredError) or (
+                not isinstance(exc, TransientSourceError)
+                and any(
+                    marker in detail.casefold()
+                    for marker in ("احراز هویت", "نشست منقضی", "وارد حساب کاربری", "ورود به حساب")
+                )
             )
             report.subscription_required = isinstance(exc, SubscriptionRequiredError) or any(
                 marker in detail.casefold()

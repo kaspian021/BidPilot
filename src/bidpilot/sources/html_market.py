@@ -459,7 +459,10 @@ class HtmlMarketSource(Source):
             ) as anonymous:
                 response = await anonymous.get(path)
         except Exception as exc:  # noqa: BLE001
-            return False, {"anonymous_probe_error": type(exc).__name__}
+            return False, {
+                "anonymous_probe_error": type(exc).__name__,
+                "anonymous_probe_timeout": isinstance(exc, (httpx.TimeoutException, TimeoutError)),
+            }
         final_path = urlsplit(str(response.url)).path.casefold()
         rejected = response.status_code in (401, 403) or bool(
             re.search(r"/(?:login|signin|sign-in)(?:/|$)", final_path)
@@ -627,9 +630,9 @@ class HtmlMarketSource(Source):
             self._invalidate_expired_session()
             _record_verify(self, False, "login_form_detected", **evidence)
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
+        previously_verified = bool(getattr(getattr(self, "credentials", None), "verified", False))
         differential_proof_allowed = bool(
-            getattr(self, "allow_differential_proof", False)
-            or getattr(getattr(self, "credentials", None), "verified", False)
+            getattr(self, "allow_differential_proof", False) or previously_verified
         )
         if differential_proof_allowed and last_status < 400:
             # A fresh browser login or previously verified cookie may use the
@@ -641,6 +644,17 @@ class HtmlMarketSource(Source):
                 self._session_proven = True
                 _record_verify(self, True, "accepted_by_anonymous_comparison", **evidence)
                 return True, "نشست پذیرفته شد: صفحه با کوکی باز می‌شود ولی بدون آن به صفحهٔ ورود می‌رود ✅"
+            if previously_verified and probe.get("anonymous_probe_timeout"):
+                # A stored, previously verified cookie is not expired merely because
+                # this cycle's anonymous comparison hit a transport error. A new
+                # browser login still needs affirmative proof before it can be trusted.
+                evidence["anonymous_comparison"] = "unavailable"
+                _record_verify(self, False, "anonymous_probe_unavailable", **evidence)
+                return (
+                    False,
+                    "بررسی موقت نشست به‌دلیل خطای ارتباطی در درخواست ناشناس کامل نشد؛ "
+                    "این خطا به‌تنهایی انقضای کوکی را ثابت نمی‌کند و در چرخهٔ بعد دوباره بررسی می‌شود.",
+                )
             evidence["anonymous_comparison"] = "inconclusive"
         if auth.get("require_auth_markers"):
             _record_verify(self, False, "no_logged_in_marker_found", **evidence)

@@ -230,9 +230,7 @@ async def test_detail_url_stays_a_detail_page_with_related_project_links(fetch):
     """Related-project widgets must not make a canonical project URL look like a list."""
     from bidpilot.sources.discovery import _PROJECT_PATH_RE
 
-    related_links = "".join(
-        f'<a href="/project/{600 + i}/related-{i}">پروژه مرتبط {i}</a>' for i in range(3)
-    )
+    related_links = "".join(f'<a href="/project/{600 + i}/related-{i}">پروژه مرتبط {i}</a>' for i in range(3))
     detail_html = PROJECT_501.replace("</body>", f"<aside>{related_links}</aside></body>")
 
     async def with_related_projects(url: str) -> str:
@@ -261,9 +259,7 @@ async def test_detail_url_stays_a_detail_page_with_related_project_links(fetch):
 
 async def test_listing_budget_found_on_a_later_page_updates_collected_project(fetch):
     """A later homepage card must backfill the budget of an already-read detail."""
-    detail_without_budget = PROJECT_501.replace(
-        '<div>بودجه: ۲۰ تا ۴۰ میلیون تومان</div>', ""
-    )
+    detail_without_budget = PROJECT_501.replace("<div>بودجه: ۲۰ تا ۴۰ میلیون تومان</div>", "")
     card_page = """
     <html><body>
       <article class="project-card">

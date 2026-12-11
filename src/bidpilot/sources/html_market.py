@@ -1214,17 +1214,20 @@ class HtmlMarketSource(Source):
                 # final filter or proposal generator as if they were project data.
                 raw["detail_scope_required"] = True
                 raw["detail_scope_found"] = False
-                return enriched.model_copy(
-                    update={
-                        "description": "",
-                        "budget": None,
-                        "skills": [],
-                        "category": None,
-                        "employer": None,
-                        "employer_deadline": "",
-                        "raw": raw,
-                    }
-                )
+                update = {
+                    "description": "",
+                    "skills": [],
+                    "category": None,
+                    "employer": None,
+                    "employer_deadline": "",
+                    "raw": raw,
+                }
+                # A budget parsed from this exact project's listing card is
+                # independently scoped evidence; failed detail extraction must
+                # not erase it along with untrusted page-wide AI fields.
+                if (enriched.raw or {}).get("budget_origin") != "listing_card":
+                    update["budget"] = None
+                return enriched.model_copy(update=update)
         return enriched
 
     async def _attach_details(self, projects: list[Project], concurrency: int) -> list[Project]:

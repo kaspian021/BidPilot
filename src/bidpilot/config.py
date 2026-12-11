@@ -82,7 +82,7 @@ class RuntimeConfig(BaseModel):
     max_bids_per_day: int = 60
     min_seconds_between_bids: int = 90
     max_projects_per_poll: int = 30
-    notify_on_skip: bool = True
+    notify_on_skip: bool = False
     #: one grouped message per cycle instead of one message per project
     notify_digest: bool = True
     notify_error_cooldown_seconds: int = 1_800
@@ -143,7 +143,7 @@ class ProposalConfig(BaseModel):
 class TelegramConfig(BaseModel):
     enabled: bool = True
     chat_ids: list[str] = Field(default_factory=list)
-    send_full_proposal: bool = True
+    send_full_proposal: bool = False
 
 
 class LLMConfig(BaseModel):

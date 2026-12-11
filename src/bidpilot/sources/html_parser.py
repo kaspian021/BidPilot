@@ -636,8 +636,20 @@ def _split_flattened_tags(text: str) -> list[str]:
     result: list[str] = []
     for chunk in chunks:
         value = clean_text(chunk).strip(" .·•-–—:")
-        if 1 < len(value) <= 60 and value not in result:
-            result.append(value)
+        if len(value) > 60:
+            # Glued run with no parenthesis boundary («Database Development
+            # توسعه چت‌بات … (AI Chatbot Development)»): split at Latin↔Persian
+            # script transitions instead of dropping the whole run.
+            pieces = re.split(
+                r"(?<=[A-Za-z0-9)])\s+(?=[\u0600-\u06FF])|(?<=[\u0600-\u06FF])\s+(?=[A-Za-z0-9])",
+                value,
+            )
+        else:
+            pieces = [value]
+        for piece in pieces:
+            piece = piece.strip(" .·•-–—:")
+            if 1 < len(piece) <= 60 and piece not in result:
+                result.append(piece)
         if len(result) >= 12:
             break
     return result

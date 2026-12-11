@@ -137,6 +137,21 @@ def test_ponisha_skills_fall_back_to_scoped_text_when_selectors_miss():
     assert enriched.budget is None
 
 
+def test_split_flattened_tags_repairs_glued_runs():
+    """A glued chunk over 60 chars with no parenthesis boundary (the live
+    765801 case) is split at Latin↔Persian script transitions instead of
+    being dropped whole."""
+    from bidpilot.sources.html_parser import _split_flattened_tags
+
+    glued = "Database Development توسعه چت‌بات هوش مصنوعی (AI Chatbot Development) Document AI (OCR+LLM)"
+
+    assert _split_flattened_tags(glued) == [
+        "Database Development",
+        "توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)",
+        "Document AI (OCR+LLM)",
+    ]
+
+
 def test_ponisha_skills_fallback_never_runs_without_project_scope():
     html = """
     <html><body>

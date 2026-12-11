@@ -108,6 +108,19 @@ _SKIP_WORDS = (
     "twitter",
 )
 
+# The site's own /project/<id> URL scheme proves a page is a project even when
+# the model momentarily claims otherwise (live: 765797 answered
+# {"is_project": false} on its own project URL and silently dropped the only
+# skill-matching candidate of the preview run).
+_PROJECT_PATH_RE = re.compile(r"/projects?/\d+", re.IGNORECASE)
+
+# Appended to the extract prompt for the one retry: temperature 0.6 samples
+# again, and spelling out the URL contradiction usually corrects the miss.
+_NOT_PROJECT_NUDGE = (
+    "\n\n# یادآوری\nاین آدرس صفحهٔ پروژهٔ همین سایت است؛ اگر متن واقعاً محتوای "
+    "یک پروژهٔ باز را دارد، is_project را true بگذار و فیلدها را استخراج کن."
+)
+
 AGENT_SYSTEM = """تو «دستیار جست‌وجوی پروژه» هستی و مثل یک فریلنسر باتجربه داخل حساب کاربری \
 یک کاربر در یک سایت فریلنسری ایرانی کار می‌کنی.
 
@@ -124,6 +137,9 @@ AGENT_SYSTEM = """تو «دستیار جست‌وجوی پروژه» هستی و
 - فهرست‌های مختلف را با هم اشتباه نگیر: فهرست مخصوص تخصص من، فهرست همه‌ی پروژه‌های باز، \
 دسته‌بندی‌ها و جست‌وجو.
 - پروژه‌های بی‌ربط به تخصص کاربر را جمع نکن (مثلاً پروژه‌ی طراحی لوگو برای یک برنامه‌نویس موبایل).
+- ربطِ حوزه‌ای به‌تنهایی کافی نیست: دست‌کم یک مهارتِ دقیق از فهرست تخصص کاربر باید \
+به‌صورت مشخص در عنوان، شرح یا برچسب‌های پروژه دیده شود؛ پروژه‌ای که فقط به حوزه‌ی \
+کاری شبیه است ولی هیچ‌کدام از مهارت‌های کاربر را ندارد، جمع نکن.
 - فقط یک کار در هر پاسخ انجام بده و فقط JSON برگردان؛ هیچ توضیح اضافه‌ای ننویس."""
 
 STEP_PROMPT = """# تخصص کاربر (منبع مجاز برای سنجش ارتباط)
@@ -970,6 +986,19 @@ class DiscoveryAgent:
             log.warning(
                 "[AI-EXTRACT][MODEL-FAILED] source=%s url=%s error=%r", self.source_name, url, str(exc)
             )
+            if _PROJECT_PATH_RE.search(url) and clean_text(page.title):
+                # Transient network (live: DNS blip dropped 765862) must not discard
+                # a canonical project page: keep it with page-derived basics and let
+                # enrichment re-read the scoped details to fill description/skills.
+                log.warning(
+                    "[AI-EXTRACT][MODEL-FAILED-FALLBACK] source=%s url=%s title=%r",
+                    self.source_name,
+                    url,
+                    page.title,
+                )
+                return self._to_project(
+                    url, {"is_project": True}, page, source_description=source_description
+                )
             return None
         raw_answer = getattr(answer, "text", answer)
         data = parse_json_object(raw_answer)
@@ -990,6 +1019,38 @@ class DiscoveryAgent:
             raw_answer,
             data,
         )
+        if data is not None and data.get("is_project") is False and _PROJECT_PATH_RE.search(url):
+            # A /project/<id> URL is the site's own proof that this page is a
+            # project; {"is_project": false} here is a false negative (live:
+            # 765797) and it silently dropped the only skill-matching candidate
+            # of the preview run. One nudged second sample usually corrects it.
+            log.warning("[AI-EXTRACT][RETRY-NOT-PROJECT] source=%s url=%s", self.source_name, url)
+            retry_data = None
+            try:
+                retried = await self._complete_json(
+                    EXTRACT_SYSTEM, prompt + _NOT_PROJECT_NUDGE, max_tokens=EXTRACT_MAX_TOKENS
+                )
+                retry_raw = getattr(retried, "text", retried)
+                retry_data = parse_json_object(retry_raw) or salvage_truncated_object(retry_raw)
+                log.log(
+                    logging.INFO
+                    if retry_data and retry_data.get("is_project") is not False
+                    else logging.WARNING,
+                    "[AI-EXTRACT][RETRY-NOT-PROJECT-RESULT] source=%s url=%s raw=%r parsed=%r",
+                    self.source_name,
+                    url,
+                    retry_raw,
+                    retry_data,
+                )
+            except Exception as exc:
+                log.warning(
+                    "[AI-EXTRACT][RETRY-NOT-PROJECT-FAILED] source=%s url=%s error=%r",
+                    self.source_name,
+                    url,
+                    str(exc),
+                )
+            if retry_data is not None and retry_data.get("is_project") is not False:
+                data = retry_data
         if not data or data.get("is_project") is False:
             log.warning(
                 "[AI-EXTRACT][REJECTED] source=%s url=%s reason=%s",

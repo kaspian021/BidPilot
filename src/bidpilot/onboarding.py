@@ -1427,9 +1427,7 @@ def readiness(store: SettingsStore) -> dict[str, Any]:
         from .user_sites import site_auth_mode
 
         auth_mode = site_auth_mode(marketplace)
-        creds_ok = auth_mode == "none" or site_credentials(
-            marketplace, store, method_default=auth_mode
-        ).ready
+        creds_ok = auth_mode == "none" or site_credentials(marketplace, store, method_default=auth_mode).ready
     return {
         "site": marketplace,
         "telegram": bool(store.get("telegram.bot_token") and store.get("telegram.chat_ids")),
@@ -1477,9 +1475,10 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
         from .user_sites import site_auth_mode
 
         auth_mode = site_auth_mode(marketplace)
-        creds_ok = auth_mode == "none" or site_credentials(
-            marketplace, store, chat_id=chat_id, method_default=auth_mode
-        ).ready
+        creds_ok = (
+            auth_mode == "none"
+            or site_credentials(marketplace, store, chat_id=chat_id, method_default=auth_mode).ready
+        )
     # Per-user profile name
     full_name = get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
     return {

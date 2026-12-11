@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 from bidpilot import admin as admin_module
 from bidpilot import site_registry as site_registry_module
 from bidpilot import settings_store as settings_store_module
@@ -76,3 +74,40 @@ def test_manual_source_fails_closed_when_request_record_disappears(monkeypatch):
     )
     assert allowed is False
     assert "رجیستری" in reason
+
+
+
+def test_source_registry_exposes_staging_only_to_admin(monkeypatch):
+    from bidpilot.sources import registry as registry_module
+
+    class FakeManualSource:
+        pass
+
+    record = {
+        "site_id": "manual-market",
+        "base_url": "https://manual-market.example",
+        "status": "staging",
+    }
+
+    class Registry:
+        def manual_sites(self, *, include_staging=False):
+            return [record] if include_staging else []
+
+    monkeypatch.setattr(registry_module, "_REGISTRY", {"manual-market": FakeManualSource})
+    monkeypatch.setattr(registry_module, "_load_builtin", lambda: None)
+    monkeypatch.setattr(registry_module, "_manual_record", lambda _site_id: record)
+    monkeypatch.setattr(registry_module, "_is_admin", lambda chat_id=None: str(chat_id) == "admin-1")
+    monkeypatch.setattr(registry_module, "_load_manual_adapter", lambda _record: FakeManualSource)
+    monkeypatch.setattr(site_registry_module, "get_site_registry", lambda: Registry())
+
+    assert "manual-market" not in registry_module.available_sources(chat_id="regular-user")
+    assert "manual-market" in registry_module.available_sources(chat_id="admin-1")
+
+    try:
+        registry_module.get_source_class("manual-market", chat_id="regular-user")
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("a regular user must not resolve an admin-only staging adapter")
+
+    assert registry_module.get_source_class("manual-market", chat_id="admin-1") is FakeManualSource

@@ -102,8 +102,10 @@ def _load_manual_adapter(record: dict[str, Any]) -> type[Source] | None:
         return None
 
     cls = _REGISTRY.get(site_id)
-    if cls is None or not isinstance(cls, type) or not issubclass(cls, Source):
-        log.error("[SITE_REGISTRY] package did not register a Source adapter site_id=%s", site_id)
+    from .html_market import HtmlMarketSource
+
+    if cls is None or not isinstance(cls, type) or not issubclass(cls, HtmlMarketSource):
+        log.error("[SITE_REGISTRY] manual adapter must subclass HtmlMarketSource site_id=%s", site_id)
         return None
     if not getattr(cls, "_bidpilot_manual_adapter", False):
         log.error("[SITE_REGISTRY] adapter missing manual-adapter declaration site_id=%s", site_id)
@@ -120,6 +122,12 @@ def _load_manual_adapter(record: dict[str, Any]) -> type[Source] | None:
     bid = settings.get("bid") or {}
     if bid.get("enabled") is not True:
         log.error("[SITE_REGISTRY] manual adapter has no explicit bid-enabled config site_id=%s", site_id)
+        return None
+    if str(bid.get("playbook") or "off").strip().lower() not in {"off", "false", "no", "0"}:
+        log.error("[SITE_REGISTRY] manual adapter must use its hand-written submission flow site_id=%s", site_id)
+        return None
+    if getattr(cls, "_bidpilot_manual_adapter", False) is not True:
+        log.error("[SITE_REGISTRY] adapter missing manual-adapter declaration site_id=%s", site_id)
         return None
     cls._bidpilot_manual_site_id = site_id
     return cls

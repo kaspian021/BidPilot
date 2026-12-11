@@ -950,7 +950,7 @@ def parse_project_card(
         published_at=parse_published(_text(card, fields.get("published_at")) or card_text),
         raw={
             "budget_text": budget_text,
-            "budget_origin": "listing_card" if budget is not None and budget.is_known else "not_found",
+            "budget_origin": budget_origin,
         },
     )
 

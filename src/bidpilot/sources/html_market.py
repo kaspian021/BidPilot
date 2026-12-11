@@ -601,7 +601,19 @@ class HtmlMarketSource(Source):
         if _looks_like_login_page(html, auth):
             _record_verify(self, False, "login_form_detected", **evidence)
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
-        if getattr(self, "allow_differential_proof", False) and last_status < 400:
+        # The cookie comparison is a live test, so it is also how a session the browser
+        # proved earlier is re-validated later (/run, /market, every scan). Without this a
+        # client-rendered site (no text markers) rejected a perfectly good stored session
+        # and sent the user back to log in again — an endless loop.
+        proof_basis = (
+            "browser_just_proved"
+            if getattr(self, "allow_differential_proof", False)
+            else "previously_verified"
+            if getattr(getattr(self, "credentials", None), "verified", False)
+            else ""
+        )
+        evidence["differential_proof_basis"] = proof_basis or "none"
+        if proof_basis and last_status < 400:
             # The browser just proved this very login. A page that opens with the
             # cookie but turns an anonymous visitor away shows the HTTP adapter can
             # use the session even when the server-rendered HTML has no text markers

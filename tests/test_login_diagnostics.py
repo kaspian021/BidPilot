@@ -98,14 +98,14 @@ def test_successful_check_has_no_failure_code():
 # ----------------------------------------------------------- verify_session
 
 
-def make_source(handler, *, auth=None, allow_differential=False):
+def make_source(handler, *, auth=None, allow_differential=False, verified=False):
     source = object.__new__(html_market.HtmlMarketSource)
     source.name = "newsite"
     source.settings = {
         "base_url": "https://newsite.example",
         "auth": auth or {"mode": "cookie", "check_path": "/dashboard", "require_auth_markers": True},
     }
-    source.credentials = SimpleNamespace(ready=True, verified_ready=True, method="cookie", verified=True)
+    source.credentials = SimpleNamespace(ready=True, verified_ready=True, method="cookie", verified=verified)
     source.config = SimpleNamespace(runtime=SimpleNamespace(request_timeout_seconds=5, user_agent="t"))
     source._login_route_gate = lambda: (True, "")
     source._session_proven = False
@@ -226,3 +226,35 @@ async def test_anonymous_probe_never_sends_the_users_credentials(monkeypatch):
     assert rejected and info["anonymous_status"] == 401
     assert "authorization" not in seen["headers"] and "cookie" not in seen["headers"]
     assert "SECRET" not in repr(seen["headers"])
+
+
+@pytest.mark.asyncio
+async def test_previously_verified_session_is_revalidated_without_asking_for_login_again(monkeypatch):
+    """/run and /market re-check the stored session; a client-rendered site must not bounce the user."""
+    shell = "<html><body><div id='__next'></div></body></html>"
+
+    def anonymous(request):
+        return httpx.Response(302, headers={"location": "/users/login"}) if request.url.path == "/dashboard" else httpx.Response(200, text="login")
+
+    source = make_source(lambda request: httpx.Response(200, text=shell), allow_differential=False, verified=True)
+    _anonymous_transport(monkeypatch, anonymous)
+
+    ok, _ = await source.verify_session()
+
+    assert ok
+    assert source.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
+    assert source.last_verify_report["differential_proof_basis"] == "previously_verified"
+
+
+@pytest.mark.asyncio
+async def test_expired_verified_session_is_still_rejected(monkeypatch):
+    """The comparison is live: once the server treats the cookie like no cookie, the proof is gone."""
+    shell = "<html><body><div id='__next'></div></body></html>"
+    same = lambda request: httpx.Response(200, text=shell)  # noqa: E731 - cookie makes no difference
+    source = make_source(same, allow_differential=False, verified=True)
+    _anonymous_transport(monkeypatch, same)
+
+    ok, _ = await source.verify_session()
+
+    assert not ok
+    assert source.last_verify_report["reason_code"] == "no_logged_in_marker_found"

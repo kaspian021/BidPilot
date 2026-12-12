@@ -1821,21 +1821,22 @@ class BotService:
             ]
         }
         keyboard["inline_keyboard"].append([{"text": "➕ افزودن سایت جدید", "callback_data": "sites:add"}])
-        pending = []
         try:
-            from .site_registry import get_site_registry
+            from .site_registry import STAGE_TITLES, get_site_registry
 
-            pending = [
+            mine = [
                 item
-                for item in get_site_registry().list(status="pending_review")
-                if str(item.get("requested_by")) == str(chat_id)
+                for item in get_site_registry().list()
+                if str(item.get("requested_by")) == str(chat_id) and item.get("status") != "approved"
             ]
         except Exception:
-            pending = []
-        for item in pending:
-            lines.append(
-                f"⌛ {escape(str(item.get('name') or item.get('base_url') or 'سایت جدید'))} — در انتظار بررسی مدیر"
-            )
+            mine = []
+        if mine:
+            lines.append("")
+            lines.append("<b>درخواست‌های من</b>")
+        for item in mine:
+            title = STAGE_TITLES.get(str(item.get("status")), "")
+            lines.append(f"{title} — {escape(str(item.get('name') or item.get('base_url') or 'سایت'))}")
         await self.send(chat_id, "\n".join(lines), keyboard)
 
     async def _cmd_site(self, chat_id: str, name: str) -> None:
@@ -1843,13 +1844,11 @@ class BotService:
         if not name:
             await self._cmd_sites(chat_id)
             return
-        from .sources import available_sources
-        from .user_sites import toggle_user_site
+        from .user_sites import registered_sites, toggle_user_site
 
-        if name.lower() not in available_sources():
-            options = "، ".join(
-                f"{site_label(item)} = {item}" for item in available_sources() if item != "mock"
-            )
+        visible = registered_sites(chat_id=chat_id, store=self.store)
+        if name.lower() not in visible:
+            options = "، ".join(f"{site_label(item)} = {item}" for item in visible if item != "mock")
             await self.send(
                 chat_id,
                 f"⚠️ سایت «{escape(name)}» ثبت نشده است.\nسایت‌های موجود: {escape(options)}\n\n/sites",
@@ -1861,6 +1860,9 @@ class BotService:
 
         reset_secret_cache()
         label = site_label(result.site)
+        if result.action == "refused_unavailable":
+            await self.send(chat_id, "⚠️ این سایت هنوز برای کاربران فعال نیست.", self._home_keyboard())
+            return
         if result.action == "refused_limit":
             await self.send(
                 chat_id,
@@ -3869,27 +3871,17 @@ class BotService:
         result = getattr(source, "last_discovery", None)
         error = str(getattr(source, "last_discovery_error", "") or "")
         if result is not None and project_count:
-            return (
-                "🧭 <b>جست‌وجوی هوشمند در سایت</b>\n"
-                f"• {result.pages_read} صفحه خوانده شد، {len(result.visited)} آدرس باز شد\n"
-                f"• {project_count} پروژه پیدا شد ({result.llm_calls} درخواست به مدل)\n"
-                "<i>مدل خودش فهرست‌ها و صفحه‌ی پروژه‌ها را با حساب تو خوانده است.</i>"
-            )
+            return f"🧭 {project_count} پروژه از سایت خوانده شد."
         if error:
             # a failed search must not be reported as «nothing found»
             from .sources.discovery import friendly_llm_error
 
             return (
-                "⚠️ <b>جست‌وجوی هوشمند انجام نشد</b> — با سلکتورهای ثابت سایت ادامه دادم.\n"
-                f"{escape(friendly_llm_error(error))}\n"
-                "<i>جزئیات کامل در لاگ است؛ /test یا /llm را هم ببین.</i>"
+                "⚠️ جست‌وجوی هوشمند الان انجام نشد؛ با روش ثابت ادامه دادم.\n"
+                f"{escape(friendly_llm_error(error))}"
             )
         if result is not None:
-            return (
-                "🧭 <b>جست‌وجوی هوشمند در سایت</b>\n"
-                f"• {result.pages_read} صفحه خوانده شد، {result.llm_calls} درخواست به مدل\n"
-                "• صفحه‌ها را خواندم ولی پروژه‌ی مرتبطی پیدا نشد."
-            )
+            return "🧭 سایت را خواندم ولی پروژهٔ مرتبطی پیدا نشد."
         return ""
 
     # ----------------------------------------------------------------- flows
@@ -4324,53 +4316,68 @@ class BotService:
         self._site_add_waiting.add(str(chat_id))
         await self.send(
             chat_id,
-            "➕ <b>افزودن سایت فریلنسری جدید</b>\n"
-            "آدرس اصلی سایت را بفرست؛ فقط دامنه با HTTPS، مثل:\n"
-            "<code>https://example.com</code>\n\n"
-            "نام سایت را هوش مصنوعی از صفحات عمومی تشخیص می‌دهد. "
-            "بعد از تحلیل، درخواست برای تأیید مدیر ارسال می‌شود.\n"
-            "لغو: /cancel",
+            "➕ <b>درخواست سایت جدید</b>\n"
+            "نام و لینک سایت را در یک پیام بفرست:\n"
+            "<code>پونیشا | https://ponisha.ir</code>\n\n"
+            "درخواستت بررسی می‌شود و اگر تأیید شد، مسیر ارسال پیشنهاد همان سایت "
+            "را اختصاصی طراحی می‌کنیم و خبرت می‌کنیم.\n"
+            "<i>انصراف: /cancel</i>",
         )
+
+    async def _system_llm_client(self, requester: str):
+        """LLM for site assessment: system key first, then an admin's, never required from the user."""
+        from .llm_providers import build_client
+        from .profile_import import _provider_for_user, _provider_from_settings
+
+        provider, cfg = await _provider_from_settings(self.store)
+        candidates = [(provider, cfg)]
+        for admin_chat in self._admin_chats():
+            candidates.append(await _provider_for_user(self.store, admin_chat))
+        candidates.append(await _provider_for_user(self.store, requester))
+        for provider, cfg in candidates:
+            if provider is not None:
+                try:
+                    return build_client(provider, cfg)
+                except Exception:
+                    continue
+        return None
+
+    def _admin_chats(self) -> list[str]:
+        try:
+            return [str(x) for x in self.store.get_list("telegram.chat_ids") if self._require_admin(str(x))]
+        except Exception:
+            return []
 
     async def _process_site_add_input(self, chat_id: str, raw: str) -> None:
-        from .site_registry import SiteAnalysis, SiteRegistryStore, analyze_custom_site, validate_site_url
+        from . import site_requests as sreq
+        from .site_registry import get_site_registry
 
         self._site_add_waiting.discard(str(chat_id))
-        value = raw.strip()
-        # Optional display-name override: https://domain.tld | My Site
-        parts = value.split("|", 1)
-        url_text = parts[0].strip()
-        requested_name = parts[1].strip() if len(parts) > 1 else ""
-        await self.send(
-            chat_id,
-            "⌛ <b>در حال بررسی و تحلیل سایت</b>\n"
-            "اعتبارسنجی دامنه، بررسی صفحات عمومی و تشخیص بازار پروژه در حال انجام است.\n"
-            "تا پایان بررسی، سایت در فهرست Market فعال نمی‌شود.",
-        )
-        client = None
         try:
-            base_url = validate_site_url(url_text)
-            from .llm_providers import build_client
-            from .profile_import import _provider_for_user
-
-            provider, llm_cfg = await _provider_for_user(self.store, str(chat_id))
-            if provider is None:
-                raise ValueError("برای تحلیل سایت ابتدا کلید هوش مصنوعی خودت را در /llm تأیید کن.")
-            client = build_client(provider, llm_cfg)
-            analysis = await analyze_custom_site(base_url, client)
-            if requested_name:
-                analysis = SiteAnalysis.model_validate(
-                    analysis.model_copy(update={"site_name": requested_name}).model_dump()
-                )
-            record = SiteRegistryStore().create_pending(base_url, analysis, requested_by=str(chat_id))
-        except Exception as exc:
-            log.info("[SITE_DISCOVERY] rejected chat=%s error_type=%s", chat_id, type(exc).__name__)
+            name, url_text = sreq.parse_request(raw)
+            base_url = sreq.validate_for_request(url_text)
+        except ValueError as exc:
             await self.send(
                 chat_id,
-                "❌ <b>سایت برای ثبت تأیید نشد.</b>\n"
-                f"{escape(str(exc)[:400])}\n\n"
-                "هیچ حساب یا اطلاعات محرمانه‌ای دریافت یا ذخیره نشده است.",
+                f"⚠️ {escape(str(exc))}\n\nدوباره امتحان کن: /addsite",
+                {"inline_keyboard": [[{"text": "➕ تلاش دوباره", "callback_data": "sites:add"}]]},
             )
+            return
+        name = name or sreq.default_name(base_url)
+        await self.send(chat_id, "⌛ درخواستت را بررسی می‌کنم؛ چند لحظه…")
+        client = None
+        try:
+            client = await self._system_llm_client(str(chat_id))
+            analysis, report = await sreq.assess_request(base_url, client)
+            record = get_site_registry().create_request(
+                base_url, name=name, requested_by=str(chat_id), report=report, analysis=analysis
+            )
+        except ValueError as exc:
+            await self.send(chat_id, f"⚠️ {escape(str(exc))}", self._home_keyboard())
+            return
+        except Exception as exc:
+            log.info("[SITE_REQUEST] failed chat=%s error_type=%s", chat_id, type(exc).__name__)
+            await self.send(chat_id, "⚠️ ثبت درخواست الان ممکن نشد. کمی بعد دوباره تلاش کن.")
             return
         finally:
             if client is not None:
@@ -4378,182 +4385,105 @@ class BotService:
                     await client.aclose()
                 except Exception:
                     pass
-
-        site_id = str(record["site_id"])
+        await self.send(
+            chat_id,
+            f"✅ <b>درخواست «{escape(str(record['name']))}» ثبت شد.</b>\n"
+            "مدیر بررسی می‌کند و در هر مرحله همین‌جا خبرت می‌کنم.\n"
+            "وضعیت درخواست‌ها: /sites",
+            self._home_keyboard(),
+        )
         admin_markup = {
             "inline_keyboard": [
-                [
-                    {
-                        "text": "✅ انتشار سایت (فقط مشاهده)",
-                        "callback_data": f"site-review:approve:{site_id}",
-                    },
-                    {"text": "❌ رد درخواست", "callback_data": f"site-review:reject:{site_id}"},
-                ]
+                [{"text": "🔎 بررسی درخواست", "callback_data": f"site-review:view:{record['site_id']}"}]
             ]
         }
-        login_profile = analysis.login_profile
-        login_method_lines: list[str] = []
-        if login_profile is not None and login_profile.methods:
-            for method in login_profile.methods:
-                inputs = [item.label for phase in method.phases for item in phase.inputs]
-                login_method_lines.append(
-                    f"• {escape(method.label)}: "
-                    f"{escape(method.description)}؛ فیلدها: "
-                    f"{escape('، '.join(inputs))}"
-                )
-        elif login_profile is not None:
-            inputs = [item.label for phase in login_profile.phases for item in phase.inputs]
-            login_method_lines.append("• روش مشاهده‌شده: " + escape("، ".join(inputs)))
-        login_methods_text = (
-            "\n".join(login_method_lines)
-            if login_method_lines
-            else "روش ورود هنگام اتصال حساب و با بررسی زندهٔ فرم سایت تشخیص داده می‌شود."
-        )
-        detail = (
-            "🧪 <b>تحلیل سایت کامل شد — منتظر تأیید مدیر</b>\n"
-            f"نام: <b>{escape(str(record['name']))}</b>\n"
-            f"دامنه: <code>{escape(str(record['base_url']))}</code>\n"
-            f"شناسه: <code>{escape(site_id)}</code>\n"
-            f"اطمینان AI: {float(analysis.confidence):.0%}\n"
-            f"صفحه ورود: <code>{escape(analysis.login_path)}</code>\n"
-            "روش ورود: تشخیص زنده هنگام اتصال حساب\n"
-            + login_methods_text
-            + "\nدر مرحله ثبت سایت هیچ رمز یا کد ورودی دریافت نمی‌شود؛ فرم واقعی هنگام اتصال حساب بررسی خواهد شد.\n"
-            + f"فهرست پروژه‌ها: <code>{escape(analysis.listing_path)}</code>\n"
-            f"وضعیت فرم پیشنهاد: <b>{'آماده آزمون نهایی' if analysis.bid_ready else 'فقط مشاهده'}</b>\n"
-            f"نتیجه بررسی فرم: {escape(analysis.bid_validation_note)}\n"
-            f"ارزیابی عمومی اعتبار: {escape(analysis.trust_assessment)}\n"
-            "صفحات شفافیت پیدا‌شده: "
-            + (
-                "، ".join(escape(item) for item in analysis.trust_signals)
-                if analysis.trust_signals
-                else "هیچ صفحهٔ مشخصی از فهرست معیارها پیدا نشد"
-            )
-            + "\n"
-            "مواردی که در صفحات عمومی پیدا نشد: "
-            + (
-                "، ".join(escape(item) for item in analysis.trust_risks)
-                if analysis.trust_risks
-                else "موردی از فهرست معیارهای عمومی شناسایی نشد"
-            )
-            + "\n"
-            "تذکر: این بررسی فقط نشانه‌های قابل مشاهدهٔ وب‌سایت را می‌سنجد و اعتبار واقعی، سابقهٔ شکایت، "
-            "توان مالی یا پرداخت امن را اثبات نمی‌کند؛ پیش از انتشار، مدیر باید مستقلاً بررسی کند.\n"
-            "انتشار سایت به‌تنهایی اجازه ارسال پیشنهاد نمی‌دهد؛ ارسال زنده خاموش می‌ماند و فقط پس از "
-            "آزمون مستقل و فعال‌سازی جداگانه توسط مدیر روشن می‌شود."
-        )
-        await self.send(chat_id, detail)
-        admins = [str(x) for x in self.store.get_list("telegram.chat_ids") if self._require_admin(str(x))]
-        if str(chat_id) in admins:
+        for admin_chat in self._admin_chats():
             await self.send(
-                chat_id, "📥 <b>درخواست جدید آماده بررسی مدیر است.</b>\n\n" + detail, admin_markup
+                admin_chat,
+                f"📥 <b>درخواست سایت جدید</b>\n{escape(str(record['name']))} — {escape(str(record['base_url']))}",
+                admin_markup,
             )
-        else:
-            for admin_chat in admins:
-                await self.send(
-                    admin_chat, "📥 <b>درخواست جدید سایت برای بررسی مدیر</b>\n\n" + detail, admin_markup
-                )
+
+    def _home_keyboard(self) -> dict:
+        return {"inline_keyboard": [[{"text": "🏠 سایت‌ها", "callback_data": "cmd:sites"}]]}
+
+    async def _notify_requester(self, record: dict, stage: str, admin_chat: str, note: str = "") -> None:
+        from .site_requests import requester_message
+
+        requester = str(record.get("requested_by") or "")
+        text = requester_message(record, stage, note)
+        if requester and requester != str(admin_chat) and text:
+            await self.send(requester, text, self._home_keyboard())
 
     async def _site_review_callback(self, chat_id: str, data: str) -> None:
-        if not self._require_admin(str(chat_id)):
-            await self.send(chat_id, "⛔ فقط مدیر ربات می‌تواند سایت جدید را تأیید یا رد کند.")
-            return
-        try:
-            from .site_registry import SiteRegistryStore
-            from .sources import available_sources
+        from . import site_requests as sreq
+        from .site_registry import STATUS_PENDING, get_site_registry
 
-            parts = data.split(":")
-            if len(parts) != 3 or parts[1] not in {"approve", "reject", "bid-on", "bid-off"}:
-                await self.send(chat_id, "درخواست بررسی معتبر نیست.")
+        if not self._require_admin(str(chat_id)):
+            await self.send(chat_id, "⛔ این بخش فقط برای مدیر است.")
+            return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        site_id = parts[2] if len(parts) > 2 else ""
+        action = {"approve": "accept"}.get(action, action)
+        registry = get_site_registry()
+        try:
+            if action == "list":
+                records = [r for r in registry.list() if r.get("status") != "rejected"] or []
+                records.sort(key=lambda r: (r.get("status") != STATUS_PENDING, str(r.get("created_at"))))
+                await self.send(chat_id, sreq.admin_list_text(records), sreq.admin_list_keyboard(records))
                 return
-            action, site_id = parts[1], parts[2]
-            registry = SiteRegistryStore()
-            if action == "approve":
-                record = registry.approve(site_id, admin_id=str(chat_id))
-                # Only approved sites appear in /market; they remain read-only for bids.
-                available_sources()
-                markup = None
-                if record.get("bid_ready"):
-                    markup = {
-                        "inline_keyboard": [
-                            [
-                                {
-                                    "text": "فعال‌سازی پس از آزمون مستقل (فقط مدیر دوم)",
-                                    "callback_data": f"site-review:bid-on:{site_id}",
-                                }
-                            ]
-                        ]
-                    }
-                await self.send(
-                    chat_id,
-                    f"✅ سایت «{escape(str(record['name']))}» منتشر شد و در Sites و Market قرار گرفت.\n"
-                    "ارسال پیشنهاد هنوز خاموش است؛ ابتدا ورود و فرم را با حساب آزمایشی بررسی کن.",
-                    markup,
+            if action == "view":
+                record = registry.get(site_id)
+                if not record:
+                    await self.send(chat_id, "درخواست پیدا نشد.")
+                    return
+                await self.send(chat_id, sreq.admin_report_text(record), sreq.admin_detail_keyboard(record))
+                return
+            admin_id = str(chat_id)
+            if action == "accept":
+                record = registry.accept_for_integration(site_id, admin_id=admin_id)
+                stage = "approved_for_integration"
+                guide = f"\n\nبرای ساخت مسیر اختصاصی:\n<code>bidpilot site-scaffold {escape(site_id)}</code>"
+            elif action == "test":
+                record = registry.start_testing(site_id, admin_id=admin_id)
+                stage, guide = (
+                    "testing",
+                    "\n\nسایت فقط برای خودت فعال است؛ پیشنهاد واقعی روی پروژه واقعی بفرست.",
                 )
-            elif action == "bid-on":
-                record = registry.enable_bidding(site_id, admin_id=str(chat_id))
-                available_sources()
-                markup = {
-                    "inline_keyboard": [
-                        [
-                            {
-                                "text": "⛔ خاموش‌کردن فوری ارسال خودکار",
-                                "callback_data": f"site-review:bid-off:{site_id}",
-                            }
-                        ]
-                    ]
-                }
-                await self.send(
-                    chat_id,
-                    f"✅ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» فعال شد. "
-                    "در صورت مشاهده هر رفتار اشتباه، با دکمه زیر فوراً آن را خاموش کن.",
-                    markup,
+            elif action == "live":
+                record = registry.go_live(site_id, admin_id=admin_id)
+                stage, guide = "live", ""
+            elif action == "suspend":
+                record = registry.back_to_testing(site_id, admin_id=admin_id)
+                stage, guide = "testing", "\n\nسایت از دسترس کاربران خارج شد."
+            elif action == "reject":
+                record = registry.reject_request(
+                    site_id, admin_id=admin_id, reason="مطابق سیاست‌های ربات نبود"
                 )
-            elif action == "bid-off":
-                record = registry.disable_bidding(site_id, admin_id=str(chat_id))
-                available_sources()
-                markup = None
-                if record.get("bid_ready"):
-                    markup = {
-                        "inline_keyboard": [
-                            [
-                                {
-                                    "text": "فعال‌سازی مجدد پس از آزمون (فقط مدیر دوم)",
-                                    "callback_data": f"site-review:bid-on:{site_id}",
-                                }
-                            ]
-                        ]
-                    }
-                await self.send(
-                    chat_id,
-                    f"⛔ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» خاموش شد؛ سایت فقط برای مشاهده فعال است.",
-                    markup,
-                )
+                stage, guide = "rejected", ""
             else:
-                record = registry.reject(site_id, admin_id=str(chat_id), reason="رد توسط مدیر")
-                await self.send(chat_id, f"❌ درخواست سایت «{escape(str(record['name']))}» رد شد.")
-            requester = str(record.get("requested_by") or "")
-            if requester and requester != str(chat_id):
-                if action == "approve":
-                    message = (
-                        f"✅ سایت «{escape(str(record['name']))}» منتشر شد و اکنون در /sites و /market قابل انتخاب است. "
-                        "ارسال خودکار پیشنهاد تا فعال‌سازی جداگانه مدیر خاموش است."
-                    )
-                elif action == "bid-on":
-                    message = (
-                        f"✅ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» با مجوز مدیر فعال شد."
-                    )
-                elif action == "bid-off":
-                    message = f"⛔ ارسال خودکار پیشنهاد برای «{escape(str(record['name']))}» خاموش شد."
-                else:
-                    message = f"❌ درخواست افزودن سایت «{escape(str(record['name']))}» توسط مدیر رد شد."
-                await self.send(requester, message)
-            try:
-                self._log_admin_action(chat_id, f"site_{action}", site_id=site_id, requested_by=requester)
-            except Exception:
-                pass
-        except Exception as exc:
-            await self.send(chat_id, f"⚠️ بررسی سایت انجام نشد: {escape(str(exc)[:300])}")
+                await self.send(chat_id, "درخواست معتبر نیست.")
+                return
+        except (KeyError, ValueError) as exc:
+            await self.send(chat_id, f"⚠️ {escape(str(exc.args[0] if exc.args else exc))}")
+            return
+        from .sources import available_sources
+
+        available_sources()
+        await self.send(
+            chat_id,
+            f"✅ انجام شد.\n\n{sreq.admin_report_text(record)}{guide}",
+            sreq.admin_detail_keyboard(record),
+        )
+        if stage != "testing" or action == "test":
+            await self._notify_requester(
+                record, stage, chat_id, "مطابق سیاست‌های ربات نبود" if stage == "rejected" else ""
+            )
+        try:
+            self._log_admin_action(chat_id, f"site_{action}", site_id=site_id)
+        except Exception:
+            pass
 
     # ---------------------------------------------------- AI-guided site login
     async def _connect_marketplace_site(self, chat_id: str, site: str) -> bool:
@@ -4922,7 +4852,7 @@ class BotService:
                 f"🔐 هنوز نشست «{escape(site_label(site_name))}» متصل نیست؛ /market را برای همین سایت کامل کن.",
             )
             return False
-        await self.send(chat_id, f"🔐 حالا ورود به «{escape(site_label(site_name))}» را بررسی می‌کنم…")
+        self._log(f"checking session for {site_name} chat={chat_id}")
         try:
             check = await check_site(
                 self.store,

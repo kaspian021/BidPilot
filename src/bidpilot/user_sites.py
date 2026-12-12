@@ -19,16 +19,30 @@ from .subscriptions.entitlements import Entitlements
 DEFAULT_SITE = "parscoders"
 
 
-def registered_sites(*, include_mock: bool = True) -> list[str]:
+def registered_sites(
+    *, include_mock: bool = True, chat_id: str | int | None = None, store: SettingsStore | None = None
+) -> list[str]:
+    """Registered marketplaces. With ``chat_id`` only those that user may see.
+
+    A site that is still being reviewed or built is registered (so the developer can run it)
+    but invisible; a site under test is visible to administrators only.
+    """
     from .sources import available_sources
 
     names = list(available_sources())
+    if chat_id is not None:
+        from .admin import is_admin
+        from .site_registry import get_site_registry, site_visible
+
+        stages = get_site_registry().stage_map()
+        admin = is_admin(chat_id, store)
+        names = [n for n in names if site_visible(n, admin=admin, stages=stages)]
     return names if include_mock else [n for n in names if n != "mock"]
 
 
 def user_sites(store: SettingsStore, chat_id: str | int) -> list[str]:
     """The user's selected marketplaces, in priority order (never empty)."""
-    known = set(registered_sites())
+    known = set(registered_sites(chat_id=chat_id, store=store))
     raw = get_user(store, chat_id, "marketplace.names")
     names = [str(n).strip().lower() for n in raw] if isinstance(raw, (list, tuple)) else []
     if not names:
@@ -48,7 +62,7 @@ def user_sites(store: SettingsStore, chat_id: str | int) -> list[str]:
 
 def set_user_sites(store: SettingsStore, chat_id: str | int, names: list[str]) -> list[str]:
     """Persist the selection; the first site is also the user's primary site."""
-    known = set(registered_sites())
+    known = set(registered_sites(chat_id=chat_id, store=store))
     clean: list[str] = []
     for name in names:
         n = str(name).strip().lower()
@@ -154,6 +168,8 @@ def toggle_user_site(store: SettingsStore, chat_id: str | int, site: str, ent: E
     """
     site = str(site).strip().lower()
     current = user_sites(store, chat_id)
+    if site not in registered_sites(chat_id=chat_id, store=store):
+        return ToggleResult(False, "refused_unavailable", current, site)
     if site in current:
         if len(current) == 1:
             return ToggleResult(False, "refused_last", current, site)

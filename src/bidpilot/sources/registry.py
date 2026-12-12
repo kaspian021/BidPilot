@@ -52,7 +52,23 @@ def _load_builtin() -> None:
     if _BUILTINS_LOADED:
         return
     _BUILTINS_LOADED = True
+    # A site package added by a developer (sources/<name>/ with its adapter) is picked up
+    # without touching this file; a broken package must never take the other sites down.
+    import importlib
+    import logging
+    import pkgutil
+    from pathlib import Path
+
     from . import karlancer, mock, parscoders, ponisha  # noqa: F401
+
+    for module in pkgutil.iter_modules([str(Path(__file__).parent)]):
+        if module.ispkg and not module.name.startswith("_"):
+            try:
+                importlib.import_module(f"{__package__}.{module.name}")
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "[SITE_PACK] could not load sources/%s", module.name, exc_info=True
+                )
 
 
 def _load_custom() -> None:

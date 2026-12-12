@@ -378,6 +378,57 @@ def site_scaffold_cmd(site_id: str) -> None:
     console.print("حالا آداپتر/کانفیگ را کامل کن، سپس در پنل ادمین «شروع آزمون» را بزن.")
 
 
+@app.command("probe-page")
+def probe_page_cmd(
+    url: str,
+    cookie: str = typer.Option("", "--cookie", help="اختیاری: هدر Cookie (چاپ نمی‌شود)"),
+) -> None:
+    """بررسی اینکه بودجه/قیمت یک صفحه در HTML سرور هست یا فقط بعد از اجرای جاوااسکریپت ساخته می‌شود."""
+    import json as _json
+    import re as _re
+
+    import httpx
+
+    headers = {"User-Agent": "Mozilla/5.0 BidPilot-probe", "Accept-Language": "fa-IR,fa;q=0.9"}
+    if cookie:
+        headers["Cookie"] = cookie
+    resp = httpx.get(url, headers=headers, follow_redirects=True, timeout=30.0)
+    html = resp.text
+    console.print(f"وضعیت: {resp.status_code} — حجم HTML: {len(html)} نویسه — آدرس نهایی: {resp.url}")
+    amounts = _re.findall(r"\d{1,3}(?:,\d{3})+\s*(?:تومان|ریال)?", html)
+    console.print(f"مبلغ‌های متنی در HTML (مثل 60,000,000): {len(amounts)} → {sorted(set(amounts))[:8]}")
+    m = _re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, _re.S)
+    if not m:
+        console.print("__NEXT_DATA__: ندارد (داده‌ها بعد از بارگذاری با API می‌آیند)")
+        return
+    try:
+        data = _json.loads(m.group(1))
+    except ValueError:
+        console.print("__NEXT_DATA__: هست ولی JSON معتبر نیست")
+        return
+    console.print(f"__NEXT_DATA__: دارد ({len(m.group(1))} نویسه)")
+    hits: list[tuple[str, object]] = []
+
+    def walk(node, path=""):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                where = f"{path}.{key}" if path else str(key)
+                if _re.search(r"budget|price|amount|cost|min|max|bid", str(key), _re.I) and isinstance(
+                    value, (int, float, str)
+                ):
+                    hits.append((where, value))
+                walk(value, where)
+        elif isinstance(node, list):
+            for i, value in enumerate(node[:30]):
+                walk(value, f"{path}[{i}]")
+
+    walk(data)
+    for where, value in hits[:40]:
+        console.print(f"  {where} = {str(value)[:60]}")
+    if not hits:
+        console.print("  هیچ فیلد شبیه بودجه/قیمت در __NEXT_DATA__ نیست.")
+
+
 @app.command()
 def initdb(config: str = CONFIG_OPTION) -> None:
     """ساخت جدول‌های دیتابیس."""

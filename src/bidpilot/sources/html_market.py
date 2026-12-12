@@ -1195,6 +1195,18 @@ class HtmlMarketSource(Source):
                 detail[:180],
             )
             return None
+        if (self._detail_settings() or {}).get("render_on_missing_budget"):
+            from .rendered_fetch import html_has_amount, render_public_html
+
+            if not html_has_amount(html):
+                rendered = await render_public_html(urljoin(self.base_url + "/", path.lstrip("/")))
+                if rendered and html_has_amount(rendered):
+                    log.info(
+                        "[DETAIL][RENDERED] source=%s id=%s amount found only after JavaScript",
+                        self.name,
+                        project.external_id,
+                    )
+                    html = rendered
         if cache_seconds:
             self._detail_html_cache[cache_key] = (time.monotonic(), html)
         return html

@@ -82,6 +82,8 @@ list:
   detail_concurrency: 2
 
 detail:
+  # قیمت پروژه فقط بعد از اجرای جاوااسکریپت در صفحه ساخته می‌شود؛ HTML سرور آن را ندارد
+  render_on_missing_budget: true
   path: "/project/{external_id}"
   # برای بودجه و شرح، اگر محدوده‌ی همین پروژه از صفحه جدا نشود، اطلاعات کل صفحه را به آن نسبت نده.
   require_project_scope_for_budget: true
@@ -95,14 +97,15 @@ detail:
       - ".project-detail .description"
       - "div.description"
       - "section.description"
+    # NOTE: on ponisha.ir the header price («60,000,000 تومان») is drawn by the browser only;
+    # the server HTML has no amount. These selectors work on the rendered page.
     budget:
+      - "main[aria-label='جزئیات پروژه'] header ul li:last-child"
       - ".project-budget"
       - ".budget"
-      - "[class*='budget']"
-      - "[class*='price']"
     skills:
+      - "main[aria-label='جزئیات پروژه'] section h3.MuiTypography-subtitle2"
       - ".project-skills .tag"
-      - ".skills .tag"
       - "li.skill"
     category:
       - ".project-category"

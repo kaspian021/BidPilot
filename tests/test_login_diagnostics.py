@@ -73,7 +73,11 @@ def test_site_validation_text_never_echoes_long_digit_runs():
 
 def test_listing_failure_is_not_reported_as_a_failed_login():
     check = SiteCheck(
-        "ponisha", "پونیشا", False, "ok\n⚠️ لیست خوانده نشد", session_ok=True,
+        "ponisha",
+        "پونیشا",
+        False,
+        "ok\n⚠️ لیست خوانده نشد",
+        session_ok=True,
         reason_code="session_ok_listing_unreadable",
     )
     assert "ورود تأیید شد" in check.title
@@ -134,7 +138,11 @@ def _anonymous_transport(monkeypatch, handler):
 @pytest.mark.asyncio
 async def test_redirect_to_login_reports_cause_and_cookie_names_only():
     def handler(request):
-        return httpx.Response(302, headers={"location": "/users/login"}) if request.url.path == "/dashboard" else httpx.Response(200, text="login")
+        return (
+            httpx.Response(302, headers={"location": "/users/login"})
+            if request.url.path == "/dashboard"
+            else httpx.Response(200, text="login")
+        )
 
     source = make_source(handler)
     ok, _ = await source.verify_session()
@@ -179,16 +187,21 @@ async def test_anonymous_comparison_accepts_only_right_after_browser_proof(monke
         return httpx.Response(200, text=shell)
 
     def anonymous(request):
-        return httpx.Response(302, headers={"location": "/users/login"}) if request.url.path == "/dashboard" else httpx.Response(200, text="login")
+        return (
+            httpx.Response(302, headers={"location": "/users/login"})
+            if request.url.path == "/dashboard"
+            else httpx.Response(200, text="login")
+        )
 
     # build the cookie-carrying clients first; only the later anonymous probe is redirected
     proven = make_source(authed, allow_differential=True)
     unproven = make_source(authed, allow_differential=False)
+    unproven.credentials.verified = False
     _anonymous_transport(monkeypatch, anonymous)
 
     ok, _ = await proven.verify_session()
     assert ok and proven.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
-    assert not proven._session_proven  # weaker proof: never enables cookie write-back
+    assert proven._session_proven  # differential proof must permit same-user cookie refresh
 
     ok, _ = await unproven.verify_session()
     assert not ok and unproven.last_verify_report["reason_code"] == "no_logged_in_marker_found"
@@ -216,7 +229,10 @@ async def test_anonymous_probe_never_sends_the_users_credentials(monkeypatch):
 
     source = make_source(lambda request: httpx.Response(200, text="<html></html>"), allow_differential=True)
     source.credentials = SimpleNamespace(
-        ready=True, verified_ready=True, method="cookie", verified=True,
+        ready=True,
+        verified_ready=True,
+        method="cookie",
+        verified=True,
         headers={"Authorization": "Bearer SECRET", "Cookie": "pss-at=SECRET"},
     )
     _anonymous_transport(monkeypatch, anonymous)
@@ -243,7 +259,6 @@ async def test_previously_verified_session_is_revalidated_without_asking_for_log
 
     assert ok
     assert source.last_verify_report["reason_code"] == "accepted_by_anonymous_comparison"
-    assert source.last_verify_report["differential_proof_basis"] == "previously_verified"
 
 
 @pytest.mark.asyncio

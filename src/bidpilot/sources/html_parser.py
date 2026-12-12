@@ -590,6 +590,7 @@ def _extract_between_markers(
     end_markers: list[str] | tuple[str, ...] | None = None,
     *,
     max_chars: int = 12_000,
+    min_chars: int = 20,
 ) -> str:
     """Extract a bounded text section using site-specific heading markers."""
     cleaned = clean_text(text or "")
@@ -613,9 +614,45 @@ def _extract_between_markers(
         if pos >= 0:
             end = min(end, pos)
     result = cleaned[start:end].strip(" \t:-–—|")
-    if len(result) < 20:
+    if len(result) < min_chars:
         return ""
     return result[:max_chars]
+
+
+def _split_flattened_tags(text: str) -> list[str]:
+    """Split a flattened chip run (e.g. «مهارت‌های مورد نیاز …») back into tags.
+
+    Visible text loses the elements' boundaries, so the only separator that
+    survives flattening for Ponisha's bilingual chips is the closing
+    parenthesis («توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)»). Plain
+    comma/pipe lists are split first when the site uses them. Skill matching
+    joins everything into one haystack anyway, so an over-long chunk still
+    matches its keywords — the goal here is simply to not lose the section.
+    """
+
+    chunks = [chunk for chunk in re.split(r"\s*[,،|/]\s*", text.strip()) if chunk.strip()]
+    if len(chunks) == 1:
+        chunks = re.split(r"(?<=\))\s+", text.strip())
+    result: list[str] = []
+    for chunk in chunks:
+        value = clean_text(chunk).strip(" .·•-–—:")
+        if len(value) > 60:
+            # Glued run with no parenthesis boundary («Database Development
+            # توسعه چت‌بات … (AI Chatbot Development)»): split at Latin↔Persian
+            # script transitions instead of dropping the whole run.
+            pieces = re.split(
+                r"(?<=[A-Za-z0-9)])\s+(?=[\u0600-\u06FF])|(?<=[\u0600-\u06FF])\s+(?=[A-Za-z0-9])",
+                value,
+            )
+        else:
+            pieces = [value]
+        for piece in pieces:
+            piece = piece.strip(" .·•-–—:")
+            if 1 < len(piece) <= 60 and piece not in result:
+                result.append(piece)
+        if len(result) >= 12:
+            break
+    return result
 
 
 def _attr(card: Tag | BeautifulSoup, selectors: list[str] | None, attr: str, default: str = "") -> str:
@@ -823,7 +860,7 @@ def parse_project_card(
     budget_selector_text = _text(card, fields.get("budget"))
     budget_text = budget_selector_text
     budget = _parse_amount(budget_text)
-    budget_origin = "configured_selector" if budget is not None and budget.is_known else "not_found"
+    budget_origin = "not_found"
     if budget is None or not budget.is_known:
         found, evidence, origin = _find_budget_in_markup(
             card, fields.get("budget"), settings.get("budget_regex")
@@ -832,6 +869,16 @@ def parse_project_card(
             budget = found
             budget_text = evidence or found.source_text or found.as_text()
             budget_origin = origin
+    # A configured selector may still point at an oversized page wrapper.
+    # Only give this amount trusted provenance when the selected card links to
+    # exactly one project and that identifier matches the project's own URL.
+    card_project_ids = _project_link_ids(card, settings.get("id_regex", DEFAULT_ID_REGEX))
+    if budget is not None and budget.is_known:
+        budget_origin = (
+            "listing_card"
+            if len(card_project_ids) == 1 and external_id in card_project_ids
+            else "unscoped_card"
+        )
 
     skills = _unique_clean_values(s.get_text(" ", strip=True) for s in _all(card, fields.get("skills")))
     description = _text(card, fields.get("description"))
@@ -901,7 +948,10 @@ def parse_project_card(
         # Sites like ParsCoders print «چهار ساعت پیش» as bare card text with no
         # date class, so fall back to scanning the card text itself.
         published_at=parse_published(_text(card, fields.get("published_at")) or card_text),
-        raw={"budget_text": budget_text},
+        raw={
+            "budget_text": budget_text,
+            "budget_origin": budget_origin,
+        },
     )
 
 
@@ -1103,6 +1153,22 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     skills = _unique_clean_values(
         s.get_text(" ", strip=True) for s in _all(scoped_root, detail.get("skills"))
     )
+    if not skills and scope is not None:
+        # Ponisha renders skill chips with hashed Chakra classes that generic
+        # selectors never match; when the site opts in, recover the tags from
+        # this project's own scoped text between its section markers. Never
+        # run against page-wide text (it would swallow neighbour cards).
+        skills_fallback_cfg = settings.get("skills_fallback") or {}
+        if skills_fallback_cfg.get("start_markers"):
+            skills_section = _extract_between_markers(
+                scoped_text,
+                skills_fallback_cfg.get("start_markers"),
+                skills_fallback_cfg.get("end_markers"),
+                max_chars=600,
+                min_chars=2,
+            )
+            if skills_section:
+                skills = _split_flattened_tags(skills_section)
     category = _text(scoped_root, detail.get("category"))
     employer = _text(scoped_root, detail.get("employer"))
     page_text = clean_text(soup.get_text(" ", strip=True))[:20_000]
@@ -1216,10 +1282,15 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
 
     if require_detail_scope:
         # Never retain AI-extracted whole-page text or metadata when this exact
-        # project's DOM scope could not be established. The final filter also
-        # receives an explicit fail-closed marker below.
+        # project's DOM scope could not be established. A budget parsed from this
+        # project's own listing card is separately scoped evidence, however, and
+        # must survive a missing/JS-only detail response.
         update["description"] = description if scope is not None else ""
-        update["budget"] = budget if budget and budget.is_known else None
+        listing_budget_is_trusted = (project.raw or {}).get("budget_origin") == "listing_card"
+        if budget and budget.is_known:
+            update["budget"] = budget
+        elif not listing_budget_is_trusted:
+            update["budget"] = None
         update["skills"] = skills[:12]
         update["category"] = category or None
         update["employer"] = employer or None

@@ -405,6 +405,21 @@ class LLMClient:
                             truncated=finish == "length" or bool(thoughts),
                         )
                     raise EmptyCompletionError("پاسخ مدل خالی بود", finish_reason=finish)
+                if finish == "length" and not escalated and wants < 3_200:
+                    # Non-empty but cut mid-answer (truncated JSON/prose): the same
+                    # output-budget trap as the empty case — give it room once. Callers
+                    # would otherwise receive a half-written payload they must discard.
+                    escalated = True
+                    wants = min(wants * 2, 4_000)
+                    payload["max_tokens"] = wants
+                    if "openrouter.ai" in self.base_url and "reasoning" in payload:
+                        payload["reasoning"] = {"enabled": False}
+                    reserved = estimate_tokens(system) + estimate_tokens(user) + wants
+                    log.info(
+                        "LLM answer was cut short (finish=length); retrying with max_tokens=%s",
+                        wants,
+                    )
+                    continue
                 result = LLMResponse(
                     text=text.strip(),
                     model=data.get("model", self.model),

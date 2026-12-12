@@ -1678,7 +1678,8 @@ class BotService:
             self._rule_line(
                 bool(cfg.require_budget),
                 "بودجه اجباری",
-                "پروژه‌ای که بودجه‌اش اعلام نشده باشد بررسی نمی‌شود (قیمت حدسی نمی‌دهم).",
+                "در ارسال واقعی، پروژه‌ای که بودجه‌اش اعلام نشده بررسی نمی‌شود (قیمت حدسی نمی‌دهم). "
+                "پیش‌نمایش و حالت آزمایشی با قیمت پیش‌فرض ادامه می‌دهند.",
             ),
             "",
             self._rule_line(
@@ -3658,7 +3659,10 @@ class BotService:
                                         project.external_id,
                                         type(exc).__name__,
                                     )
-                            decision = filter_preview.evaluate(project)
+                            # A preview never submits, so a missing budget must
+                            # not dead-end the safety-proof cycle (Ponisha
+                            # pages often print no budget at all).
+                            decision = filter_preview.evaluate(project, defer_budget=True)
                             if not decision:
                                 key = decision.reason.split("—")[0].strip()[:90]
                                 rejected[key] = rejected.get(key, 0) + 1
@@ -3700,8 +3704,15 @@ class BotService:
                                 "🧪 <b>پیش‌نمایش پیشنهاد</b>\n"
                                 f"<b>{escape(project.title)}</b>\n"
                                 f"💵 {price.amount:,} تومان | {deadline_line} | 🤖 {escape(proposal.generated_by)}\n"
-                                f"🔗 {escape(project.url)}\n\n"
-                                f"<pre>{escape(proposal.text)}</pre>"
+                                f"🔗 {escape(project.url)}\n"
+                                + (
+                                    "\n⚠️ بودجهٔ این پروژه در سایت اعلام نشده؛ قیمت پیش‌فرض پروفایل "
+                                    "استفاده شد. برای ارسال واقعیِ چنین پروژه‌هایی «بودجه الزامی» را "
+                                    "در /filters خاموش کن.\n"
+                                    if not (project.budget and project.budget.is_known)
+                                    else "\n"
+                                )
+                                + f"<pre>{escape(proposal.text)}</pre>"
                             )
                         if proposals == 0 and rejected:
                             lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]
@@ -3794,7 +3805,10 @@ class BotService:
                             project.external_id,
                             type(exc).__name__,
                         )
-                decision = filter_preview.evaluate(project)
+                # A preview never submits, so a missing budget must not
+                # dead-end the safety-proof cycle (Ponisha pages often print
+                # no budget at all).
+                decision = filter_preview.evaluate(project, defer_budget=True)
                 if not decision:
                     key = decision.reason.split("—")[0].strip()[:90]
                     rejected[key] = rejected.get(key, 0) + 1
@@ -3819,8 +3833,15 @@ class BotService:
                     "🧪 <b>پیش‌نمایش پیشنهاد</b>\n"
                     f"<b>{escape(project.title)}</b>\n"
                     f"💵 {price.amount:,} تومان | {deadline_line} | 🤖 {escape(proposal.generated_by)}\n"
-                    f"🔗 {escape(project.url)}\n\n"
-                    f"<pre>{escape(proposal.text)}</pre>"
+                    f"🔗 {escape(project.url)}\n"
+                    + (
+                        "\n⚠️ بودجهٔ این پروژه در سایت اعلام نشده؛ قیمت پیش‌فرض پروفایل "
+                        "استفاده شد. برای ارسال واقعیِ چنین پروژه‌هایی «بودجه الزامی» را "
+                        "در /filters خاموش کن.\n"
+                        if not (project.budget and project.budget.is_known)
+                        else "\n"
+                    )
+                    + f"<pre>{escape(proposal.text)}</pre>"
                 )
             if proposals == 0 and rejected:
                 lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]
@@ -4263,8 +4284,8 @@ class BotService:
 
             site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
             # Replacing a session always invalidates the old live-test mark.
-            for field in ("verified", "verified_at", "verified_method"):
-                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{cred_field}", None)
             await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
             if not await self._post_setup(chat_id, site=site):
                 from .onboarding import site_cookie_questions
@@ -4714,8 +4735,8 @@ class BotService:
                 return
         if result.status == "ok" and result.cookie_header:
             # A freshly issued cookie is unverified until the site's own adapter accepts it.
-            for field in ("verified", "verified_at", "verified_method"):
-                set_user(self.store, chat_id, f"credentials.{site}.{field}", None)
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{cred_field}", None)
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
             await self._maybe_qualify_referral(chat_id)
@@ -4886,8 +4907,8 @@ class BotService:
                 pass
             from .per_user import set_user
 
-            for field in ("verified", "verified_at", "verified_method"):
-                set_user(self.store, chat_id, f"credentials.{site_name}.{field}", None)
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site_name}.{cred_field}", None)
             return False
         try:
             from .credentials import mark_credentials_verified

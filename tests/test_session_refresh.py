@@ -101,6 +101,7 @@ def _source(store, monkeypatch, *, proven: bool):
     source._llm_clients = []
     source._session_proven = proven
     source._owned_client = True
+    source._credential_chat_id = "200"
     source.credentials = site_credentials("newsite", store, chat_id="200")
     client = httpx.AsyncClient(base_url="https://newsite.example")
     client.cookies.set("sid", "rotated", domain="newsite.example")
@@ -132,3 +133,44 @@ async def test_closing_an_unproven_source_saves_nothing(tmp_path, monkeypatch):
         await source.aclose()
 
     assert site_credentials("newsite", store, chat_id="200").cookies == {"sid": "old", "remember": "r1"}
+
+
+@pytest.mark.asyncio
+async def test_cookie_refresh_uses_the_source_owner_even_after_user_scope_changes(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    _connect(store, "200", cookie="sid=owner-old")
+    store.set("users.300.credentials.newsite.method", "cookie")
+    store.set("users.300.credentials.newsite.cookie", "sid=other-user")
+    store.set("users.300.credentials.newsite.verified", True)
+
+    source = _source(store, monkeypatch, proven=True)
+    source._credential_chat_id = "200"
+
+    # Simulate closing a source after its construction/request scope has ended
+    # and another user's context has become current.
+    with user_scope("300"):
+        await source.aclose()
+
+    assert site_credentials("newsite", store, chat_id="200").cookies["sid"] == "rotated"
+    assert site_credentials("newsite", store, chat_id="300").cookies["sid"] == "other-user"
+
+
+def test_expired_session_invalidates_only_the_owner_of_that_source(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    _connect(store, "200", cookie="sid=owner")
+    _connect(store, "300", cookie="sid=other")
+
+    monkeypatch.setattr(settings_store, "get_store", lambda *a, **k: store)
+    source = object.__new__(html_market.HtmlMarketSource)
+    source.name = "newsite"
+    source.settings = {"auth": {"mode": "cookie"}}
+    source._credential_chat_id = "200"
+    source._session_proven = True
+    source.credentials = site_credentials("newsite", store, chat_id="200")
+
+    source._invalidate_expired_session()
+
+    assert site_credentials("newsite", store, chat_id="200").verified is False
+    assert site_credentials("newsite", store, chat_id="300").verified is True
+    assert source.credentials.verified is False
+    assert source._session_proven is False

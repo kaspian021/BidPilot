@@ -268,6 +268,54 @@ async def test_preview_generates_a_real_proposal_without_network(tmp_path, monke
     assert Path(workdir / "data").exists()
 
 
+async def test_preview_survives_a_site_that_never_shows_a_budget(tmp_path, monkeypatch):
+    """Ponisha pages often print no budget: with require_budget on, preview must
+    still generate a proposal (with the default price + a clear warning) so the
+    safety proof can be granted and /run can unlock — instead of the old dead-end
+    «هیچ پروژه‌ای از فیلترها نگذشت» loop."""
+    from bidpilot.models import Project
+    from bidpilot.onboarding import preview_is_fresh
+    from bidpilot.sources.mock.adapter import MockSource
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    shutil.copytree(ROOT / "config", workdir / "config")
+    monkeypatch.chdir(workdir)
+    service, api, store = make_service(tmp_path, monkeypatch)
+    # no telegram.bot_token → the onboarding gate stays open; no LLM key →
+    # generation uses the offline template (no network, no retry backoff)
+    store.update({"telegram.chat_ids": ["777"], "marketplace.name": "mock"})
+    store.set("runtime.submit_mode", "live")
+
+    async def fetch_no_budget(self):
+        return [
+            Project(
+                source="mock",
+                external_id="no-budget-1",
+                title="پیاده‌سازی API با پایتون",
+                description="ساخت API فروشگاه با پایتون و جنگو",
+                skills=["Python"],
+            )
+        ]
+
+    monkeypatch.setattr(MockSource, "fetch_projects", fetch_no_budget)
+
+    await service._cmd_preview("777")
+
+    texts = [text for _, text, _ in api.sent]
+    proposals = [t for t in texts if "پیش‌نمایش پیشنهاد" in t]
+    assert len(proposals) == 1, texts
+    # exactly the marker _cmd_preview looks for before granting the proof
+    assert "🧪 <b>پیش‌نمایش پیشنهاد</b>" in proposals[0]
+    # the missing budget is explained, not silently guessed
+    assert "بودجهٔ این پروژه در سایت اعلام نشده" in proposals[0]
+    assert "«بودجه الزامی»" in proposals[0]
+    assert not any("هیچ پروژه‌ای از فیلترها نگذشت" in t for t in texts)
+    # the whole point of the fix: the proof is granted → /run unlocks
+    assert preview_is_fresh(store, chat_id="777")
+    assert any("/run در حالت واقعی باز است" in t for t in texts)
+
+
 async def test_skip_command_answers_optional_question(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     store.set("telegram.chat_ids", ["777"])

@@ -227,6 +227,9 @@ class HtmlMarketSource(Source):
             chat_id = current_chat_id.get()
         except Exception:  # noqa: BLE001 - CLI and isolated adapter use
             chat_id = None
+        # Keep the owner scope on the source instance: close() may happen after
+        # the contextvar used to construct this object has been reset.
+        self._credential_chat_id = str(chat_id) if chat_id is not None else None
         # A one-time route candidate may only be replayed by the account that
         # learned it. Store an irreversible scoped tag, never the Telegram ID.
         self._playbook_owner_id = (
@@ -456,7 +459,10 @@ class HtmlMarketSource(Source):
             ) as anonymous:
                 response = await anonymous.get(path)
         except Exception as exc:  # noqa: BLE001
-            return False, {"anonymous_probe_error": type(exc).__name__}
+            return False, {
+                "anonymous_probe_error": type(exc).__name__,
+                "anonymous_probe_timeout": isinstance(exc, (httpx.TimeoutException, TimeoutError)),
+            }
         final_path = urlsplit(str(response.url)).path.casefold()
         rejected = response.status_code in (401, 403) or bool(
             re.search(r"/(?:login|signin|sign-in)(?:/|$)", final_path)
@@ -466,6 +472,25 @@ class HtmlMarketSource(Source):
             "anonymous_final_path": final_path,
         }
 
+    def _invalidate_expired_session(self) -> None:
+        """Invalidate only this account's verification after explicit login rejection."""
+        self._session_proven = False
+        chat_id = getattr(self, "_credential_chat_id", None)
+        try:
+            from ..credentials import invalidate_credentials_verification, site_credentials
+            from ..settings_store import get_store
+
+            store = get_store()
+            invalidate_credentials_verification(store, self.name, chat_id=chat_id)
+            self.credentials = site_credentials(
+                self.name,
+                store,
+                chat_id=chat_id,
+                method_default=str((self.settings.get("auth") or {}).get("mode") or "cookie"),
+            )
+        except Exception as exc:  # noqa: BLE001 - never mask the authentication result
+            log.debug("%s: could not invalidate expired session mark (%s)", self.name, type(exc).__name__)
+
     async def verify_session(self) -> tuple[bool, str]:
         """Check the stored account by opening a page only a logged-in user sees.
 
@@ -473,6 +498,7 @@ class HtmlMarketSource(Source):
         ``auth.check_path`` and look for the site's own markers. When the page is
         inconclusive we say so instead of blocking the user.
         """
+        self._session_proven = False
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
             _record_verify(self, True, "auth_not_required")
@@ -527,6 +553,7 @@ class HtmlMarketSource(Source):
             if response.status_code in (401, 403) or re.search(
                 r"/(?:login|signin|sign-in)(?:/|$)", final_path
             ):
+                self._invalidate_expired_session()
                 _record_verify(
                     self,
                     False,
@@ -590,6 +617,7 @@ class HtmlMarketSource(Source):
             "cookie_names_sent": sent_cookie_names,
         }
         if has_login_marker:
+            self._invalidate_expired_session()
             _record_verify(self, False, "login_page_marker_present", **evidence)
             return False, "سایت صفحه‌ی ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن."
         if has_logged_in_marker:
@@ -599,30 +627,34 @@ class HtmlMarketSource(Source):
             _record_verify(self, True, "logged_in_marker_present", **evidence)
             return True, "وارد حساب کاربری شدیم ✅"
         if _looks_like_login_page(html, auth):
+            self._invalidate_expired_session()
             _record_verify(self, False, "login_form_detected", **evidence)
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
-        # The cookie comparison is a live test, so it is also how a session the browser
-        # proved earlier is re-validated later (/run, /market, every scan). Without this a
-        # client-rendered site (no text markers) rejected a perfectly good stored session
-        # and sent the user back to log in again — an endless loop.
-        proof_basis = (
-            "browser_just_proved"
-            if getattr(self, "allow_differential_proof", False)
-            else "previously_verified"
-            if getattr(getattr(self, "credentials", None), "verified", False)
-            else ""
+        previously_verified = bool(getattr(getattr(self, "credentials", None), "verified", False))
+        differential_proof_allowed = bool(
+            getattr(self, "allow_differential_proof", False) or previously_verified
         )
-        evidence["differential_proof_basis"] = proof_basis or "none"
-        if proof_basis and last_status < 400:
-            # The browser just proved this very login. A page that opens with the
-            # cookie but turns an anonymous visitor away shows the HTTP adapter can
-            # use the session even when the server-rendered HTML has no text markers
-            # (typical for client-rendered sites).
+        if differential_proof_allowed and last_status < 400:
+            # A fresh browser login or previously verified cookie may use the
+            # comparison for SPA shells without server-rendered account markers.
+            # The anonymous request must be explicitly denied or redirected to login.
             rejected, probe = await self._anonymous_rejected(checked_path)
             evidence.update(probe)
             if rejected:
+                self._session_proven = True
                 _record_verify(self, True, "accepted_by_anonymous_comparison", **evidence)
                 return True, "نشست پذیرفته شد: صفحه با کوکی باز می‌شود ولی بدون آن به صفحهٔ ورود می‌رود ✅"
+            if previously_verified and probe.get("anonymous_probe_timeout"):
+                # A stored, previously verified cookie is not expired merely because
+                # this cycle's anonymous comparison hit a transport error. A new
+                # browser login still needs affirmative proof before it can be trusted.
+                evidence["anonymous_comparison"] = "unavailable"
+                _record_verify(self, False, "anonymous_probe_unavailable", **evidence)
+                return (
+                    False,
+                    "بررسی موقت نشست به‌دلیل خطای ارتباطی در درخواست ناشناس کامل نشد؛ "
+                    "این خطا به‌تنهایی انقضای کوکی را ثابت نمی‌کند و در چرخهٔ بعد دوباره بررسی می‌شود.",
+                )
             evidence["anonymous_comparison"] = "inconclusive"
         if auth.get("require_auth_markers"):
             _record_verify(self, False, "no_logged_in_marker_found", **evidence)
@@ -1196,17 +1228,20 @@ class HtmlMarketSource(Source):
                 # final filter or proposal generator as if they were project data.
                 raw["detail_scope_required"] = True
                 raw["detail_scope_found"] = False
-                return enriched.model_copy(
-                    update={
-                        "description": "",
-                        "budget": None,
-                        "skills": [],
-                        "category": None,
-                        "employer": None,
-                        "employer_deadline": "",
-                        "raw": raw,
-                    }
-                )
+                update = {
+                    "description": "",
+                    "skills": [],
+                    "category": None,
+                    "employer": None,
+                    "employer_deadline": "",
+                    "raw": raw,
+                }
+                # A budget parsed from this exact project's listing card is
+                # independently scoped evidence; failed detail extraction must
+                # not erase it along with untrusted page-wide AI fields.
+                if (enriched.raw or {}).get("budget_origin") != "listing_card":
+                    update["budget"] = None
+                return enriched.model_copy(update=update)
         return enriched
 
     async def _attach_details(self, projects: list[Project], concurrency: int) -> list[Project]:
@@ -1829,9 +1864,24 @@ class HtmlMarketSource(Source):
         """
         if not getattr(self, "_session_proven", False) or self._client is None:
             return
-        if getattr(self.credentials, "method", "") != "cookie" or not self.credentials.verified:
+        if getattr(self.credentials, "method", "") != "cookie":
             return
         try:
+            from ..credentials import merge_refreshed_session_cookies, site_credentials
+            from ..settings_store import get_store
+
+            chat_id = getattr(self, "_credential_chat_id", None)
+            store = get_store()
+            # /market marks the account verified after verify_session returns. Re-read
+            # the vault here instead of trusting this source's stale dataclass copy.
+            current = site_credentials(
+                self.name,
+                store,
+                chat_id=chat_id,
+                method_default=str((self.settings.get("auth") or {}).get("mode") or "cookie"),
+            )
+            if current.method != "cookie" or not current.verified:
+                return
             host = (urlsplit(self.base_url).hostname or "").casefold()
             if not host:
                 return
@@ -1844,13 +1894,7 @@ class HtmlMarketSource(Source):
                     refreshed[str(cookie.name)] = str(cookie.value)
             if not refreshed:
                 return
-            from ..credentials import merge_refreshed_session_cookies
-            from ..per_user import current_chat_id
-            from ..settings_store import get_store
-
-            if merge_refreshed_session_cookies(
-                get_store(), self.name, refreshed, chat_id=current_chat_id.get()
-            ):
+            if merge_refreshed_session_cookies(store, self.name, refreshed, chat_id=chat_id):
                 log.info("%s: refreshed session cookie saved (encrypted)", self.name)
         except Exception as exc:  # noqa: BLE001 - closing the client must never raise
             log.debug("%s: session refresh not saved (%s)", self.name, type(exc).__name__)

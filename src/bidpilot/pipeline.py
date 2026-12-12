@@ -37,6 +37,7 @@ from .sources.base import (
     Source,
     SourceError,
     SubscriptionRequiredError,
+    TransientSourceError,
 )
 from .text import parse_days
 
@@ -136,6 +137,11 @@ class RunReport:
             lines.append(f"📝 پیشنهاد برای: {shown}" + (f" و {extra} مورد دیگر" if extra > 0 else ""))
         for reason, count in sorted(self.skip_reasons.items(), key=lambda kv: -kv[1])[:limit]:
             lines.append(f"⏭ {count}× {reason}")
+        if any("بودجه" in reason and "اعلام نشده" in reason for reason in self.skip_reasons):
+            lines.append(
+                "💡 این سایت بودجه را در صفحه نشان نمی‌دهد؛ "
+                "در /filters «بودجه الزامی» را خاموش کن تا بررسی شود."
+            )
         if self.errors:
             lines.append(f"⚠️ {len(self.errors)} خطا: {self.errors[0][:120]}")
         if self.ai_pages:
@@ -237,7 +243,15 @@ class BidPipeline:
                 )
                 if not session_ok:
                     detail = session_detail or "وضعیت ورود تأیید نشد."
-                    raise SourceError(f"ارسال واقعی متوقف شد؛ احراز هویت «{source.name}» تأیید نشد: {detail}")
+                    verify_report = getattr(source, "last_verify_report", {}) or {}
+                    if verify_report.get("reason_code") == "anonymous_probe_unavailable":
+                        raise TransientSourceError(
+                            f"بررسی نشست «{source.name}» به‌دلیل خطای موقت ارتباط کامل نشد؛ "
+                            f"در این نوبت هیچ پروژه‌ای جست‌وجو یا پیشنهادی ارسال نشد. {detail}"
+                        )
+                    raise AuthenticationRequiredError(
+                        f"ارسال واقعی متوقف شد؛ احراز هویت «{source.name}» تأیید نشد: {detail}"
+                    )
 
             # A full hourly/daily/monthly cap means nothing can be sent until it frees
             # up: do not even read the marketplace (saves requests, LLM calls and the
@@ -314,9 +328,12 @@ class BidPipeline:
         except Exception as exc:  # fetch/auth failure for the whole source
             detail = str(exc).strip() or type(exc).__name__
             report.errors.append(detail)
-            report.authentication_failed = isinstance(exc, AuthenticationRequiredError) or any(
-                marker in detail.casefold()
-                for marker in ("احراز هویت", "نشست منقضی", "وارد حساب کاربری", "ورود به حساب")
+            report.authentication_failed = isinstance(exc, AuthenticationRequiredError) or (
+                not isinstance(exc, TransientSourceError)
+                and any(
+                    marker in detail.casefold()
+                    for marker in ("احراز هویت", "نشست منقضی", "وارد حساب کاربری", "ورود به حساب")
+                )
             )
             report.subscription_required = isinstance(exc, SubscriptionRequiredError) or any(
                 marker in detail.casefold()
@@ -363,19 +380,26 @@ class BidPipeline:
     ) -> BidPlan | None:
         """Evaluate one filter stage; return a SKIPPED plan when the project is out."""
         active_filter = evaluator or self.project_filter
+        # A dry-run never submits: defer the unknown-budget rule so sites that
+        # never print a budget (Ponisha) can still complete the safety-proof
+        # cycle with the pricing fallback. Live keeps the rule — a guessed
+        # price must never be sent for real.
+        defer_budget = not self.live
         decision = active_filter.evaluate(
             project,
             listing_stage=evaluator is self.pre_enrich_filter,
+            defer_budget=defer_budget,
         )
         log.debug(
             "[PIPELINE][FILTER] source=%s id=%s title=%r allowed=%s reason=%r "
-            "require_budget=%s require_skill_match=%s profile_skills=%r stage=%s",
+            "require_budget=%s defer_budget=%s require_skill_match=%s profile_skills=%r stage=%s",
             project.source,
             project.external_id,
             project.title,
             decision.allowed,
             decision.reason,
             active_filter.config.require_budget,
+            defer_budget,
             active_filter.config.require_skill_match,
             active_filter.skill_keywords,
             "pre_enrich" if evaluator is self.pre_enrich_filter else "final",

@@ -197,6 +197,7 @@ def test_market_config_is_declarative_and_contains_no_credentials():
     assert config["auth"]["login_url"] == "/login"
     assert config["list"]["path"] == "/projects"
     assert config["detail"]["path"] == "/projects/{external_id}"
+    assert config["auth"]["require_auth_markers"] is True
     assert config["bid"]["enabled"] is False
     assert config["bid"]["browser_submit"] is False
     assert config["bid"]["form_selectors"] == []

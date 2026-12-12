@@ -219,6 +219,38 @@ async def test_an_empty_reasoning_answer_gets_more_room(sleeps):
     await client.aclose()
 
 
+async def test_a_cut_answer_gets_more_room(sleeps):
+    """finish=length with *partial* content must retry with room, not return a half payload."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = __import__("json").loads(request.content)
+        seen.append(payload)
+        if len(seen) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": '{"is_project": tru'},
+                            "finish_reason": "length",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"is_project": true}'}, "finish_reason": "stop"}]},
+        )
+
+    client = make_client(handler)
+    response = await client.complete("sys", "user", max_tokens=220)
+
+    assert response.text == '{"is_project": true}'
+    assert [p["max_tokens"] for p in seen] == [220, 440]
+    await client.aclose()
+
+
 async def test_a_genuinely_empty_answer_still_fails():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

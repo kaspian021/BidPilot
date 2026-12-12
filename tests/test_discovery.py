@@ -226,6 +226,75 @@ async def test_agent_reads_a_project_the_model_opened_directly(fetch):
     assert result.llm_calls == 1
 
 
+async def test_detail_url_stays_a_detail_page_with_related_project_links(fetch):
+    """Related-project widgets must not make a canonical project URL look like a list."""
+    from bidpilot.sources.discovery import _PROJECT_PATH_RE
+
+    related_links = "".join(f'<a href="/project/{600 + i}/related-{i}">پروژه مرتبط {i}</a>' for i in range(3))
+    detail_html = PROJECT_501.replace("</body>", f"<aside>{related_links}</aside></body>")
+
+    async def with_related_projects(url: str) -> str:
+        if url.endswith("/project/501/flutter-shop"):
+            return detail_html
+        return await fetch(url)
+
+    llm = ScriptedLLM()
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=with_related_projects,
+        llm=llm,
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    assert _PROJECT_PATH_RE.search(BASE + "/project/501/flutter-shop")
+    assert [p.external_id for p in result.projects] == ["501"]
+    # One model call is sufficient for extraction; no browsing decision is needed.
+    assert result.llm_calls == 1
+    assert len(llm.calls) == 1
+
+
+async def test_listing_budget_found_on_a_later_page_updates_collected_project(fetch):
+    """A later homepage card must backfill the budget of an already-read detail."""
+    detail_without_budget = PROJECT_501.replace("<div>بودجه: ۲۰ تا ۴۰ میلیون تومان</div>", "")
+    card_page = """
+    <html><body>
+      <article class="project-card">
+        <a href="/project/501/flutter-shop">ساخت اپلیکیشن فروشگاهی با Flutter</a>
+        <span>بودجه: از 20,000,000 تا 40,000,000 تومان</span>
+      </article>
+    </body></html>
+    """
+
+    async def delayed_card_fetch(url: str) -> str:
+        if url.endswith("/project/501/flutter-shop"):
+            return detail_without_budget
+        if url.endswith("/budget-list"):
+            return card_page
+        return await fetch(url)
+
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=delayed_card_fetch,
+        llm=ScriptedLLM(),
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop", "/budget-list"],
+        max_steps=3,
+    )
+
+    result = await agent.discover()
+
+    assert [p.external_id for p in result.projects] == ["501"]
+    project = result.projects[0]
+    assert project.budget is not None
+    assert (project.budget.min, project.budget.max) == (20_000_000, 40_000_000)
+    assert project.raw["budget_origin"] == "listing_card"
+
+
 async def test_a_login_wall_mid_run_is_an_error_not_an_empty_result(fetch):
     async def half_broken(url: str) -> str:
         if url.endswith("/project/501/flutter-shop"):
@@ -605,6 +674,53 @@ def test_model_cannot_replace_a_visible_budget_with_an_invented_one(fetch):
     assert extracted.raw["budget_source"] == "page_text"
 
 
+def test_model_heading_is_not_accepted_as_budget_evidence():
+    """A model sometimes echoes a section heading as budget_text («محدوده
+    خدمات مورد انتظار»). The phrase may exist on the page, but without an
+    amount or a «توافقی» token it is not budget evidence and must be dropped."""
+    from bidpilot.sources.discovery import _extract_description
+
+    html = """
+    <html><head><title>پلتفرم جامع وب و موبایل</title></head><body>
+      <h1>پلتفرم جامع وب و موبایل</h1>
+      <div id="project-description">طراحی و توسعه پلتفرم وب و موبایل با React و Django.
+      محدوده خدمات مورد انتظار شامل تحلیل نیازمندی‌ها، طراحی UI/UX و توسعه بک‌اند است.</div>
+      <div>مهلت: ۳۰ روز</div>
+    </body></html>
+    """
+    url = BASE + "/project/700/platform"
+    page = digest_html(html, url, base_url=BASE, max_text=8_000)
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=lambda _url: None,
+        llm=ScriptedLLM(),
+        profile=PROFILE,
+    )
+    extracted = agent._to_project(
+        url,
+        {
+            "is_project": True,
+            "title": "پلتفرم جامع وب و موبایل",
+            "description": "خلاصه‌ی کوتاه مدل",
+            "budget_text": "محدوده خدمات مورد انتظار",
+            "deadline_text": "۳۰ روز",
+            "skills": ["React"],
+            "category": "",
+            "employer": "",
+        },
+        page,
+        source_description=_extract_description(html),
+    )
+
+    assert extracted is not None
+    assert extracted.budget is None
+    assert extracted.raw["budget_source"] == "missing"
+    assert extracted.raw["budget_text"] == ""
+    # the raw model claim stays available for diagnostics
+    assert extracted.raw["model_budget_text"] == "محدوده خدمات مورد انتظار"
+
+
 def test_project_description_extractor_preserves_late_requirements():
     from bidpilot.sources.discovery import _extract_description
 
@@ -680,3 +796,107 @@ async def test_a_decision_cut_off_inside_why_is_still_used(fetch):
     result = await agent.discover()
 
     assert [p.external_id for p in result.projects] == ["501"]
+
+
+async def test_an_extract_cut_off_mid_json_is_salvaged(fetch, caplog):
+    """finish=length inside the extract JSON must keep the finished fields, not drop the project."""
+
+    class Truncated(ScriptedLLM):
+        async def complete(self, system, user, *, max_tokens=None, response_format=None):
+            if "استخراج‌کننده" in system:
+                path = re.search(r"# متن صفحه‌ی پروژه \((.*?)\)", user).group(1)
+                from urllib.parse import urlparse
+
+                data = DETAILS.get(urlparse(path).path, {"is_project": False})
+                raw = json.dumps(data, ensure_ascii=False)
+                # cut like finish=length: mid-object, after every pair but the last
+                return _Answer(raw[: raw.rfind(",")])
+            return await super().complete(
+                system, user, max_tokens=max_tokens, response_format=response_format
+            )
+
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=fetch,
+        llm=Truncated(),
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    assert [p.external_id for p in result.projects] == ["501"]
+    assert result.projects[0].title == "ساخت اپلیکیشن فروشگاهی با Flutter"
+    assert "salvaged_truncated=True" in caplog.text
+
+
+async def test_a_not_project_answer_on_a_project_url_is_retried(fetch):
+    class Flaky(ScriptedLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extract_calls = 0
+
+        async def complete(self, system, user, *, max_tokens=None, response_format=None):
+            if "استخراج‌کننده" in system:
+                self.extract_calls += 1
+                if self.extract_calls == 1:
+                    return _Answer(json.dumps({"is_project": False}))
+                path = re.search(r"# متن صفحه‌ی پروژه \((.*?)\)", user).group(1)
+                from urllib.parse import urlparse
+
+                data = DETAILS.get(urlparse(path).path, {"is_project": False})
+                return _Answer(json.dumps(data, ensure_ascii=False))
+            return await super().complete(
+                system, user, max_tokens=max_tokens, response_format=response_format
+            )
+
+    llm = Flaky()
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=fetch,
+        llm=llm,
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    # the false answer on the site's own /project/<id> URL costs one retry,
+    # then the project is extracted normally instead of being dropped
+    assert [p.external_id for p in result.projects] == ["501"]
+    assert llm.extract_calls == 2
+
+
+async def test_a_failed_extract_call_keeps_the_project_page(fetch):
+    class Failing(ScriptedLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extract_calls = 0
+
+        async def complete(self, system, user, *, max_tokens=None, response_format=None):
+            if "استخراج‌کننده" in system:
+                self.extract_calls += 1
+                raise ConnectionError("getaddrinfo failed")
+            return await super().complete(
+                system, user, max_tokens=max_tokens, response_format=response_format
+            )
+
+    llm = Failing()
+    agent = DiscoveryAgent(
+        source_name="parscoders",
+        base_url=BASE,
+        fetch=fetch,
+        llm=llm,
+        profile=PROFILE,
+        seed_paths=["/project/501/flutter-shop"],
+    )
+
+    result = await agent.discover()
+
+    # transient network must not discard a canonical project page: the page
+    # title keeps the candidate and enrichment fills the real fields later
+    assert [p.external_id for p in result.projects] == ["501"]
+    assert result.projects[0].title == "ساخت اپلیکیشن فروشگاهی با Flutter"
+    assert llm.extract_calls == 1

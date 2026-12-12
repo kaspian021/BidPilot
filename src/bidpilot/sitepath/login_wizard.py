@@ -504,7 +504,9 @@ class LoginWizard:
             self.invalid_attempts += 1
             if self.invalid_attempts >= MAX_BAD_ATTEMPTS:
                 return await self._finish(WizardResult("fallback", reason="invalid_input"))
-            lines = ["⚠️ سایت دکمهٔ ورود را فعال نکرد؛ یعنی مقدار واردشده از نظر خود سایت معتبر نیست و چیزی ارسال نشد."]
+            lines = [
+                "⚠️ سایت دکمهٔ ورود را فعال نکرد؛ یعنی مقدار واردشده از نظر خود سایت معتبر نیست و چیزی ارسال نشد."
+            ]
             if outcome.message:
                 lines.append(f"پیام خود سایت: «{escape(outcome.message)}»")
             if outcome.user_note:

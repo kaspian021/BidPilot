@@ -65,6 +65,123 @@ def test_ponisha_detail_scope_replaces_ai_title_and_contaminated_description():
     assert enriched.raw["detail_scope_found"] is True
 
 
+def test_ponisha_skills_fall_back_to_scoped_text_when_selectors_miss():
+    """Live Ponisha renders chips with hashed Chakra classes, so the generic
+    `.project-skills .tag` selectors miss; the section's own text still holds
+    the tags and must be recovered from inside the project scope."""
+    html = """
+    <html><head><title>طراحی و توسعه دستیار هوشمند مدیریت قراردادها | پونیشا</title></head>
+    <body>
+      <div class="css-1depv4d">
+        <h1>طراحی و توسعه دستیار هوشمند مدیریت قراردادها</h1>
+        <p>زمان باقی‌مانده برای ارسال پیشنهاد</p>
+        <div class="description">
+          دستیار هوشمندی برای مدیریت قراردادهای شرکت طراحی و توسعه شود و اطلاعات مهم
+          قراردادها را استخراج کند. هزینه پیشنهادی را اعلام کنید.
+        </div>
+        <h3>مهارت‌های مورد نیاز</h3>
+        <div><a href="#">توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)</a></div>
+        <div><a href="#">پیاده‌سازی RAG (RAG Implementation)</a></div>
+        <div><a href="#">Document AI (OCR+LLM)</a></div>
+        <div><a href="#">استخراج داده از اسناد</a></div>
+        <h4>توضیحات بیشتر</h4>
+        <p>aut.civil کارفرما این پروژه است.</p>
+      </div>
+      <aside>
+        <a href="/project/765111/system">پروژه مرتبط</a>
+        <a href="/project/765112/system">پروژه مرتبط دیگر</a>
+      </aside>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="765818",
+        title="طراحی و توسعه دستیار هوشمند مدیریت قراردادها",
+        skills=["مهارت قدیمی"],
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "prefer_detail_heading": True,
+        "prefer_scoped_description_fallback": True,
+        "detail_fields": {
+            "description": [".project-description"],
+            "budget": [".project-budget"],
+            "skills": [".project-skills .tag"],
+            "category": [".project-category"],
+            "employer": [".project-owner"],
+        },
+        "description_fallback": {
+            "start_markers": ["زمان باقی‌مانده برای ارسال پیشنهاد"],
+            "end_markers": ["مهارت‌های مورد نیاز", "توضیحات بیشتر"],
+        },
+        "skills_fallback": {
+            "start_markers": ["مهارت‌های مورد نیاز"],
+            "end_markers": ["توضیحات بیشتر", "سرویس‌های مرتبط"],
+        },
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.raw["detail_scope_found"] is True
+    assert "دستیار هوشمندی برای مدیریت" in enriched.description
+    assert "پیاده‌سازی RAG (RAG Implementation)" in enriched.skills
+    assert "توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)" in enriched.skills
+    assert "Document AI (OCR+LLM)" in enriched.skills
+    assert "استخراج داده از اسناد" in enriched.skills
+    # the section ends at its marker: the employer block is not a skill
+    assert "aut.civil" not in enriched.skills
+    # stale listing-stage skills are replaced by the scoped section
+    assert "مهارت قدیمی" not in enriched.skills
+    # this page never renders money → budget stays unknown
+    assert enriched.budget is None
+
+
+def test_split_flattened_tags_repairs_glued_runs():
+    """A glued chunk over 60 chars with no parenthesis boundary (the live
+    765801 case) is split at Latin↔Persian script transitions instead of
+    being dropped whole."""
+    from bidpilot.sources.html_parser import _split_flattened_tags
+
+    glued = "Database Development توسعه چت‌بات هوش مصنوعی (AI Chatbot Development) Document AI (OCR+LLM)"
+
+    assert _split_flattened_tags(glued) == [
+        "Database Development",
+        "توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)",
+        "Document AI (OCR+LLM)",
+    ]
+
+
+def test_ponisha_skills_fallback_never_runs_without_project_scope():
+    html = """
+    <html><body>
+      <p>مهارت‌های مورد نیاز Django React</p>
+      <p>عنوان این پروژه در صفحه نیست؛ این متن متعلق به کارت کناری است.</p>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="1",
+        title="عنوانی که در صفحه نیست",
+        skills=["قدیمی"],
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "detail_fields": {"skills": [".project-skills .tag"]},
+        "skills_fallback": {
+            "start_markers": ["مهارت‌های مورد نیاز"],
+            "end_markers": ["توضیحات بیشتر"],
+        },
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.raw["detail_scope_found"] is False
+    # fail-closed: no scope means no skills, not a page-wide grab
+    assert enriched.skills == []
+
+
 @pytest.mark.asyncio
 async def test_ponisha_public_http_200_without_account_markers_is_not_login():
     settings = load_default_settings()
@@ -93,6 +210,7 @@ async def test_ponisha_public_http_200_without_account_markers_is_not_login():
 
     source.client = client
     source._login_route_gate = lambda: (True, "")
+    source._invalidate_expired_session = lambda: None
 
     ok, detail = await HtmlMarketSource.verify_session(source)
 
@@ -247,3 +365,110 @@ def test_ponisha_does_not_import_unscoped_related_project_details():
     assert enriched.employer_deadline == ""
     assert enriched.raw["detail_scope_required"] is True
     assert enriched.raw["detail_scope_found"] is False
+
+
+def test_ponisha_detail_without_scope_preserves_budget_from_the_listing_card():
+    html = """
+    <html><body>
+      <aside><span class="budget">50,000,000 تومان</span></aside>
+      <main><p>صفحه جزئیات پروژه اصلی هنوز رندر نشده است.</p></main>
+    </body></html>
+    """
+    project = Project(
+        source="ponisha",
+        external_id="listing-budget-1",
+        title="پروژه اصلی",
+        budget=Budget(min=2_000_000, max=2_000_000, source_text="2,000,000 تومان"),
+        raw={"budget_text": "2,000,000 تومان", "budget_origin": "listing_card"},
+    )
+    settings = {
+        "require_project_scope_for_budget": True,
+        "require_project_scope_for_details": True,
+        "prefer_detail_heading": True,
+        "detail_fields": {"description": [".description"], "budget": [".budget"], "skills": []},
+    }
+
+    enriched = enrich_from_detail(html, project, settings)
+
+    assert enriched.raw["detail_scope_found"] is False
+    assert enriched.budget is not None
+    assert enriched.budget.min == 2_000_000
+    assert enriched.budget.max == 2_000_000
+
+
+@pytest.mark.asyncio
+async def test_missing_ponisha_detail_keeps_only_a_proven_listing_card_budget():
+    source = object.__new__(HtmlMarketSource)
+    source.settings = {
+        "list": {"detail_mode": "on_demand"},
+        "detail": {"require_project_scope_for_details": True},
+    }
+    source._prune_detail_cache = lambda: None
+
+    async def missing_detail(project, settings):
+        return project
+
+    source._enrich_one = missing_detail
+    project = Project(
+        source="ponisha",
+        external_id="missing-detail-card-budget",
+        title="پروژه اصلی",
+        description="شرح آلوده‌ی کل صفحه",
+        budget=Budget(min=2_000_000, max=2_000_000),
+        raw={"budget_text": "2,000,000 تومان", "budget_origin": "listing_card"},
+    )
+
+    enriched = await HtmlMarketSource.enrich_project(source, project)
+
+    assert enriched.description == ""
+    assert enriched.budget is not None
+    assert enriched.budget.min == 2_000_000
+    assert enriched.skills == []
+
+
+def test_card_budget_is_trusted_only_when_card_identifies_one_matching_project():
+    from bs4 import BeautifulSoup
+
+    from bidpilot.sources.html_parser import parse_project_card
+
+    settings = {
+        "id_regex": r"/project/(\d+)",
+        "fields": {
+            "title": ["a"],
+            "link": ["a"],
+            "budget": [".budget"],
+        },
+    }
+    one_card = BeautifulSoup(
+        """
+        <article class="card">
+          <a href="/project/123">پروژه اصلی</a>
+          <span class="budget">2,000,000 تومان</span>
+        </article>
+        """,
+        "lxml",
+    ).select_one("article")
+    project = parse_project_card(one_card, settings, "ponisha", "https://ponisha.ir")
+
+    assert project is not None
+    assert project.external_id == "123"
+    assert project.budget is not None and project.budget.min == 2_000_000
+    assert project.raw["budget_origin"] == "listing_card"
+
+    oversized_card = BeautifulSoup(
+        """
+        <section>
+          <article>
+            <a href="/project/123">پروژه اصلی</a>
+            <a href="/project/124">پروژه مرتبط</a>
+            <span class="budget">2,000,000 تومان</span>
+          </article>
+        </section>
+        """,
+        "lxml",
+    ).select_one("article")
+    oversized = parse_project_card(oversized_card, settings, "ponisha", "https://ponisha.ir")
+
+    assert oversized is not None
+    assert oversized.budget is not None
+    assert oversized.raw["budget_origin"] == "unscoped_card"

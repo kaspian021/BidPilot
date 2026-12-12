@@ -765,7 +765,9 @@ def selftest(
                     flt = application.filter_preview()
                     pricing = PricingConfig(**cfg.pricing).build()
                     for project in projects[: max(1, limit * 5)]:
-                        if not flt.evaluate(project):
+                        # nothing is submitted here: a missing budget must not
+                        # block the safety-proof proposal (e.g. Ponisha)
+                        if not flt.evaluate(project, defer_budget=True):
                             continue
                         price = pricing.price(project, project.budget)
                         if price is None:
@@ -1004,7 +1006,8 @@ def preview(
         generator: ProposalGenerator = application.generator  # type: ignore[assignment]
         console.print(f"[bold]{len(projects)}[/bold] پروژه از منبع [cyan]{name}[/cyan] دریافت شد.\n")
         for project in projects[:limit]:
-            if not application.filter_preview().evaluate(project):
+            # preview never submits — a missing budget must not block it
+            if not application.filter_preview().evaluate(project, defer_budget=True):
                 console.print(f"[yellow]رد شد (فیلتر):[/yellow] {project.title}")
                 continue
             pr = pricing.price(project, project.budget)

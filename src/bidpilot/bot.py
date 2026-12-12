@@ -458,10 +458,60 @@ class BotService:
                 continue
             for update in updates:
                 offset = int(update.get("update_id", 0)) + 1
-                try:
-                    await self.handle_update(update)
-                except Exception:  # pragma: no cover - never kill the bot
-                    log.exception("Failed to handle update")
+                self._dispatch_update(update)
+
+    # ------------------------------------------------------------ concurrency
+    #: updates handled at the same time across ALL users (protects memory/CPU)
+    MAX_CONCURRENT_UPDATES = 64
+    #: commands/taps that must answer immediately even while this chat's earlier work is still running
+    _IMMEDIATE_COMMANDS = frozenset({"/start", "/cancel", "/stop", "/status", "/help", "/menu"})
+
+    def _update_chat_key(self, update: dict[str, Any]) -> str:
+        callback = update.get("callback_query") or {}
+        message = update.get("message") or update.get("edited_message") or callback.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        if chat_id is None:
+            chat_id = (callback.get("from") or {}).get("id")
+        return str(chat_id) if chat_id is not None else ""
+
+    def _is_immediate_update(self, update: dict[str, Any]) -> bool:
+        if update.get("callback_query"):
+            return True
+        text = str((update.get("message") or {}).get("text") or "").strip()
+        return text.split("@", 1)[0].split(" ", 1)[0].lower() in self._IMMEDIATE_COMMANDS
+
+    def _dispatch_update(self, update: dict[str, Any]) -> None:
+        """Run each update as its own task: one user's slow work never blocks another user.
+
+        Messages of the SAME chat stay in order (a login wizard's answers must not overtake each
+        other); taps and a few control commands run immediately so «لغو» always works.
+        """
+        gate = getattr(self, "_update_gate", None)
+        if gate is None:
+            gate = self._update_gate = asyncio.Semaphore(self.MAX_CONCURRENT_UPDATES)
+            self._chat_locks: dict[str, asyncio.Lock] = {}
+            self._update_tasks: set[asyncio.Task] = set()
+        chat_key = self._update_chat_key(update)
+        immediate = self._is_immediate_update(update) or not chat_key
+        lock = None if immediate else self._chat_locks.setdefault(chat_key, asyncio.Lock())
+
+        async def _run() -> None:
+            try:
+                async with gate:
+                    if lock is None:
+                        await self.handle_update(update)
+                    else:
+                        async with lock:
+                            await self.handle_update(update)
+            except Exception:  # pragma: no cover - never kill the bot
+                log.exception("Failed to handle update")
+            finally:
+                if lock is not None and not lock.locked() and not getattr(lock, "_waiters", None):
+                    self._chat_locks.pop(chat_key, None)
+
+        task = asyncio.create_task(_run())
+        self._update_tasks.add(task)
+        task.add_done_callback(self._update_tasks.discard)
 
     async def _wait_for_telegram(self, *, attempts: int = 0) -> dict[str, Any]:
         """Retry ``getMe`` with backoff — a VPN that is still connecting is not fatal.

@@ -941,6 +941,7 @@ class LoginSession:
             self._event(
                 "login_page_settled", logging.INFO, elapsed_ms=int((time.monotonic() - settle_started) * 1000)
             )
+            await self._ensure_hydrated(reload_allowed=True)
             try:
                 initial_cookies = await self._page.context.cookies()
                 self._initial_cookie_snapshot = {
@@ -1305,6 +1306,33 @@ class LoginSession:
         )
 
     # ---------------------------------------------------------------- submit
+    async def _ensure_hydrated(self, *, reload_allowed: bool) -> bool:
+        """True when the login page is interactive; may reload once (never after secrets were typed)."""
+        page = self._page
+        if page is None:
+            return True
+        for attempt in (1, 2):
+            state, elapsed = await bs._wait_hydrated(page, 30.0 if attempt == 1 else 40.0)
+            self._event(
+                "login_hydration_checked",
+                logging.INFO if state != "timeout" else logging.WARNING,
+                site=self.site,
+                state=state,
+                attempt=attempt,
+                elapsed_ms=elapsed,
+            )
+            if state != "timeout":
+                return True
+            if not reload_allowed or attempt == 2:
+                break
+            try:
+                await page.reload(wait_until="commit", timeout=30_000)
+                await bs._settle_page(page)
+            except Exception as exc:  # noqa: BLE001
+                self._event("login_hydration_reload_failed", logging.WARNING, **self._exception_fields(exc))
+                break
+        return state != "timeout"
+
     async def submit(self, values: list[str]) -> LoginOutcome:
         started = time.monotonic()
         self._submit_id = obs.new_id("sub-")
@@ -1397,6 +1425,12 @@ class LoginSession:
                     detail=scrub_sensitive(safety_error)[:160],
                 )
                 return LoginOutcome(safety_status, safety_error, path=self.path)
+            if not await self._ensure_hydrated(reload_allowed=False):
+                return LoginOutcome(
+                    "transient",
+                    "صفحهٔ ورود سایت کامل بارگذاری نشد (اینترنت یا پروکسی کند است). چند لحظه بعد دوباره تلاش کن.",
+                    path=self.path,
+                )
             self._secrets = [v for v in values if v]
             self._secret_in_url = False
             for input_index, (item, value) in enumerate(zip(phase.inputs, values, strict=True)):

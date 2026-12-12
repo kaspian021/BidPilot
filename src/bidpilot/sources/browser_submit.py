@@ -354,6 +354,49 @@ async def _settle_page(page: Any) -> None:
             pass
 
 
+_HYDRATION_JS = r"""() => {
+  // 'na' = no client framework detected; 'yes' = framework attached; 'no' = framework page not yet interactive
+  const rootSel = '#__next, #root, #app, #__nuxt, [data-reactroot], [ng-version], [data-v-app]';
+  const roots = Array.from(document.querySelectorAll(rootSel));
+  const hasNext = !!document.getElementById('__NEXT_DATA__') || !!window.__NEXT_DATA__;
+  if (!roots.length && !hasNext && !window.__NUXT__) return 'na';
+  const keys = (el) => { try { return Object.keys(el); } catch (e) { return []; } };
+  const reactBound = (el) => keys(el).some(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$') || k.startsWith('__reactContainer$'));
+  const scope = [...document.querySelectorAll('form, input, button'), ...roots];
+  if (scope.some(reactBound)) return 'yes';
+  if (roots.some(r => r.__vue_app__ || r.__vue__ || r._vnode)) return 'yes';
+  if (roots.some(r => r.hasAttribute && r.hasAttribute('ng-version') && r.classList.contains('ng-scope') === false && window.getAllAngularRootElements)) return 'yes';
+  if (window.Ember || window.Alpine || window.htmx) return 'yes';
+  // Only server-rendered React/Next/Nuxt shells are known to post a plain HTML form until hydrated;
+  // any other page with an #app/#root div is treated as a normal static page.
+  return (hasNext || window.__NUXT__ || document.querySelector('[data-reactroot]')) ? 'no' : 'na';
+}"""
+
+
+async def _wait_hydrated(page: Any, timeout_s: float = 30.0) -> tuple[str, int]:
+    """Wait until a client-rendered login page is interactive.
+
+    Submitting before the framework attached makes the browser post the plain HTML form (often as
+    ``GET ?phone=...``), which leaks the value into the URL and never logs in. Returns
+    ``(state, elapsed_ms)`` with state ``na`` (static page), ``yes`` or ``timeout``.
+    """
+    import time
+
+    started = time.monotonic()
+    state = "no"
+    while time.monotonic() - started < timeout_s:
+        try:
+            state = str(await page.evaluate(_HYDRATION_JS))
+        except AttributeError:  # not a real browser page (test doubles): nothing to wait for
+            return "na", 0
+        except Exception:  # noqa: BLE001 - page may be navigating
+            state = "no"
+        if state in {"na", "yes"}:
+            return state, int((time.monotonic() - started) * 1000)
+        await asyncio.sleep(0.4)
+    return "timeout", int((time.monotonic() - started) * 1000)
+
+
 async def _page_context(page: Any) -> dict[str, Any]:
     """Small, secret-free snapshot of what the browser sees (for AI/rule diagnosis)."""
     ctx: dict[str, Any] = {}

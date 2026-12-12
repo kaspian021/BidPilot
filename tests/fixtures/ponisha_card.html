@@ -1,0 +1,46 @@
+<div class="breakpoint no-ssr MuiBox-root css-pxmsqw"><article class="MuiBox-root css-fz2v58"><div class="MuiBox-root css-qgv4jd"><div class="MuiBox-root css-yd8sa2"><a class="MuiBox-root css-f8mog2" target="_self" href="/project/765971/%D9%BE%DB%8C%D8%A7%D8%AF%D9%87%E2%80%8C%D8%B3%D8%A7%D8%B2%DB%8C-%D9%88-%D8%A7%D8%B9%D8%AA%D8%A8%D8%A7%D8%B1%D8%B3%D9%86%D8%AC%DB%8C-%D8%B4%D8%A8%DB%8C%D9%87%E2%80%8C%D8%B3%D8%A7%D8%B2%DB%8C-%D8%AE%D8%B7-%D8%AA%D9%88%D9%84%DB%8C%D8%AF-%D9%81%D9%88%D9%84%D8%A7%D8%AF-%D8%AF%D8%B1-FlexSim"><span class="MuiTypography-root MuiTypography-h4 css-1pb99xx">پیاده‌سازی و اعتبارسنجی شبیه‌سازی خط تولید فولاد در FlexSim</span></a><span class="MuiTypography-root MuiTypography-subtitle1 css-h3ny6i"><div><p>شرح پروژه
+به‌منظور انتقال مدل شبیه‌سازی جریان تولید یک خط فولاد از محیط Python به نرم‌افزار FlexSim، به یک متخصص شبیه‌سازی گسسته و مسلط به FlexSim نیاز داریم. هدف، ساخت مدل قابل‌اجرا، اعتبارسنجی نتایج در مقایسه با منطق مدل فعلی پایتون، و استخراج نمودارها، جداول و شاخص‌های عملکردی موردنیاز است.</p><p>کد فعلی شبیه‌سازی در فایل زیر قرار دارد و مبنای تحلیل و پیاده‌سازی خواهد بود:</p><p>code/des2.py</p><p>به‌ویژه بخش محاسبه جریان ذوب‌ها شامل تابع flow و کلاس Cal باید بررسی شده و منطق آن در FlexSim بازسازی شود.</p><p>ساختار موردنیاز خط تولید
+مدل باید شامل ایستگاه‌ها و منابع زیر باشد:</p><p>EAF: سه پردازنده/ماشین موازی
+LF: سه پردازنده/ماشین موازی
+CCM: دو پردازنده/ماشین موازی
+ایستگاه‌های سری نورد:
+RHF
+BLM
+STD-2
+STD-3
+SHEAR
+هر یک از ایستگاه‌های نورد شامل یک پردازنده بوده و به‌صورت سری در جریان تولید قرار می‌گیرند.
+پارامترها و تنظیمات شبیه‌سازی
+ورود ذوب‌ها با فاصله زمانی ثابت 0.714 ساعت، معادل نرخ 1.4 ذوب در ساعت
+زمان سیکل ثابت تجهیزات:
+EAF: 2.4 ساعت
+LF: 2.2 ساعت
+CCM: 1.6 ساعت
+هر یک از ماشین‌های نورد: 0.9 ساعت
+ظرفیت صف بین تمامی ایستگاه‌ها: نامحدود
+منطق توقف تجهیزات: Preempt-Resume؛ یعنی پس از رفع خرابی، پردازش از همان نقطه قبلی ادامه یابد.
+دوره گرم‌کردن مدل: 168 ساعت
+افق زمانی هر اجرای شبیه‌سازی: 8,760 ساعت
+تعداد تکرارها: 30 Replication
+خرابی و تعمیرات تجهیزات
+مدل باید قابلیت اعمال خرابی و تعمیر تجهیزات را داشته باشد. روش پیشنهادی این است که بازه‌های خرابی و تعمیر ابتدا در Python تولید و در قالب فایل CSV ذخیره شوند؛ سپس این داده‌ها در FlexSim خوانده شده و برای اعمال توقف‌ها و محاسبه جریان تولید استفاده شوند.</p><p>فریلنسر می‌تواند در صورت وجود روش مناسب‌تر و قابل‌اعتمادتر در FlexSim، پیشنهاد خود را ارائه کند؛ اما لازم است منطق نهایی قابل‌توضیح، قابل‌تکرار و مستندسازی‌شده باشد.</p><p>خروجی‌ها و تحویل‌های مورد انتظار
+فایل مدل FlexSim به‌صورت کامل، قابل اجرا و قابل ویرایش
+پیاده‌سازی منطق جریان تولید مطابق کد Python، به‌ویژه بخش‌های مرتبط با flow و Cal
+تنظیمات لازم برای اجرای 30 تکرار شبیه‌سازی با Warm-up و افق زمانی مشخص‌شده
+امکان دریافت و اعمال داده‌های خرابی/تعمیر از فایل CSV یا روش توافق‌شده
+استخراج نمودارها، جداول و شاخص‌های عملکردی موردنیاز بر اساس فایل‌ها و داده‌های بارگذاری‌شده
+ارائه نتایج اعتبارسنجی و مقایسه منطقی خروجی FlexSim با مدل فعلی Python
+مستند کوتاه شامل:
+ساختار مدل و نحوه اتصال ایستگاه‌ها
+مفروضات پیاده‌سازی
+نحوه اعمال خرابی‌ها و تعمیرات
+روش اجرای مدل و دریافت خروجی‌ها
+توضیح شاخص‌ها و گزارش‌های تولیدشده
+مهارت‌ها و شرایط موردنیاز
+تسلط عملی و سابقه قابل‌اثبات در FlexSim
+تجربه در شبیه‌سازی گسسته خطوط تولید، ترجیحاً صنایع فولاد، ریخته‌گری، نورد یا تولید پیوسته
+توانایی کار با Experimenter / Replications / Warm-up در FlexSim
+آشنایی با مدل‌سازی خرابی، تعمیر و منطق Preempt-Resume
+توانایی خواندن داده از CSV و در صورت نیاز اسکریپت‌نویسی در FlexSim
+آشنایی با Python برای تحلیل و تطبیق منطق کد موجود، مزیت محسوب می‌شود.
+لطفاً در پیشنهاد خود، نمونه‌کارهای مرتبط، نسخه FlexSim مورد استفاده، روش پیشنهادی برای اعتبارسنجی مدل و زمان‌بندی تقریبی اجرای پروژه را اعلام کنید. در صورت نیاز اگر فایلی نیاز است اعلام کنید.</p></div></span><div class="css-b51pki"><div class="MuiBox-root css-wgqnl1"><span class="MuiTypography-root MuiTypography-subtitle2 css-uy1k02">مهارت ها:</span><div class="separator MuiBox-root css-u8lylg"></div><span class="MuiTypography-root MuiTypography-subtitle2 css-ol4h9u">پایتون (Python)</span><div class="separator MuiBox-root css-u8lylg"></div><span class="MuiTypography-root MuiTypography-subtitle2 css-ol4h9u">داده کاوی</span><div class="separator MuiBox-root css-u8lylg"></div><span class="MuiTypography-root MuiTypography-subtitle2 css-ol4h9u">داده کاوی (Data Mining)</span></div></div></div><div class="MuiBox-root css-1t7rnmh"><div class="MuiBox-root css-1sp2kcx" aria-label="فرصت انتخاب"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M12.7.3a.967.967 0 0 0-1.4 0 .967.967 0 0 0 0 1.4l.8.8-.9.9A6.85 6.85 0 0 0 7 2a7 7 0 0 0 0 14 6.957 6.957 0 0 0 7-7 6.85 6.85 0 0 0-1.4-4.2l.9-.9.8.8a.967.967 0 0 0 1.4 0 .967.967 0 0 0 0-1.4zM7 14a4.95 4.95 0 0 1-5-5 4.95 4.95 0 0 1 5-5 4.95 4.95 0 0 1 5 5 4.95 4.95 0 0 1-5 5"></path><path d="M8 6H6v4h4V8H8z"></path></svg><span class="MuiTypography-root MuiTypography-subtitle1 css-ri6noj"><span class="MuiTypography-root MuiTypography-subtitle1 css-1ux8u3s">14</span> روز و <span class="MuiTypography-root MuiTypography-subtitle1 css-1ux8u3s">23</span> ساعت </span></div><div class="MuiBox-root css-1sp2kcx"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><rect width="9.63" height="11.693" rx="1"></rect><path d="M15.492 4.688 10.98 3.467l-.359 1.328 3.852 1.041-2.338 8.632-7.968-2.154-.358 1.328 8.632 2.332a.69.69 0 0 0 .843-.485l2.692-9.96a.69.69 0 0 0-.484-.841"></path></svg><span class="MuiTypography-root MuiTypography-subtitle1 css-ri6noj">0<!-- --> پیشنهاد</span></div><div class="MuiBox-root css-1sp2kcx" aria-label="بودجه کارفرما"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 17" width="16" height="16"><g clip-path="url(#wallet-line_svg__a)"><path d="M15 4.508h-4v-3c0-.6-.4-1-1-1H3c-1.7 0-3 1.3-3 3v10c0 1.7 1.3 3 3 3h12c.6 0 1-.4 1-1v-10c0-.6-.4-1-1-1m-13-1c0-.6.4-1 1-1h6v2H2zm12 11H3c-.6 0-1-.4-1-1v-7h12z"></path><path d="M13 9.508h-2v2h2z"></path></g><defs><clipPath id="wallet-line_svg__a"><path fill="#fff" d="M0 .508h16v16H0z"></path></clipPath></defs></svg><span class="MuiTypography-root MuiTypography-subtitle1 css-ri6noj">بودجه 25,000,000 تومان</span></div><div class="important MuiBox-root css-1sp2kcx" aria-label="برای کارفرما ترکیبی از قیمت و کیفیت اهمیت دارد."><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" class="important" width="16" height="16"><path d="M8 0a8 8 0 1 0 8 8 8.024 8.024 0 0 0-8-8m1 12H7V7h2zM8 6a.945.945 0 0 1-1-1 .945.945 0 0 1 1-1 .945.945 0 0 1 1 1 .945.945 0 0 1-1 1"></path></svg><span class="MuiTypography-root MuiTypography-subtitle1 css-fre4bp">ترکیبی از قیمت و کیفیت اهمیت دارد.</span></div><a class="MuiButtonBase-root MuiButton-root MuiButton-outlined MuiButton-outlinedPrimary MuiButton-sizeMedium MuiButton-outlinedSizeMedium MuiButton-colorPrimary MuiButton-root MuiButton-outlined MuiButton-outlinedPrimary MuiButton-sizeMedium MuiButton-outlinedSizeMedium MuiButton-colorPrimary MuiBox-root css-19qzmf3" target="_self" tabindex="0" href="/project/765971/%D9%BE%DB%8C%D8%A7%D8%AF%D9%87%E2%80%8C%D8%B3%D8%A7%D8%B2%DB%8C-%D9%88-%D8%A7%D8%B9%D8%AA%D8%A8%D8%A7%D8%B1%D8%B3%D9%86%D8%AC%DB%8C-%D8%B4%D8%A8%DB%8C%D9%87%E2%80%8C%D8%B3%D8%A7%D8%B2%DB%8C-%D8%AE%D8%B7-%D8%AA%D9%88%D9%84%DB%8C%D8%AF-%D9%81%D9%88%D9%84%D8%A7%D8%AF-%D8%AF%D8%B1-FlexSim"><span class="MuiTypography-root MuiTypography-subtitle1 css-wkdpwd">مشاهده‌ی پروژه</span></a></div></div></article></div>

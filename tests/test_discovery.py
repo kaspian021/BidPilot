@@ -485,7 +485,7 @@ def test_shipped_site_briefs_describe_the_logic_and_not_the_urls():
 
             cfg = import_module(f"bidpilot.sources.{site}.adapter").load_default_settings()
         block = cfg["discovery"]
-        assert block["mode"] in {"ai", "auto", "selectors"}
+        assert block["mode"] in {"ai", "auto", "selectors", "selectors_first"}
         assert block["seed_paths"] == ["/"]
         brief = block["brief"]
         assert "فهرست" in brief

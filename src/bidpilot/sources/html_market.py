@@ -688,6 +688,9 @@ class HtmlMarketSource(Source):
 
     def discovery_mode(self) -> str:
         mode = str(self.discovery_settings().get("mode") or "auto").strip().lower()
+        if mode == "selectors_first":
+            # verified CSS selectors first (fast, exact budget, no AI key); AI only if they find nothing
+            return "selectors" if getattr(self, "_selectors_pass", False) else "auto"
         return mode if mode in {"ai", "selectors", "auto", "off"} else "auto"
 
     def _discovery_providers(self) -> list[Any]:
@@ -889,6 +892,26 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        if str(
+            self.discovery_settings().get("mode") or ""
+        ).strip().lower() == "selectors_first" and not getattr(self, "_selectors_pass", False):
+            self._selectors_pass = True
+            try:
+                found = await self.fetch_projects()
+            except Exception as exc:  # noqa: BLE001 - fall back to AI below
+                log.info("[FETCH][SELECTORS-FIRST] source=%s failed: %s", self.name, exc)
+                found = []
+            finally:
+                self._selectors_pass = False
+            if found:
+                log.info(
+                    "[FETCH][SELECTORS-FIRST] source=%s projects=%s (AI not needed)", self.name, len(found)
+                )
+                return found
+            log.info("[FETCH][SELECTORS-FIRST] source=%s found nothing; trying AI discovery", self.name)
+        return await self._fetch_projects_impl()
+
+    async def _fetch_projects_impl(self) -> list[Project]:
         # A marketplace under global login-path repair is fully paused in LIVE mode:
         # do not keep polling it or feed stale projects to the bidder.
         if bool(getattr(getattr(self.config, "runtime", None), "live", False)):

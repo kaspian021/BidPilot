@@ -149,8 +149,10 @@ class RunReport:
                 f"🧭 جست‌وجوی هوشمند: {self.ai_pages} صفحه خوانده شد ({self.ai_calls} درخواست به مدل)"
             )
         if self.llm_error:
-            lines.append(f"🤖 هوش مصنوعی جواب نداد: {self.llm_error[:160]}")
-            lines.append("متن‌ها از قالب ساخته شدند — /test و /llm را ببین.")
+            from . import llm_help
+
+            lines.append(f"🤖 {llm_help.short(self.llm_error)}")
+            lines.append("متن‌ها از قالب ساخته شدند — برای تغییر کلید: /llm")
         return lines
 
     def summary(self) -> str:

@@ -37,9 +37,72 @@ def test_parse_request_without_link_is_friendly_error():
         sreq.parse_request("فقط یه اسم")
 
 
-def test_assess_without_llm_still_yields_a_report():
-    analysis, report = asyncio.run(sreq.assess_request("https://marketsite.ir", None))
-    assert analysis is None and report["verdict"] == "unavailable"
+class FakeLLM:
+    def __init__(self, payload=None, error=None):
+        self.payload, self.error = payload, error
+
+    async def complete(self, system, user, max_tokens=0):
+        if self.error:
+            raise RuntimeError(self.error)
+        import json
+        from types import SimpleNamespace
+
+        return SimpleNamespace(text=json.dumps(self.payload))
+
+
+HOME = "<html><head><title>x</title></head><body><a href='/projects'>پروژه‌ها</a> فریلنسر پروژه</body></html>"
+
+
+@pytest.fixture
+def offline(monkeypatch):
+    async def fake_resolve(host):
+        return {"93.184.216.34"}
+
+    async def fake_fetch(client, url, base):
+        return HOME
+
+    monkeypatch.setattr(sreq, "_resolve_public_host", fake_resolve)
+    monkeypatch.setattr(sreq, "_fetch_public_html", fake_fetch)
+
+
+def _run(llm):
+    return asyncio.run(sreq.classify_site("https://marketsite.ir", llm))
+
+
+def test_unrelated_site_is_rejected_before_admin(offline):
+    llm = FakeLLM({"is_freelance_marketplace": False, "confidence": 0.9, "reason_if_rejected": "فروشگاه است"})
+    with pytest.raises(sreq.SiteRejected, match="فریلنسری"):
+        _run(llm)
+
+
+def test_unsafe_or_low_confidence_site_is_rejected(offline):
+    with pytest.raises(sreq.SiteRejected):
+        _run(FakeLLM({"is_freelance_marketplace": True, "confidence": 0.95, "unsafe": True}))
+    with pytest.raises(sreq.SiteRejected):
+        _run(FakeLLM({"is_freelance_marketplace": True, "confidence": 0.4}))
+
+
+def test_good_site_passes_with_report_for_admin(offline):
+    report = _run(FakeLLM({"is_freelance_marketplace": True, "confidence": 0.9, "summary": "بازار پروژه"}))
+    assert report["verdict"] == "looks_ok" and report["checked_by"] == "requester_ai"
+
+
+def test_provider_errors_propagate_for_friendly_handling(offline):
+    with pytest.raises(RuntimeError, match="insufficient_quota"):
+        _run(FakeLLM(error="insufficient_quota: You exceeded your current quota"))
+
+
+def test_llm_help_classifies_and_offers_optional_panel():
+    from bidpilot import llm_help
+
+    assert llm_help.classify("Error 429 rate limit per minute") == "rate"
+    assert llm_help.classify("insufficient_quota billing") == "quota"
+    assert llm_help.classify("401 invalid api key") == "auth"
+    assert llm_help.classify("403 Forbidden") == "blocked"
+    text = llm_help.user_message("insufficient_quota")
+    assert "اعتبار" in text and "/llm" in text and "اجباری نیست" in text
+    assert "insufficient_quota" not in text
+    assert llm_help.keyboard("insufficient_quota")["inline_keyboard"][0][0]["callback_data"] == "cmd:llm"
 
 
 def test_request_never_usable_and_quota_and_duplicates(registry):
@@ -74,3 +137,24 @@ def test_admin_report_and_scaffold(registry, tmp_path):
     assert '@register_source("marketsite-ir")' in adapter
     with pytest.raises(FileExistsError):
         sreq.scaffold_site_package(record, tmp_path)
+
+
+def test_integration_prompt_is_complete(registry):
+    record = registry.create_request(
+        "https://marketsite.ir",
+        name="مارکت",
+        requested_by=USER,
+        report={"verdict": "looks_ok", "confidence": 0.9, "summary": "s", "signals": ["قوانین"]},
+    )
+    prompt = sreq.integration_prompt(record)
+    for needle in (
+        "marketsite-ir",
+        "site-scaffold",
+        "config.yaml",
+        "pytest",
+        "ruff",
+        "passwords",
+        "docs/ADD_A_SOURCE.md",
+    ):
+        assert needle in prompt
+    assert "site-review:guide" in str(sreq.admin_list_keyboard([record]))

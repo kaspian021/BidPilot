@@ -33,6 +33,7 @@ from typing import Any
 
 import httpx
 
+from . import llm_help
 from .automation import Automation
 from .llm_providers import LLMProvider, get_preset, verify_provider
 from .notifications.telegram import split_message
@@ -3515,16 +3516,12 @@ class BotService:
             invalidate_preview_proof(self.store, chat_id=chat_id)
         for message in messages:
             await self.send(chat_id, message)
-        if any("403" in message or "۴۰۳" in message or "Forbidden" in message for message in messages):
+        notice = next((m for m in messages if llm_help.MARKER in m), "")
+        if notice:
             await self.send(
                 chat_id,
-                "🔌 سرویس هوش مصنوعی به این اتصال دسترسی نداد. اتصال یا مدل را با /llm و /test بررسی کن.",
-                {
-                    "inline_keyboard": [
-                        [{"text": "🔌 تنظیم پروکسی", "callback_data": "llm:proxy"}],
-                        [{"text": "⚙️ عوض کردن سرویس/مدل", "callback_data": "cmd:llm"}],
-                    ]
-                },
+                "برای رفع مشکل می‌توانی از دکمه‌های زیر استفاده کنی (اختیاری است).",
+                llm_help.keyboard("403 Forbidden" if "پروکسی" in notice else ""),
             )
         if not proposal_generated:
             await self.send(
@@ -3727,9 +3724,7 @@ class BotService:
                         if messages and reason:
                             messages.insert(
                                 0,
-                                "⚠️ <b>هوش مصنوعی جواب نداد</b> — پیشنهاد زیر از قالب آماده ساخته شد.\n"
-                                f"<pre>{escape(reason[:700])}</pre>"
-                                "🔧 کلید را با /test تست کن یا در /llm عوضش کن.",
+                                llm_help.user_message(reason),
                             )
                         return messages
                     finally:
@@ -3857,9 +3852,7 @@ class BotService:
                 # The template fallback is silent by design; the *reason* must not be.
                 messages.insert(
                     0,
-                    "⚠️ <b>هوش مصنوعی جواب نداد</b> — پیشنهاد زیر از قالب آماده ساخته شد.\n"
-                    f"<pre>{escape(reason[:700])}</pre>"
-                    "🔧 کلید را با /test تست کن یا در /llm عوضش کن.",
+                    llm_help.user_message(reason),
                 )
             return messages
         finally:
@@ -4324,23 +4317,16 @@ class BotService:
             "<i>انصراف: /cancel</i>",
         )
 
-    async def _system_llm_client(self, requester: str):
-        """LLM for site assessment: system key first, then an admin's, never required from the user."""
+    async def _requester_llm_client(self, chat_id: str):
+        """The requesting user's OWN verified AI — the check must run on their key, not the system's."""
+        from .config import load_config
         from .llm_providers import build_client
-        from .profile_import import _provider_for_user, _provider_from_settings
+        from .per_user import build_user_llm_provider
 
-        provider, cfg = await _provider_from_settings(self.store)
-        candidates = [(provider, cfg)]
-        for admin_chat in self._admin_chats():
-            candidates.append(await _provider_for_user(self.store, admin_chat))
-        candidates.append(await _provider_for_user(self.store, requester))
-        for provider, cfg in candidates:
-            if provider is not None:
-                try:
-                    return build_client(provider, cfg)
-                except Exception:
-                    continue
-        return None
+        provider = build_user_llm_provider(self.store, chat_id)
+        if provider is None:
+            return None
+        return build_client(provider, load_config(store=self.store).llm)
 
     def _admin_chats(self) -> list[str]:
         try:
@@ -4364,27 +4350,47 @@ class BotService:
             )
             return
         name = name or sreq.default_name(base_url)
-        await self.send(chat_id, "⌛ درخواستت را بررسی می‌کنم؛ چند لحظه…")
-        client = None
-        try:
-            client = await self._system_llm_client(str(chat_id))
-            analysis, report = await sreq.assess_request(base_url, client)
-            record = get_site_registry().create_request(
-                base_url, name=name, requested_by=str(chat_id), report=report, analysis=analysis
+        client = await self._requester_llm_client(str(chat_id))
+        if client is None:
+            await self.send(
+                chat_id,
+                "🔑 <b>برای بررسی درخواست به کلید هوش مصنوعی خودت نیاز داریم.</b>\n"
+                "سایت جدید با هوش مصنوعیِ خودِ تو بررسی می‌شود (کسب‌وکار و امنیت سایت)، "
+                "و فقط اگر مناسب بود برای مدیر ارسال می‌شود.\n"
+                "بعد از ثبت کلید، دوباره /addsite را بزن.",
+                {"inline_keyboard": [[{"text": "🔑 ثبت کلید هوش مصنوعی", "callback_data": "cmd:llm"}]]},
             )
+            return
+        await self.send(chat_id, "⌛ سایت را با هوش مصنوعی خودت بررسی می‌کنم؛ چند لحظه…")
+        try:
+            report = await sreq.classify_site(base_url, client)
+            record = get_site_registry().create_request(
+                base_url, name=name, requested_by=str(chat_id), report=report
+            )
+        except sreq.SiteRejected as exc:
+            self._log(f"site request rejected chat={chat_id} url={base_url}: {exc}")
+            await self.send(
+                chat_id,
+                "❌ <b>این درخواست برای مدیر ارسال نشد.</b>\n"
+                f"{escape(str(exc))}\n\n"
+                "فقط سایت‌های بازار پروژهٔ فریلنسری (مثل پونیشا و کارلنسر) پذیرفته می‌شوند.",
+                self._home_keyboard(),
+            )
+            return
         except ValueError as exc:
             await self.send(chat_id, f"⚠️ {escape(str(exc))}", self._home_keyboard())
             return
         except Exception as exc:
             log.info("[SITE_REQUEST] failed chat=%s error_type=%s", chat_id, type(exc).__name__)
-            await self.send(chat_id, "⚠️ ثبت درخواست الان ممکن نشد. کمی بعد دوباره تلاش کن.")
+            await self.send(
+                chat_id, llm_help.user_message(str(exc), fallback_note=False), llm_help.keyboard(str(exc))
+            )
             return
         finally:
-            if client is not None:
-                try:
-                    await client.aclose()
-                except Exception:
-                    pass
+            try:
+                await client.aclose()
+            except Exception:
+                pass
         await self.send(
             chat_id,
             f"✅ <b>درخواست «{escape(str(record['name']))}» ثبت شد.</b>\n"
@@ -4432,6 +4438,26 @@ class BotService:
                 records = [r for r in registry.list() if r.get("status") != "rejected"] or []
                 records.sort(key=lambda r: (r.get("status") != STATUS_PENDING, str(r.get("created_at"))))
                 await self.send(chat_id, sreq.admin_list_text(records), sreq.admin_list_keyboard(records))
+                return
+            if action in {"guide", "prompt"}:
+                record = registry.get(site_id) if site_id else None
+                if action == "guide":
+                    markup = sreq.admin_detail_keyboard(record) if record else sreq.admin_list_keyboard([])
+                    await self.send(chat_id, sreq.ADMIN_GUIDE, markup)
+                elif not record:
+                    await self.send(chat_id, "درخواست پیدا نشد.")
+                else:
+                    import tempfile
+                    from pathlib import Path
+
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / f"prompt-{site_id}.md"
+                        path.write_text(sreq.integration_prompt(record), encoding="utf-8")
+                        await self.api.send_document(
+                            chat_id,
+                            path,
+                            caption="🧠 این فایل را به AI برنامه‌نویس (Claude Code / Cursor) بده؛ راهنما: «📘 راهنمای ساخت مسیر».",
+                        )
                 return
             if action == "view":
                 record = registry.get(site_id)

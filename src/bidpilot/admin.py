@@ -89,6 +89,7 @@ def admin_main_keyboard() -> dict:
                 {"text": "⚙️ سیستم و فیلترها", "callback_data": "admin:system"},
                 {"text": "🔧 پیشرفته", "callback_data": "admin:advanced"},
             ],
+            [{"text": "🌐 سایت‌ها و درخواست‌ها", "callback_data": "site-review:list"}],
             [{"text": "📜 مرکز لاگ‌ها — فعال/غیرفعال", "callback_data": "admin:logs"}],
             [
                 {"text": "📢 پیام همگانی", "callback_data": "admin:broadcast"},

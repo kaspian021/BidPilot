@@ -352,6 +352,32 @@ def sources_cmd(config: str = CONFIG_OPTION) -> None:
     console.print(table)
 
 
+@app.command("site-scaffold")
+def site_scaffold_cmd(site_id: str) -> None:
+    """ساخت اسکلت مسیر اختصاصی برای سایتِ پذیرفته‌شده (بعد از تأیید در پنل ادمین)."""
+    from pathlib import Path
+
+    from . import sources as sources_pkg
+    from .site_registry import get_site_registry
+    from .site_requests import scaffold_site_package
+
+    record = get_site_registry().get(site_id)
+    if not record:
+        console.print(f"[red]درخواستی با شناسه {site_id} پیدا نشد.[/red]")
+        raise typer.Exit(1)
+    if record.get("status") not in {"in_integration", "pending_review"}:
+        console.print("[yellow]این درخواست در مرحلهٔ طراحی مسیر نیست.[/yellow]")
+        raise typer.Exit(1)
+    try:
+        created = scaffold_site_package(record, Path(sources_pkg.__file__).parent)
+    except FileExistsError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    for path in created:
+        console.print(f"✅ {path}")
+    console.print("حالا آداپتر/کانفیگ را کامل کن، سپس در پنل ادمین «شروع آزمون» را بزن.")
+
+
 @app.command()
 def initdb(config: str = CONFIG_OPTION) -> None:
     """ساخت جدول‌های دیتابیس."""

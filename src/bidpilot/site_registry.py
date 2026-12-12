@@ -369,6 +369,58 @@ def _site_key(host: str, records: list[dict[str, Any]]) -> str:
     return candidate[:40]
 
 
+#: Lifecycle of a requested site. Users can only *ask*; everything after is the admin's call.
+#:   pending_review → in_integration → testing → approved (live for everyone)
+#: ``approved`` keeps its old name on disk so existing registries and tests stay valid.
+STATUS_PENDING = "pending_review"
+STATUS_INTEGRATION = "in_integration"
+STATUS_TESTING = "testing"
+STATUS_LIVE = "approved"
+STATUS_REJECTED = "rejected"
+MAX_OPEN_REQUESTS_PER_USER = 3
+
+STAGE_TITLES = {
+    STATUS_PENDING: "⏳ در انتظار بررسی",
+    STATUS_INTEGRATION: "🛠 در حال طراحی مسیر",
+    STATUS_TESTING: "🧪 در حال آزمون (فقط مدیر)",
+    STATUS_LIVE: "✅ فعال برای همه",
+    STATUS_REJECTED: "❌ رد شده",
+}
+
+_MAX_HISTORY = 40
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _clean_note(text: str, limit: int = 240) -> str:
+    return re.sub(r"[\x00-\x1f<>]", "", str(text or "")).strip()[:limit]
+
+
+def has_dedicated_route(site_id: str) -> bool:
+    """True when a hand-written adapter package exists for this site.
+
+    Only a package added by a developer (``sources/<name>/`` registered under the site's id)
+    counts. The generic adapter built from an AI analysis never does: the whole point of the
+    review process is that the proposal route of every site is designed and tested by hand.
+    """
+    try:
+        from .sources.registry import available_sources, get_source_class
+
+        if site_id not in available_sources():
+            return False
+        return not getattr(get_source_class(site_id), "_bidpilot_custom_marketplace", False)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _event(record: dict[str, Any], action: str, admin_id: str, note: str = "") -> None:
+    history = record.setdefault("history", [])
+    history.append({"at": _now(), "by": str(admin_id), "action": action, "note": _clean_note(note)})
+    del history[:-_MAX_HISTORY]
+
+
 _SITE_REGISTRY_LOCK = threading.RLock()
 
 
@@ -447,6 +499,56 @@ class SiteRegistryStore:
                 # Publishing a site never implicitly authorizes live proposal submission.
                 "config": analysis.market_config(base_url, bid_enabled=False),
             }
+            records.append(record)
+            self._save(records)
+            return dict(record)
+
+    def create_request(
+        self,
+        base_url: str,
+        *,
+        name: str,
+        requested_by: str,
+        report: dict[str, Any],
+        analysis: SiteAnalysis | None = None,
+    ) -> dict[str, Any]:
+        """Record a user's add-request. Nothing here makes the site usable."""
+        base_url = validate_site_url(base_url)
+        host = urlsplit(base_url).hostname or ""
+        with self._lock:
+            records = self._load()
+            if any(base_url == x.get("base_url") and x.get("status") != STATUS_REJECTED for x in records):
+                raise ValueError("این سایت قبلاً درخواست یا ثبت شده است.")
+            open_count = sum(
+                1
+                for x in records
+                if str(x.get("requested_by")) == str(requested_by)
+                and x.get("status") in {STATUS_PENDING, STATUS_INTEGRATION, STATUS_TESTING}
+            )
+            if open_count >= MAX_OPEN_REQUESTS_PER_USER:
+                raise ValueError(
+                    f"تا {MAX_OPEN_REQUESTS_PER_USER} درخواست باز می‌توانی داشته باشی؛ "
+                    "بعد از بررسی یکی از آن‌ها، درخواست بعدی را بفرست."
+                )
+            site_id = _site_key(host, records)
+            clean_name = re.sub(r"\s+", " ", name or "").strip()[:70] or site_id
+            record: dict[str, Any] = {
+                "site_id": site_id,
+                "name": clean_name,
+                "base_url": base_url,
+                "status": STATUS_PENDING,
+                "requested_by": str(requested_by),
+                "created_at": _now(),
+                "approved_by": None,
+                "approved_at": None,
+                "bid_ready": False,
+                "bid_enabled": False,
+                "bid_validation_note": "",
+                "analysis": analysis.model_dump(mode="json") if analysis else {},
+                "ai_report": report,
+                "history": [],
+            }
+            _event(record, "requested", str(requested_by), "")
             records.append(record)
             self._save(records)
             return dict(record)
@@ -556,6 +658,132 @@ class SiteRegistryStore:
                     return dict(record)
             raise KeyError("درخواست سایت پیدا نشد.")
 
+    # ------------------------------------------------------------ lifecycle
+    def _transition(
+        self,
+        site_id: str,
+        *,
+        allowed_from: set[str],
+        to: str,
+        admin_id: str,
+        action: str,
+        note: str = "",
+        wrong_state: str,
+        mutate: Any = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            records = self._load()
+            for record in records:
+                if record.get("site_id") != site_id:
+                    continue
+                if record.get("status") not in allowed_from:
+                    raise ValueError(wrong_state)
+                if mutate is not None:
+                    mutate(record)
+                record["status"] = to
+                record["reviewed_at"] = _now()
+                _event(record, action, admin_id, note)
+                self._save(records)
+                return dict(record)
+            raise KeyError("درخواست سایت پیدا نشد.")
+
+    def accept_for_integration(self, site_id: str, *, admin_id: str, note: str = "") -> dict[str, Any]:
+        """The admin took the request: the site's own proposal route will be built by hand."""
+
+        def mutate(record: dict[str, Any]) -> None:
+            record["accepted_by"] = str(admin_id)
+            record["accepted_at"] = _now()
+
+        return self._transition(
+            site_id,
+            allowed_from={STATUS_PENDING},
+            to=STATUS_INTEGRATION,
+            admin_id=admin_id,
+            action="accepted",
+            note=note,
+            wrong_state="این درخواست دیگر در انتظار بررسی نیست.",
+            mutate=mutate,
+        )
+
+    def start_testing(self, site_id: str, *, admin_id: str) -> dict[str, Any]:
+        """Switch the site on for administrators only. Needs the hand-written route to exist."""
+        if not has_dedicated_route(site_id):
+            raise ValueError(
+                "مسیر اختصاصی این سایت هنوز ساخته نشده است. ابتدا بستهٔ سایت را بساز "
+                f"(<code>bidpilot site-scaffold {site_id}</code>) و ربات را دوباره اجرا کن."
+            )
+        return self._transition(
+            site_id,
+            allowed_from={STATUS_INTEGRATION},
+            to=STATUS_TESTING,
+            admin_id=admin_id,
+            action="testing_started",
+            wrong_state="فقط سایتِ «در حال طراحی مسیر» را می‌توان به آزمون برد.",
+        )
+
+    def go_live(self, site_id: str, *, admin_id: str, note: str = "") -> dict[str, Any]:
+        """Final registration: every user may now use the route that was tested."""
+
+        def mutate(record: dict[str, Any]) -> None:
+            record["approved_by"] = str(admin_id)
+            record["approved_at"] = _now()
+            record["bid_enabled"] = True
+            record["bid_enabled_by"] = str(admin_id)
+            record["bid_enabled_at"] = _now()
+
+        return self._transition(
+            site_id,
+            allowed_from={STATUS_TESTING},
+            to=STATUS_LIVE,
+            admin_id=admin_id,
+            action="went_live",
+            note=note,
+            wrong_state="فقط سایتِ «در حال آزمون» را می‌توان نهایی کرد.",
+            mutate=mutate,
+        )
+
+    def back_to_testing(self, site_id: str, *, admin_id: str, note: str = "") -> dict[str, Any]:
+        """Emergency brake: a live site disappears for users and returns to admin-only testing."""
+
+        def mutate(record: dict[str, Any]) -> None:
+            record["bid_enabled"] = False
+
+        return self._transition(
+            site_id,
+            allowed_from={STATUS_LIVE},
+            to=STATUS_TESTING,
+            admin_id=admin_id,
+            action="back_to_testing",
+            note=note,
+            wrong_state="فقط سایتِ فعال را می‌توان به آزمون برگرداند.",
+            mutate=mutate,
+        )
+
+    def reject_request(self, site_id: str, *, admin_id: str, reason: str = "") -> dict[str, Any]:
+        def mutate(record: dict[str, Any]) -> None:
+            record["review_reason"] = _clean_note(reason)
+
+        return self._transition(
+            site_id,
+            allowed_from={STATUS_PENDING, STATUS_INTEGRATION, STATUS_TESTING},
+            to=STATUS_REJECTED,
+            admin_id=admin_id,
+            action="rejected",
+            note=reason,
+            wrong_state="این سایت فعال است؛ اول آن را به آزمون برگردان.",
+            mutate=mutate,
+        )
+
+    def stage_map(self) -> dict[str, str]:
+        """{site_id: status} in one read; sites without a record are built-in and therefore live."""
+        try:
+            return {str(r.get("site_id")): str(r.get("status")) for r in self._load() if r.get("site_id")}
+        except RuntimeError:
+            return {}
+
+    def requested_by(self, chat_id: str | int) -> list[dict[str, Any]]:
+        return [r for r in self.list() if str(r.get("requested_by")) == str(chat_id)]
+
     def approved(self) -> list[dict[str, Any]]:
         """Return approved sites, migrating legacy records to the read-only default."""
         with self._lock:
@@ -564,6 +792,9 @@ class SiteRegistryStore:
             approved: list[dict[str, Any]] = []
             for record in records:
                 if record.get("status") != "approved":
+                    continue
+                if not record.get("analysis"):
+                    # Hand-built (dedicated) route: its own source package serves it.
                     continue
                 try:
                     analysis = SiteAnalysis.model_validate(record.get("analysis") or {})
@@ -602,6 +833,19 @@ def get_site_registry() -> SiteRegistryStore:
 def reset_site_registry_cache() -> None:
     global _registry
     _registry = None
+
+
+def site_stage(site_id: str) -> str:
+    """live | testing | in_integration | pending_review | rejected (built-in sites are live)."""
+    return get_site_registry().stage_map().get(str(site_id), STATUS_LIVE)
+
+
+def site_visible(site_id: str, *, admin: bool, stages: dict[str, str] | None = None) -> bool:
+    """Who may see and use a site. Testing is for administrators; earlier stages for nobody."""
+    stage = (stages if stages is not None else get_site_registry().stage_map()).get(str(site_id), STATUS_LIVE)
+    if stage == STATUS_LIVE:
+        return True
+    return admin and stage == STATUS_TESTING
 
 
 def _page_snapshot(url: str, html: str) -> tuple[str, dict[str, Any], list[tuple[str, str]]]:

@@ -452,11 +452,11 @@ def site_label(site: str) -> str:
     return site
 
 
-def _marketplace_choices() -> list[Choice]:
-    from .sources import available_sources
+def _marketplace_choices(chat_id: str | int | None = None, store: SettingsStore | None = None) -> list[Choice]:
+    from .user_sites import registered_sites
 
     choices: list[Choice] = []
-    for name in available_sources():
+    for name in registered_sites(chat_id=chat_id, store=store):
         label, description = SITE_LABELS.get(
             name, (site_label(name), "بازار فریلنسری بررسی‌شده توسط BidPilot")
         )
@@ -862,7 +862,7 @@ def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -
             kind="choice",
             stage="market",
             key_fn=lambda s: user_key(chat_id, "marketplace.login_site"),
-            choices=_marketplace_choices(),
+            choices=_marketplace_choices(chat_id, store),
             dynamic_default=_default,
             help=(
                 "روش ورود برای هر سایت جداگانه تحلیل و ذخیره می‌شود. "
@@ -1275,7 +1275,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     """
     from .credentials import site_credentials
     from .sitepath.login_manager import get_login_manager
-    from .sources import available_sources
+    from .user_sites import registered_sites
 
     login_manager = get_login_manager()
     selected: list[str] = []
@@ -1285,7 +1285,7 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
         selected = user_sites(store, chat_id)
     active = _current_marketplace(store)
     rows: list[dict[str, Any]] = []
-    for name in available_sources():
+    for name in registered_sites(chat_id=chat_id, store=store):
         creds = (
             site_credentials(name, store, chat_id=chat_id)
             if chat_id is not None

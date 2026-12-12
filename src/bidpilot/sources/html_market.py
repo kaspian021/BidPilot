@@ -17,6 +17,7 @@ its own account stored under ``credentials.<site>.*``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import re
@@ -46,6 +47,16 @@ from .discovery import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _diagnostics_on() -> bool:
+    """Screenshots/HTML of failed submissions are written only while admin logging is on."""
+    try:
+        from ..logging_utils import is_logging_enabled
+
+        return is_logging_enabled()
+    except Exception:  # pragma: no cover
+        return False
 
 
 def load_yaml_settings(path: Path) -> dict[str, Any]:
@@ -92,6 +103,63 @@ def merge_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     return merged
 
 
+class _PlaybookLLMChain:
+    """Try the configured provider chain instead of pinning playbook learning to index zero."""
+
+    def __init__(self, clients: list[tuple[str, Any]]) -> None:
+        self.clients = clients
+
+    async def complete(self, *args: Any, **kwargs: Any) -> Any:
+        last_error: Exception | None = None
+        for provider_id, client in self.clients:
+            try:
+                return await client.complete(*args, **kwargs)
+            except Exception as exc:  # provider limits/outages may permit the next configured key
+                last_error = exc
+                log.warning(
+                    "[PLAYBOOK][LLM-FALLBACK] provider=%s error_type=%s",
+                    provider_id,
+                    type(exc).__name__,
+                )
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("no playbook LLM provider is configured")
+
+
+def _record_verify(source: Any, ok: bool, reason_code: str, **fields: object) -> None:
+    """Log and remember exactly why a session check passed or failed (no secrets).
+
+    A module-level function on purpose: diagnostics must work for any source-like
+    object and can never change the verification result.
+    """
+    report: dict[str, object] = {"ok": ok, "reason_code": reason_code, **fields}
+    try:
+        source.last_verify_report = report
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import logging as _logging
+
+        from .. import obs
+
+        obs.event(
+            "site_session_verify",
+            _logging.INFO if ok else _logging.WARNING,
+            site=getattr(source, "name", ""),
+            **report,
+        )
+    except Exception:  # noqa: BLE001 - diagnostics must never change the result
+        log.debug("session verify event not recorded")
+
+
+def _cookie_names(client: Any) -> list[str]:
+    """Names (never values) of the cookies a client will send."""
+    try:
+        return sorted({str(cookie.name) for cookie in client.cookies.jar})[:30]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 class HtmlMarketSource(Source):
     """Fetch projects and post bids on any HTML marketplace."""
 
@@ -107,7 +175,28 @@ class HtmlMarketSource(Source):
         secrets: Secrets,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        merged = merge_settings(load_yaml_settings(self.config_file), settings or {})
+        defaults = getattr(type(self), "default_settings", None)
+        if not isinstance(defaults, dict):
+            defaults = load_yaml_settings(self.config_file)
+        merged = merge_settings(defaults, settings or {})
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            # User/source overrides must not be able to unlock or rewrite the
+            # administrator-controlled custom-marketplace submission path.
+            trusted_bid = dict(defaults.get("bid") or {})
+            effective_bid = dict(merged.get("bid") or {})
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    effective_bid[key] = trusted_bid[key]
+                else:
+                    effective_bid.pop(key, None)
+            merged["bid"] = effective_bid
         if not merged.get("base_url") and self.default_base_url:
             merged["base_url"] = self.default_base_url
         super().__init__(merged, config, secrets, client)
@@ -125,7 +214,27 @@ class HtmlMarketSource(Source):
         #: Cache successful detail HTML across poll cycles to avoid hammering
         #: the same 25 detail pages every two minutes.
         self._detail_html_cache: dict[str, tuple[float, str]] = {}
+        #: set only when verify_session() saw the site's own logged-in markers
+        self._session_proven = False
+        #: set by check_site() only right after the browser itself proved the login
+        self.allow_differential_proof = False
+        #: machine-readable result of the last verify_session() (never holds values)
+        self.last_verify_report: dict[str, object] = {}
         legacy = secrets.model_dump() if hasattr(secrets, "model_dump") else {}
+        try:
+            from ..per_user import current_chat_id
+
+            chat_id = current_chat_id.get()
+        except Exception:  # noqa: BLE001 - CLI and isolated adapter use
+            chat_id = None
+        # Keep the owner scope on the source instance: close() may happen after
+        # the contextvar used to construct this object has been reset.
+        self._credential_chat_id = str(chat_id) if chat_id is not None else None
+        # A one-time route candidate may only be replayed by the account that
+        # learned it. Store an irreversible scoped tag, never the Telegram ID.
+        self._playbook_owner_id = (
+            hashlib.sha256(str(chat_id).encode("utf-8")).hexdigest()[:24] if chat_id is not None else "cli"
+        )
         self.credentials: SiteCredentials = site_credentials(
             self.name,
             legacy=legacy,
@@ -249,6 +358,36 @@ class HtmlMarketSource(Source):
             raise SourceError(f"GET {safe_requested} -> HTTP {response.status_code}")
         return response.text
 
+    def _login_route_gate(self) -> tuple[bool, str]:
+        """The shared route must be approved before a per-user credential is tested."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        try:
+            from ..user_sites import site_login_path_ready
+
+            if not site_login_path_ready(self.name):
+                return False, (
+                    f"مسیر ورود «{self.name}» فعلاً تأییدشده یا فعال نیست؛ "
+                    "این سایت تا پایان تحلیل و آزمون مجدد متوقف می‌ماند."
+                )
+        except Exception:  # noqa: BLE001 - inability to verify the route must fail closed
+            return False, f"وضعیت مسیر ورود «{self.name}» قابل تأیید نیست؛ عملیات ورود متوقف شد."
+        return True, ""
+
+    def _verified_login_gate(self) -> tuple[bool, str]:
+        """Live reads/bids require both a site-proven route and this user's tested session."""
+        auth = self.settings.get("auth") or {}
+        if auth.get("mode") == "none":
+            return True, ""
+        credentials = getattr(self, "credentials", None)
+        if credentials is None or not credentials.verified_ready:
+            return False, (
+                f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
+                "از /market همین سایت را متصل و آزمایش کن."
+            )
+        return self._login_route_gate()
+
     def credentials_present(self) -> bool:
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
@@ -302,6 +441,56 @@ class HtmlMarketSource(Source):
             )
         return ok
 
+    async def _anonymous_rejected(self, path: str) -> tuple[bool, dict[str, object]]:
+        """Would the same page turn a visitor *without* our cookie away (login redirect / 401 / 403)?"""
+        try:
+            # Public headers only: self.headers() also carries the user's credential
+            # headers, which would defeat the comparison and leak the session.
+            public_headers = {
+                "User-Agent": self.config.runtime.user_agent,
+                "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.5",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            }
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=public_headers,
+                timeout=self.config.runtime.request_timeout_seconds,
+                follow_redirects=True,
+            ) as anonymous:
+                response = await anonymous.get(path)
+        except Exception as exc:  # noqa: BLE001
+            return False, {
+                "anonymous_probe_error": type(exc).__name__,
+                "anonymous_probe_timeout": isinstance(exc, (httpx.TimeoutException, TimeoutError)),
+            }
+        final_path = urlsplit(str(response.url)).path.casefold()
+        rejected = response.status_code in (401, 403) or bool(
+            re.search(r"/(?:login|signin|sign-in)(?:/|$)", final_path)
+        )
+        return rejected, {
+            "anonymous_status": response.status_code,
+            "anonymous_final_path": final_path,
+        }
+
+    def _invalidate_expired_session(self) -> None:
+        """Invalidate only this account's verification after explicit login rejection."""
+        self._session_proven = False
+        chat_id = getattr(self, "_credential_chat_id", None)
+        try:
+            from ..credentials import invalidate_credentials_verification, site_credentials
+            from ..settings_store import get_store
+
+            store = get_store()
+            invalidate_credentials_verification(store, self.name, chat_id=chat_id)
+            self.credentials = site_credentials(
+                self.name,
+                store,
+                chat_id=chat_id,
+                method_default=str((self.settings.get("auth") or {}).get("mode") or "cookie"),
+            )
+        except Exception as exc:  # noqa: BLE001 - never mask the authentication result
+            log.debug("%s: could not invalidate expired session mark (%s)", self.name, type(exc).__name__)
+
     async def verify_session(self) -> tuple[bool, str]:
         """Check the stored account by opening a page only a logged-in user sees.
 
@@ -309,15 +498,26 @@ class HtmlMarketSource(Source):
         ``auth.check_path`` and look for the site's own markers. When the page is
         inconclusive we say so instead of blocking the user.
         """
+        self._session_proven = False
         auth = self.settings.get("auth") or {}
         if auth.get("mode") == "none":
+            _record_verify(self, True, "auth_not_required")
             return True, "این سایت ورود لازم ندارد."
         if not self.credentials.ready:
-            return False, "کوکی/نام کاربری ثبت نشده است — «/market» را بزن."
+            _record_verify(self, False, "no_stored_session")
+            return False, f"نشست «{self.name}» ثبت نشده است — /market را برای همین سایت بزن."
+        # This is the operation that proves a new user's credentials. It must
+        # require the shared site route, but cannot require verified_ready yet:
+        # that flag is written only after this check returns success.
+        route_ok, route_message = self._login_route_gate()
+        if not route_ok:
+            _record_verify(self, False, "login_route_gate_blocked", gate_message=route_message[:200])
+            return False, route_message
 
         if auth.get("mode") == "credentials":
             ok, detail = await self.login()
             if not ok:
+                _record_verify(self, False, "credentials_login_failed")
                 return False, detail or "لاگین با نام کاربری/رمز ناموفق بود (کپچا یا رمز اشتباه)."
 
         html = ""
@@ -326,15 +526,23 @@ class HtmlMarketSource(Source):
         if candidates[0] != "/":
             candidates.append("/")  # a guessed dashboard path must not be fatal
         client = await self.client()
+        sent_cookie_names = _cookie_names(client)
+        attempts: list[str] = []
+        last_status = 0
+        last_final_path = ""
+        checked_path = candidates[0]
         for path in dict.fromkeys(candidates):
             try:
                 response = await client.get(path)
             except Exception as exc:
                 errors.append(f"{path}: {type(exc).__name__}")
+                attempts.append(f"{path} -> {type(exc).__name__}")
                 continue
 
             final_path = urlsplit(str(response.url)).path.casefold()
-            log.info(
+            last_status, last_final_path, checked_path = response.status_code, final_path, str(path)
+            attempts.append(f"{path} -> {response.status_code} {final_path}")
+            log.debug(
                 "[AUTH][VERIFY-RESPONSE] source=%s requested_path=%s status=%s final_path=%s html_chars=%s",
                 self.name,
                 urlsplit(str(path)).path,
@@ -345,9 +553,21 @@ class HtmlMarketSource(Source):
             if response.status_code in (401, 403) or re.search(
                 r"/(?:login|signin|sign-in)(?:/|$)", final_path
             ):
+                self._invalidate_expired_session()
+                _record_verify(
+                    self,
+                    False,
+                    "redirected_to_login_or_denied",
+                    check_path=str(path),
+                    status=response.status_code,
+                    final_path=final_path,
+                    redirect_hops=len(response.history),
+                    cookie_names_sent=sent_cookie_names,
+                )
                 return (
                     False,
-                    "سایت به صفحه‌ی ورود هدایت کرد یا دسترسی را رد کرد؛ کوکی پارس‌کدرز را در «/market» به‌روز کن.",
+                    f"سایت «{self.name}» به صفحهٔ ورود هدایت کرد یا دسترسی را رد کرد؛ "
+                    "نشست همین سایت را از /market دوباره متصل کن.",
                 )
             if response.status_code >= 400:
                 errors.append(f"{path}: HTTP {response.status_code}")
@@ -355,25 +575,94 @@ class HtmlMarketSource(Source):
             html = response.text
             break
         if not html:
+            _record_verify(
+                self,
+                False,
+                "check_page_unreachable",
+                attempts=attempts[:3],
+                cookie_names_sent=sent_cookie_names,
+            )
             return False, "صفحه‌ی بررسی باز نشد: " + "؛ ".join(errors[:2])
 
-        lowered = (html or "").casefold()
+        marker_soup = BeautifulSoup(html or "", "lxml")
+        for element in marker_soup(["script", "style", "noscript", "template"]):
+            element.decompose()
+        hidden_selectors = (
+            "[hidden]",
+            '[aria-hidden="true"]',
+            '[style*="display:none"]',
+            '[style*="display: none"]',
+            '[style*="visibility:hidden"]',
+            '[style*="visibility: hidden"]',
+        )
+        for element in marker_soup.select(", ".join(hidden_selectors)):
+            element.decompose()
+        lowered = " ".join(marker_soup.get_text(" ", strip=True).casefold().split())
         logged_in = [str(m).casefold() for m in (auth.get("logged_in_markers") or []) if m]
         login_only = [str(m).casefold() for m in (auth.get("login_markers") or []) if m]
         has_logged_in_marker = bool(logged_in and any(marker in lowered for marker in logged_in))
         has_login_marker = bool(login_only and any(marker in lowered for marker in login_only))
 
-        if has_logged_in_marker:
-            return True, "وارد حساب کاربری شدیم ✅"
+        # A login-page marker takes precedence when a response contains both
+        # (for example, a public page with cached or hidden account-menu markup).
+        evidence: dict[str, object] = {
+            "check_path": checked_path,
+            "status": last_status,
+            "final_path": last_final_path,
+            "html_chars": len(html),
+            "visible_text_chars": len(lowered),
+            "logged_in_markers_configured": len(logged_in),
+            "login_markers_configured": len(login_only),
+            "next_js_shell": "__next_data__" in html.casefold() or 'id="__next"' in html.casefold(),
+            "cookie_names_sent": sent_cookie_names,
+        }
         if has_login_marker:
+            self._invalidate_expired_session()
+            _record_verify(self, False, "login_page_marker_present", **evidence)
             return False, "سایت صفحه‌ی ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن."
+        if has_logged_in_marker:
+            # Only an explicit logged-in marker proves the session, so only then may
+            # rotated cookies be written back (see _persist_refreshed_session).
+            self._session_proven = True
+            _record_verify(self, True, "logged_in_marker_present", **evidence)
+            return True, "وارد حساب کاربری شدیم ✅"
         if _looks_like_login_page(html, auth):
+            self._invalidate_expired_session()
+            _record_verify(self, False, "login_form_detected", **evidence)
             return False, "سایت فرم ورود نشان داد؛ کوکی/رمز معتبر نیست — «/market» را بزن."
+        previously_verified = bool(getattr(getattr(self, "credentials", None), "verified", False))
+        differential_proof_allowed = bool(
+            getattr(self, "allow_differential_proof", False) or previously_verified
+        )
+        if differential_proof_allowed and last_status < 400:
+            # A fresh browser login or previously verified cookie may use the
+            # comparison for SPA shells without server-rendered account markers.
+            # The anonymous request must be explicitly denied or redirected to login.
+            rejected, probe = await self._anonymous_rejected(checked_path)
+            evidence.update(probe)
+            if rejected:
+                self._session_proven = True
+                _record_verify(self, True, "accepted_by_anonymous_comparison", **evidence)
+                return True, "نشست پذیرفته شد: صفحه با کوکی باز می‌شود ولی بدون آن به صفحهٔ ورود می‌رود ✅"
+            if previously_verified and probe.get("anonymous_probe_timeout"):
+                # A stored, previously verified cookie is not expired merely because
+                # this cycle's anonymous comparison hit a transport error. A new
+                # browser login still needs affirmative proof before it can be trusted.
+                evidence["anonymous_comparison"] = "unavailable"
+                _record_verify(self, False, "anonymous_probe_unavailable", **evidence)
+                return (
+                    False,
+                    "بررسی موقت نشست به‌دلیل خطای ارتباطی در درخواست ناشناس کامل نشد؛ "
+                    "این خطا به‌تنهایی انقضای کوکی را ثابت نمی‌کند و در چرخهٔ بعد دوباره بررسی می‌شود.",
+                )
+            evidence["anonymous_comparison"] = "inconclusive"
         if auth.get("require_auth_markers"):
+            _record_verify(self, False, "no_logged_in_marker_found", **evidence)
             return (
                 False,
                 "صفحه باز شد، اما نشانه‌ی مشخص ورود به حساب پیدا نشد؛ برای جلوگیری از ارسال اشتباه، کوکی را در «/market» دوباره ثبت و سپس «/test» را اجرا کن.",
             )
+        _record_verify(self, True, "inconclusive_accepted", **evidence)
         return True, "صفحه باز شد و نشانه‌ی «ورود لازم است» نداشت (وضعیت قطعی نیست)."
 
     # -------------------------------------------------------------- health
@@ -399,6 +688,9 @@ class HtmlMarketSource(Source):
 
     def discovery_mode(self) -> str:
         mode = str(self.discovery_settings().get("mode") or "auto").strip().lower()
+        if mode == "selectors_first":
+            # verified CSS selectors first (fast, exact budget, no AI key); AI only if they find nothing
+            return "selectors" if getattr(self, "_selectors_pass", False) else "auto"
         return mode if mode in {"ai", "selectors", "auto", "off"} else "auto"
 
     def _discovery_providers(self) -> list[Any]:
@@ -439,6 +731,53 @@ class HtmlMarketSource(Source):
             return False
         return True
 
+    def _route_store(self):
+        from pathlib import Path
+
+        from ..sitepath.route_profile import RouteProfileStore
+
+        return RouteProfileStore(Path(getattr(self.config, "data_dir", "data")) / "sitepaths")
+
+    def _remember_route(self, result: Any, known: Any) -> None:
+        """Keep where the projects live and how their budget is printed, for every later run."""
+        try:
+            if not result.list_url:
+                return
+            from ..sitepath.route_profile import RouteProfile, sanitize_list_url
+
+            path, personal = sanitize_list_url(result.list_url)
+            same = known is not None and (
+                known.list_path,
+                known.budget_where,
+                known.currency,
+            ) == (path, result.budget_where, result.currency)
+            if same:
+                return
+            saved = self._route_store().save_candidate(
+                RouteProfile(
+                    site=self.name,
+                    list_path=path,
+                    budget_where=result.budget_where or "detail",
+                    currency=result.currency,
+                    currency_assumed=result.currency_assumed,
+                    personal_params=personal,
+                    owner_id=str(self._playbook_owner_id or ""),
+                )
+            )
+            log.info(
+                "[ROUTE] source=%s learned list_path=%s budget_where=%s currency=%s assumed=%s "
+                "dropped_personal_params=%s saved=%s",
+                self.name,
+                path,
+                result.budget_where,
+                result.currency,
+                result.currency_assumed,
+                personal,
+                saved,
+            )
+        except Exception:  # noqa: BLE001 - remembering a route must never break a scan
+            log.warning("[ROUTE] source=%s could not save the learned route", self.name, exc_info=True)
+
     async def _discover_with_ai(self) -> list[Project]:
         """Let the model read the site (inside this account) and bring back projects."""
         providers = self._discovery_providers()
@@ -469,6 +808,18 @@ class HtmlMarketSource(Source):
             if budget:
                 client.tokens_per_minute = budget
             self._llm_clients.append(client)
+            seeds = [str(p) for p in (cfg.get("seed_paths") or ["/"])]
+            known_route = self._route_store().usable(self.name, self._playbook_owner_id)
+            if known_route is not None:
+                seeds = [known_route.list_path, *[p for p in seeds if p != known_route.list_path]]
+                log.info(
+                    "[ROUTE] source=%s start_from=%s verified=%s budget_where=%s currency=%s",
+                    self.name,
+                    known_route.list_path,
+                    known_route.verified,
+                    known_route.budget_where,
+                    known_route.currency,
+                )
             agent = DiscoveryAgent(
                 source_name=self.name,
                 base_url=self.base_url,
@@ -476,7 +827,7 @@ class HtmlMarketSource(Source):
                 llm=client,
                 profile=self.config.profile,
                 brief=str(cfg.get("brief") or ""),
-                seed_paths=[str(p) for p in (cfg.get("seed_paths") or ["/"])],
+                seed_paths=seeds,
                 max_steps=int(cfg.get("max_steps") or MAX_STEPS),
                 max_detail_pages=int(cfg.get("max_detail_pages") or MAX_DETAIL_PAGES),
                 max_projects=int(cfg.get("max_projects") or MAX_PROJECTS),
@@ -517,6 +868,7 @@ class HtmlMarketSource(Source):
                 )
             if result.projects:
                 self.last_discovery_error = ""
+                self._remember_route(result, known_route)
                 return result.projects
             log.warning(
                 "[DISCOVERY][EMPTY] source=%s provider=%s visited=%r notes=%r "
@@ -540,10 +892,38 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        if str(
+            self.discovery_settings().get("mode") or ""
+        ).strip().lower() == "selectors_first" and not getattr(self, "_selectors_pass", False):
+            self._selectors_pass = True
+            try:
+                found = await self.fetch_projects()
+            except Exception as exc:  # noqa: BLE001 - fall back to AI below
+                log.info("[FETCH][SELECTORS-FIRST] source=%s failed: %s", self.name, exc)
+                found = []
+            finally:
+                self._selectors_pass = False
+            if found:
+                log.info(
+                    "[FETCH][SELECTORS-FIRST] source=%s projects=%s (AI not needed)", self.name, len(found)
+                )
+                return found
+            log.info("[FETCH][SELECTORS-FIRST] source=%s found nothing; trying AI discovery", self.name)
+        return await self._fetch_projects_impl()
+
+    async def _fetch_projects_impl(self) -> list[Project]:
+        # A marketplace under global login-path repair is fully paused in LIVE mode:
+        # do not keep polling it or feed stale projects to the bidder.
+        if bool(getattr(getattr(self.config, "runtime", None), "live", False)):
+            gate_ok, gate_message = self._verified_login_gate()
+            if not gate_ok:
+                self.last_discovery_error = gate_message
+                log.info("[FETCH][SITE-PAUSED] source=%s reason=%r", self.name, gate_message)
+                return []
         mode = self.discovery_mode()
         ai_enabled = self.ai_discovery_enabled()
         cfg = self.discovery_settings()
-        log.info(
+        log.debug(
             "[FETCH][START] source=%s base_url=%s mode=%s ai_enabled=%s log_extraction_details=%s",
             self.name,
             self.base_url,
@@ -576,7 +956,7 @@ class HtmlMarketSource(Source):
                     )
                 self.last_discovery_error = str(exc)
         else:
-            log.info(
+            log.debug(
                 "[FETCH][AI-BYPASSED] source=%s mode=%s reason=see_DISCOVERY_DISABLED",
                 self.name,
                 mode,
@@ -740,7 +1120,9 @@ class HtmlMarketSource(Source):
         if state is True:
             log.info("[BID] %s:%s — قبلاً پیشنهاد داده‌ایم ✓", self.name, project.external_id)
         else:
-            log.debug("[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome)
+            log.debug(
+                "[BID][STATUS-CHECK] source=%s id=%s outcome=%s", self.name, project.external_id, outcome
+            )
         return state
 
     # --------------------------------------------------------- detail pages
@@ -813,6 +1195,18 @@ class HtmlMarketSource(Source):
                 detail[:180],
             )
             return None
+        if (self._detail_settings() or {}).get("render_on_missing_budget"):
+            from .rendered_fetch import html_has_amount, render_public_html
+
+            if not html_has_amount(html):
+                rendered = await render_public_html(urljoin(self.base_url + "/", path.lstrip("/")))
+                if rendered and html_has_amount(rendered):
+                    log.info(
+                        "[DETAIL][RENDERED] source=%s id=%s amount found only after JavaScript",
+                        self.name,
+                        project.external_id,
+                    )
+                    html = rendered
         if cache_seconds:
             self._detail_html_cache[cache_key] = (time.monotonic(), html)
         return html
@@ -854,10 +1248,36 @@ class HtmlMarketSource(Source):
 
     async def enrich_project(self, project: Project) -> Project:
         """On-demand detail fetch for one project that passed the filters."""
+        detail_cfg = self._detail_settings()
         if self.detail_mode() == "off":
-            return project
-        self._prune_detail_cache()
-        return await self._enrich_one(project, self._detail_settings())
+            enriched = project
+        else:
+            self._prune_detail_cache()
+            enriched = await self._enrich_one(project, detail_cfg)
+
+        if detail_cfg.get("require_project_scope_for_details"):
+            raw = dict(enriched.raw or {})
+            if not raw.get("detail_scope_found"):
+                # Missing/unavailable detail HTML is also an unverified scope:
+                # discard AI page-wide fields rather than letting them reach the
+                # final filter or proposal generator as if they were project data.
+                raw["detail_scope_required"] = True
+                raw["detail_scope_found"] = False
+                update = {
+                    "description": "",
+                    "skills": [],
+                    "category": None,
+                    "employer": None,
+                    "employer_deadline": "",
+                    "raw": raw,
+                }
+                # A budget parsed from this exact project's listing card is
+                # independently scoped evidence; failed detail extraction must
+                # not erase it along with untrusted page-wide AI fields.
+                if (enriched.raw or {}).get("budget_origin") != "listing_card":
+                    update["budget"] = None
+                return enriched.model_copy(update=update)
+        return enriched
 
     async def _attach_details(self, projects: list[Project], concurrency: int) -> list[Project]:
         """Eager mode: detail page for every card (legacy; prefer on_demand)."""
@@ -935,7 +1355,128 @@ class HtmlMarketSource(Source):
             return None
         return form, payload, str(cta_page.url)
 
+    def _playbook_mode(self) -> str:
+        mode = str((self.settings.get("bid") or {}).get("playbook", "auto")).strip().lower()
+        return "off" if mode in {"off", "false", "no", "0"} else "auto"
+
+    def _playbook_llm(self) -> Any | None:
+        """Create a chain on this user's configured providers; never share API keys."""
+        providers = self._discovery_providers()
+        if not providers:
+            return None
+        clients: list[tuple[str, Any]] = []
+        for provider in providers:
+            try:
+                client = build_client(provider, self.config.llm)
+            except Exception as exc:  # noqa: BLE001 - try the next configured provider
+                log.warning(
+                    "[PLAYBOOK][LLM-INIT] source=%s provider=%s error_type=%s",
+                    self.name,
+                    provider.id,
+                    type(exc).__name__,
+                )
+                continue
+            self._llm_clients.append(client)
+            clients.append((provider.id, client))
+        if not clients:
+            return None
+        return clients[0][1] if len(clients) == 1 else _PlaybookLLMChain(clients)
+
     async def submit_bid(
+        self,
+        project: Project,
+        proposal: Proposal,
+        amount: int,
+        delivery_days: int | None,
+    ) -> SubmissionResult:
+        """Built-in flow, the shared AI-learned site path, and self-healing between them."""
+        bid_cfg = self.settings.get("bid") or {}
+        if getattr(type(self), "_bidpilot_custom_marketplace", False):
+            trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
+            # Existing source objects may outlive an admin approval callback;
+            # refresh only server-owned critical fields from the class defaults.
+            bid_cfg = dict(bid_cfg)
+            for key in (
+                "enabled",
+                "disabled_reason",
+                "browser_submit",
+                "form_selectors",
+                "fields",
+                "success_text_contains",
+            ):
+                if key in trusted_bid:
+                    bid_cfg[key] = trusted_bid[key]
+                else:
+                    bid_cfg.pop(key, None)
+            self.settings["bid"] = bid_cfg
+            if trusted_bid.get("enabled") is not True:
+                reason = str(trusted_bid.get("disabled_reason") or "").strip()
+                detail = f" جزئیات بررسی: {reason}" if reason else ""
+                return self.fail(
+                    "ارسال پیشنهاد برای این سایت با مجوز مدیر فعال نشده است؛ سایت فقط برای مشاهده فعال است."
+                    + detail
+                )
+        if bid_cfg.get("enabled") is False:
+            reason = str(bid_cfg.get("disabled_reason") or "").strip()
+            detail = f" جزئیات بررسی: {reason}" if reason else ""
+            return self.fail(
+                "ارسال پیشنهاد برای این سایت غیرفعال است؛ فرم و نتیجهٔ ارسال هنوز به‌صورت امن "
+                "اعتبارسنجی نشده‌اند. این سایت فعلاً فقط برای مشاهدهٔ پروژه‌ها فعال است." + detail
+            )
+        # The admin kill switch takes precedence; when bidding is otherwise allowed,
+        # require this exact user's tested session and the shared route before any fallback.
+        gate_ok, gate_message = self._verified_login_gate()
+        if not gate_ok:
+            return self.fail(gate_message)
+        if self._playbook_mode() == "off":
+            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+        from ..sitepath import get_manager
+
+        detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
+        page_url = urljoin(
+            self.base_url, detail_path.format(external_id=project.external_id, url=project.url)
+        )
+        try:
+            if not self.credentials_present():
+                await self.login()
+            if not self.credentials_present():
+                raise RuntimeError("no credentials")
+            cookies = (await self.client()).cookies
+        except Exception:  # noqa: BLE001 - builtin flow will report the real problem
+            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+        common = {
+            "page_url": page_url,
+            "base_url": self.base_url,
+            "cookies": cookies,
+            "user_agent": self.config.runtime.user_agent,
+            "bid_cfg": {**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
+            "auth_cfg": self.settings.get("auth") or {},
+        }
+        outcome = await get_manager(getattr(self.config, "data_dir", "data")).submit(
+            site=self.name,
+            owner_id=self._playbook_owner_id,
+            legacy=lambda: self._submit_bid_builtin(project, proposal, amount, delivery_days),
+            llm_factory=self._playbook_llm,
+            run_kwargs={
+                **common,
+                "amount": amount,
+                "days": delivery_days,
+                "description": proposal.text,
+                "valid_days": bid_cfg.get("valid_days"),
+                "source_name": self.name,
+                "project_id": str(project.external_id),
+            },
+            learn_kwargs=common,
+        )
+        if outcome.status is SubmissionStatus.SUBMITTED:
+            try:
+                if self._route_store().mark_verified(self.name, owner_id=self._playbook_owner_id):
+                    log.info("[ROUTE] source=%s verified by a confirmed proposal", self.name)
+            except Exception:  # noqa: BLE001
+                log.warning("[ROUTE] source=%s could not mark the route verified", self.name, exc_info=True)
+        return outcome
+
+    async def _submit_bid_builtin(
         self,
         project: Project,
         proposal: Proposal,
@@ -964,7 +1505,7 @@ class HtmlMarketSource(Source):
 
         # Keep the target URL query-free in logs; the HTML size and final path
         # are enough to diagnose an empty/changed form or a login/challenge page.
-        log.info(
+        log.debug(
             "[BID][PAGE-RESPONSE] source=%s id=%s status=%s final_url=%s html_chars=%s content_type=%r",
             self.name,
             project.external_id,
@@ -1010,8 +1551,8 @@ class HtmlMarketSource(Source):
                 )
                 return self.fail(
                     "لینک «ارسال پیشنهاد» در صفحه به مسیر ورود هدایت می‌شود؛ "
-                    "نشست فعلی به‌عنوان واردشده تأیید نشد. کوکی پارس‌کدرز را در «/market» "
-                    "دوباره ثبت کن و با «/test» بررسی کن."
+                    f"نشست فعلی «{self.name}» به‌عنوان واردشده تأیید نشد. "
+                    "فقط نشست همین سایت را از /market دوباره متصل کن و با /test بررسی کن."
                 )
             snippet = parser.javascript_requirement_snippet(page.text)
             if snippet:
@@ -1093,7 +1634,10 @@ class HtmlMarketSource(Source):
                             proposal_text=proposal.text,
                             amount=amount,
                             delivery_days=delivery_days,
-                            bid_cfg=bid_cfg,
+                            bid_cfg={
+                                **bid_cfg,
+                                "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on()),
+                            },
                             auth_cfg=self.settings.get("auth") or {},
                         )
                     message = (
@@ -1226,7 +1770,11 @@ class HtmlMarketSource(Source):
                 message=message,
                 http_status=response.status_code,
                 subscription_required=True,
-                payload_debug={"action": action, "fields": sorted(payload)},
+                payload_debug={
+                    "action": action,
+                    "fields": sorted(payload),
+                    "limit": "daily" if daily else "subscription",
+                },
             )
 
         _ok_preview, _ = parser.detect_success(response.status_code, response.text, bid_cfg)
@@ -1340,7 +1888,51 @@ class HtmlMarketSource(Source):
             except Exception:  # pragma: no cover - closing must never raise
                 pass
         self._llm_clients.clear()
+        self._persist_refreshed_session()
         await super().aclose()
+
+    def _persist_refreshed_session(self) -> None:
+        """Write session cookies the site rotated during this run back to the user's vault.
+
+        Runs only after the session was proven by the site's own logged-in markers,
+        for the user's own verified cookie session, and never raises.
+        """
+        if not getattr(self, "_session_proven", False) or self._client is None:
+            return
+        if getattr(self.credentials, "method", "") != "cookie":
+            return
+        try:
+            from ..credentials import merge_refreshed_session_cookies, site_credentials
+            from ..settings_store import get_store
+
+            chat_id = getattr(self, "_credential_chat_id", None)
+            store = get_store()
+            # /market marks the account verified after verify_session returns. Re-read
+            # the vault here instead of trusting this source's stale dataclass copy.
+            current = site_credentials(
+                self.name,
+                store,
+                chat_id=chat_id,
+                method_default=str((self.settings.get("auth") or {}).get("mode") or "cookie"),
+            )
+            if current.method != "cookie" or not current.verified:
+                return
+            host = (urlsplit(self.base_url).hostname or "").casefold()
+            if not host:
+                return
+            refreshed: dict[str, str] = {}
+            for cookie in list(self._client.cookies.jar):
+                domain = str(getattr(cookie, "domain", "") or "").casefold().lstrip(".")
+                if not domain or not (host == domain or host.endswith("." + domain)):
+                    continue  # never take another domain's cookie into this account
+                if getattr(cookie, "value", None):
+                    refreshed[str(cookie.name)] = str(cookie.value)
+            if not refreshed:
+                return
+            if merge_refreshed_session_cookies(store, self.name, refreshed, chat_id=chat_id):
+                log.info("%s: refreshed session cookie saved (encrypted)", self.name)
+        except Exception as exc:  # noqa: BLE001 - closing the client must never raise
+            log.debug("%s: session refresh not saved (%s)", self.name, type(exc).__name__)
 
 
 def _hidden_inputs(html: str) -> dict[str, str]:

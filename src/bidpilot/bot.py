@@ -26,11 +26,14 @@ import json
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from html import escape
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+from . import llm_help
 from .automation import Automation
 from .llm_providers import LLMProvider, get_preset, verify_provider
 from .notifications.telegram import split_message
@@ -41,29 +44,26 @@ from .onboarding import (
     all_questions,
     apply_answer,
     bid_percent,
-    llm_questions,
+    invalidate_preview_proof,
     mark_preview_ok,
     mark_setup_complete,
-    marketplace_questions,
     missing_steps,
     mode_questions,
     parse_answer,
     preview_is_fresh,
     pricing_questions,
-    profile_questions,
     readiness,
     save_chat_id,
     site_label,
     sites_overview,
     status_text,
     style_questions,
-    switch_site,
     tone_summary,
     user_llm_questions,
     user_pricing_questions,
 )
 from .per_user import (
-    build_user_llm_provider,
+    get_user,
     get_user_llm_api_key,
     get_user_llm_model,
     get_user_llm_provider_id,
@@ -71,14 +71,20 @@ from .per_user import (
     is_marketplace_onboarding_done,
     is_onboarding_blocked,
     is_profile_onboarding_done,
-    is_user_llm_verified,
     onboarding_progress,
     set_user,
     set_user_llm_verified,
-    update_user,
 )
 from .settings_store import SettingsStore, get_store
 from .sitecheck import check_site
+
+# Admin helpers alias - bot.py historically used esc/hr as short names
+esc = escape
+
+
+def hr() -> str:
+    return "───────────────"
+
 
 log = logging.getLogger(__name__)
 
@@ -187,6 +193,40 @@ class TelegramAPI:
                 else:
                     raise
 
+    async def send_sticker(
+        self,
+        chat_id: str | int,
+        sticker: bytes,
+        *,
+        filename: str = "hourglass.webp",
+    ) -> None:
+        """Upload a static WebP sticker to Telegram without storing it on disk."""
+        if not sticker or not sticker.startswith(b"RIFF") or b"WEBP" not in sticker[:16]:
+            raise BotAPIError("فایل استیکر WebP معتبر نیست.")
+        client = await self._get_client()
+        url = f"{self.base_url}/bot{self.token}/sendSticker"
+        try:
+            response = await client.post(
+                url,
+                data={"chat_id": str(chat_id)},
+                files={"sticker": (filename, sticker, "image/webp")},
+            )
+        except httpx.HTTPError as exc:  # pragma: no cover - network
+            raise BotAPIError(self._scrub(f"ارسال استیکر ناموفق بود: {exc}")) from exc
+        try:
+            payload = response.json()
+        except ValueError as exc:  # pragma: no cover
+            raise BotAPIError(f"پاسخ نامعتبر تلگرام (HTTP {response.status_code})") from exc
+        if response.status_code >= 400 or not payload.get("ok", False):
+            raise BotAPIError(str(payload.get("description") or f"HTTP {response.status_code}"))
+
+    async def delete_message(self, chat_id: str | int, message_id: int | str) -> None:
+        """Best effort: remove a message (used to wipe passwords/codes the user typed)."""
+        try:
+            await self.call("deleteMessage", chat_id=str(chat_id), message_id=message_id)
+        except BotAPIError as exc:  # pragma: no cover - already deleted / too old
+            log.debug("deleteMessage failed: %s", exc)
+
     async def get_file(self, file_id: str) -> dict[str, Any]:
         return await self.call("getFile", file_id=file_id) or {}
 
@@ -209,6 +249,40 @@ class TelegramAPI:
             await self.call("answerCallbackQuery", callback_query_id=callback_id, text=text[:190])
         except BotAPIError as exc:  # pragma: no cover
             log.debug("answerCallbackQuery failed: %s", exc)
+
+    async def send_document(
+        self,
+        chat_id: str | int,
+        file_path: str | Path,
+        *,
+        caption: str = "",
+        filename: str | None = None,
+    ) -> None:
+        """Send a file as document (for log download)."""
+        from pathlib import Path as _P
+
+        fp = _P(file_path)
+        if not fp.exists():
+            raise BotAPIError(f"فایل یافت نشد: {file_path}")
+        client = await self._get_client()
+        url = f"{self.base_url}/bot{self.token}/sendDocument"
+        # Use httpx multipart upload
+        try:
+            with fp.open("rb") as f:
+                files = {"document": (filename or fp.name, f, "application/octet-stream")}
+                data = {"chat_id": str(chat_id)}
+                if caption:
+                    data["caption"] = caption[:1024]
+                # httpx requires separate call for multipart
+                resp = await client.post(url, data=data, files=files)
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    raise BotAPIError(f"پاسخ نامعتبر تلگرام (HTTP {resp.status_code})") from exc
+                if resp.status_code >= 400 or not payload.get("ok", False):
+                    raise BotAPIError(str(payload.get("description") or f"HTTP {resp.status_code}"))
+        except httpx.HTTPError as exc:
+            raise BotAPIError(self._scrub(f"ارسال فایل ناموفق بود: {exc}")) from exc
 
     async def set_commands(self) -> None:
         commands = [
@@ -272,6 +346,15 @@ HELP_TEXT = """<b>BidPilot — راهنمای حرفه‌ای</b>  <i>✦ دست
 هیچ .env لازم نیست؛ همه امن در data/settings.json ذخیره می‌شود."""
 
 
+def get_plan_title(plan_id: str | None) -> str:
+    try:
+        from .subscriptions.plans import get_plan
+
+        return get_plan(plan_id or "free").title
+    except Exception:  # noqa: BLE001
+        return str(plan_id or "")
+
+
 class BotService:
     """Command/flow engine. Transport is injected, which makes it testable."""
 
@@ -288,6 +371,10 @@ class BotService:
         self.api = api
         self.config_path = config_path
         self._flows: dict[str, Flow] = {}
+        #: chats in the middle of an AI-guided site login (see sitepath.login_wizard)
+        self._login_wizards: dict[str, Any] = {}
+        #: chats that have asked to submit a custom marketplace URL.
+        self._site_add_waiting: set[str] = set()
         #: the last transport error, surfaced by /status so a silent outage is visible
         self._last_send_error: str = ""
         self._log = log_fn or (lambda message: log.info("%s", message))
@@ -295,6 +382,23 @@ class BotService:
         self.automation = automation or Automation(
             store=store, config_path=config_path, notify=self.notify_owner
         )
+        #: the first runner is ``self.automation``; each further user gets their own
+        self._runners: dict[str, Automation] = {}
+        self._default_runner_owner: str | None = None
+        self._refresh_payment_flags()
+        # Cleanup old temp uploads on startup (resume PDFs are ephemeral)
+        try:
+            self._cleanup_old_uploads(max_age_hours=1)
+        except Exception:
+            pass
+        # Setup professional file logging (admin toggle)
+        try:
+            from .logging_utils import setup_file_logging
+
+            setup_file_logging(self.store)
+            self._log_event("INFO", "system", "BotService initialized", chat_id="system")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------- transport
     async def send(self, chat_id: str | int, text: str, reply_markup: dict | None = None) -> bool:
@@ -316,8 +420,11 @@ class BotService:
             log.warning("Telegram send failed for %s: %s", chat_id, exc)
             return False
 
-    async def notify_owner(self, text: str) -> None:
-        """Used by the scheduler/CLI to push a message to the configured chats."""
+    async def notify_owner(self, text: str, chat_id: str | int | None = None) -> None:
+        """Push a scheduler/CLI message: to ``chat_id`` alone when known, else to the configured chats."""
+        if chat_id is not None:
+            await self.send(str(chat_id), text)
+            return
         for chat_id in self.store.get_list("telegram.chat_ids"):
             try:
                 await self.send(str(chat_id), text)
@@ -351,10 +458,60 @@ class BotService:
                 continue
             for update in updates:
                 offset = int(update.get("update_id", 0)) + 1
-                try:
-                    await self.handle_update(update)
-                except Exception:  # pragma: no cover - never kill the bot
-                    log.exception("Failed to handle update")
+                self._dispatch_update(update)
+
+    # ------------------------------------------------------------ concurrency
+    #: updates handled at the same time across ALL users (protects memory/CPU)
+    MAX_CONCURRENT_UPDATES = 64
+    #: commands/taps that must answer immediately even while this chat's earlier work is still running
+    _IMMEDIATE_COMMANDS = frozenset({"/start", "/cancel", "/stop", "/status", "/help", "/menu"})
+
+    def _update_chat_key(self, update: dict[str, Any]) -> str:
+        callback = update.get("callback_query") or {}
+        message = update.get("message") or update.get("edited_message") or callback.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        if chat_id is None:
+            chat_id = (callback.get("from") or {}).get("id")
+        return str(chat_id) if chat_id is not None else ""
+
+    def _is_immediate_update(self, update: dict[str, Any]) -> bool:
+        if update.get("callback_query"):
+            return True
+        text = str((update.get("message") or {}).get("text") or "").strip()
+        return text.split("@", 1)[0].split(" ", 1)[0].lower() in self._IMMEDIATE_COMMANDS
+
+    def _dispatch_update(self, update: dict[str, Any]) -> None:
+        """Run each update as its own task: one user's slow work never blocks another user.
+
+        Messages of the SAME chat stay in order (a login wizard's answers must not overtake each
+        other); taps and a few control commands run immediately so «لغو» always works.
+        """
+        gate = getattr(self, "_update_gate", None)
+        if gate is None:
+            gate = self._update_gate = asyncio.Semaphore(self.MAX_CONCURRENT_UPDATES)
+            self._chat_locks: dict[str, asyncio.Lock] = {}
+            self._update_tasks: set[asyncio.Task] = set()
+        chat_key = self._update_chat_key(update)
+        immediate = self._is_immediate_update(update) or not chat_key
+        lock = None if immediate else self._chat_locks.setdefault(chat_key, asyncio.Lock())
+
+        async def _run() -> None:
+            try:
+                async with gate:
+                    if lock is None:
+                        await self.handle_update(update)
+                    else:
+                        async with lock:
+                            await self.handle_update(update)
+            except Exception:  # pragma: no cover - never kill the bot
+                log.exception("Failed to handle update")
+            finally:
+                if lock is not None and not lock.locked() and not getattr(lock, "_waiters", None):
+                    self._chat_locks.pop(chat_key, None)
+
+        task = asyncio.create_task(_run())
+        self._update_tasks.add(task)
+        task.add_done_callback(self._update_tasks.discard)
 
     async def _wait_for_telegram(self, *, attempts: int = 0) -> dict[str, Any]:
         """Retry ``getMe`` with backoff — a VPN that is still connecting is not fatal.
@@ -403,12 +560,48 @@ class BotService:
         chat_id = chat.get("id")
         if chat_id is None:
             return
+        # ── Professional logging: every incoming update (DEBUG) ──
+        try:
+            update_type = (
+                "callback"
+                if update.get("callback_query")
+                else ("document" if (update.get("message") or {}).get("document") else "message")
+            )
+            incoming_text = str((update.get("message") or {}).get("text") or "")
+            chat_key = str(chat_id)
+            active_flow = self._flows.get(chat_key)
+            active_question = getattr(active_flow, "current", None) if active_flow is not None else None
+            is_secret_flow = getattr(active_question, "kind", "") == "secret"
+            is_login_input = (
+                chat_key in self._login_wizards and bool(incoming_text) and not incoming_text.startswith("/")
+            )
+            is_sensitive_input = is_secret_flow or is_login_input
+            txt_preview = (
+                "<redacted-user-secret>"
+                if is_sensitive_input
+                else str(incoming_text or update.get("callback_query", {}).get("data") or "")[:200]
+            )
+            self._log_event(
+                "DEBUG",
+                "update",
+                f"incoming {update_type}",
+                chat_id=str(chat_id),
+                preview=txt_preview,
+                preview_redacted=is_sensitive_input,
+                raw_type=update_type,
+            )
+        except Exception:
+            pass
         # ── maintenance mode (admin only) ──
         try:
             if self.store.get_bool("admin.maintenance"):
                 from .admin import is_admin as _is_admin
+
                 if not _is_admin(chat_id, self.store):
-                    await self.send(chat_id, "🚧 ربات در حال نگهداری است — بزودی برمی‌گردیم.\n<i>ادمین: /admin → خاموش کردن نگهداری</i>")
+                    await self.send(
+                        chat_id,
+                        "🚧 ربات در حال نگهداری است — بزودی برمی‌گردیم.\n<i>ادمین: /admin → خاموش کردن نگهداری</i>",
+                    )
                     return
         except Exception:
             pass
@@ -423,11 +616,71 @@ class BotService:
         text = (message.get("text") or "").strip()
         if not text:
             return
+        # ── Admin pending input (price/period/limits) ──
+        try:
+            chat_str_tmp = str(chat_id)
+            in_flow_tmp = chat_str_tmp in self._flows and self._flows[chat_str_tmp].current is not None
+            if not in_flow_tmp:
+                pending_key = self.store.get(f"admin.pending_input:{chat_id}")
+                if pending_key and self._require_admin(str(chat_id)):
+                    low = text.lower().strip()
+                    if low.startswith("/cancel") or low == "cancel" or low == "لغو":
+                        self.store.delete(f"admin.pending_input:{chat_id}")
+                        await self.send(chat_id, "❌ لغو شد — مقدار قبلی حفظ شد.")
+                        return
+                    if not text.startswith("/"):
+                        # Validate and store pending admin value
+                        try:
+                            clean = text.replace(",", "").replace("٬", "").replace(" ", "").strip()
+                            # Numeric fields
+                            if any(
+                                k in str(pending_key)
+                                for k in [
+                                    "price_toman",
+                                    "period_days",
+                                    "max_bids",
+                                    "min_seconds",
+                                    "max_projects",
+                                    "max_active",
+                                    "commission_percent",
+                                    "discount_percent",
+                                ]
+                            ):
+                                val = int(clean)
+                                if val < 0:
+                                    raise ValueError("negative")
+                                self.store.set(str(pending_key), val)
+                                display_val = str(val)
+                            else:
+                                self.store.set(str(pending_key), text)
+                                display_val = text
+                            self._log_admin_action(
+                                chat_id, "pending_input", key=str(pending_key), value=display_val
+                            )
+                            self.store.delete(f"admin.pending_input:{chat_id}")
+                            await self.send(
+                                chat_id,
+                                f"✅ ذخیره شد: <code>{esc(str(pending_key))} = {esc(display_val)}</code>",
+                            )
+                            return
+                        except ValueError:
+                            await self.send(
+                                chat_id,
+                                f"❌ مقدار نامعتبر: <code>{esc(text)}</code> — فقط عدد بفرست (مثلا 350000).\nلغو: /cancel",
+                            )
+                            return
+                        except Exception as e:
+                            await self.send(chat_id, f"❌ خطا: {escape(str(e))}")
+                            return
+        except Exception:
+            pass
         if not self.is_allowed(chat_id):
             # Referral / public onboarding: let anyone join via /start (esp. /start ref_...)
             # Otherwise the invite link is useless. Auto-add them to allowed list.
             lower = text.lower()
-            is_public_entry = lower.startswith("/start") or lower.startswith("/help") or lower.startswith("/plans")
+            is_public_entry = (
+                lower.startswith("/start") or lower.startswith("/help") or lower.startswith("/plans")
+            )
             if is_public_entry:
                 try:
                     save_chat_id(self.store, str(chat_id))
@@ -443,6 +696,17 @@ class BotService:
                     "<i>نکته: برای دعوت دوستان، از <code>/start</code> با لینک دعوت استفاده کن.</i>",
                 )
                 return
+        # Cancellation must reach the conversation owner before onboarding gates.
+        # Admin pending-input cancellation is handled above; site-add has its own state.
+        if text.split(maxsplit=1)[0].lower() == "/cancel":
+            chat_key = str(chat_id)
+            if chat_key in self._site_add_waiting:
+                self._site_add_waiting.discard(chat_key)
+                await self.send(chat_id, "افزودن سایت لغو شد.")
+                return
+            await self.handle_command(chat_key, "/cancel", "")
+            return
+
         # ── Onboarding gate: no dashboard/op before LLM+Profile verified ──
         try:
             chat_str = str(chat_id)
@@ -450,13 +714,22 @@ class BotService:
             if not in_flow and is_onboarding_blocked(self.store, chat_str):
                 low = text.lower()
                 # Only block operational commands; allow informational ones to pass through
-                blocked_in_update = ("/preview", "/run", "/filters", "/mode", "/live", "/scheduler", "/autopilot", "/market", "/status")
+                blocked_in_update = (
+                    "/preview",
+                    "/run",
+                    "/filters",
+                    "/mode",
+                    "/live",
+                    "/scheduler",
+                    "/autopilot",
+                    "/market",
+                    "/status",
+                )
                 if any(low.startswith(b) for b in blocked_in_update):
-                    await self.send(chat_str, "⚠️ اول باید مراحل ۱ و ۲ را کامل کنی — کلید هوش مصنوعی و پروفایل.\n/llm را بزن تا کلیدت را ثبت و تأیید کنی.")
-                    await self._enforce_onboarding(chat_str)
-                    return
-                if low.startswith("/cancel"):
-                    await self.send(chat_str, "⚠️ برای ادامه باید ابتدا مرحله‌ی ۱ و ۲ را کامل کنی. لغو انجام شد ولی دوباره از همین‌جا شروع می‌کنیم.")
+                    await self.send(
+                        chat_str,
+                        "⚠️ اول باید مراحل ۱ و ۲ را کامل کنی — کلید هوش مصنوعی و پروفایل.\n/llm را بزن تا کلیدت را ثبت و تأیید کنی.",
+                    )
                     await self._enforce_onboarding(chat_str)
                     return
                 if low.startswith("/start") or low.startswith("/llm"):
@@ -472,11 +745,24 @@ class BotService:
 
         except Exception:
             pass
+        chat_key = str(chat_id)
+        if chat_key in self._site_add_waiting:
+            if text.lower().split(maxsplit=1)[0] in {"/cancel", "لغو", "cancel"}:
+                self._site_add_waiting.discard(chat_key)
+                await self.send(chat_id, "افزودن سایت لغو شد.")
+                return
+            if not text.startswith("/"):
+                await self._process_site_add_input(chat_key, text)
+                return
+            self._site_add_waiting.discard(chat_key)
+        if str(chat_id) in self._login_wizards:
+            if await self._login_wizard_message(str(chat_id), text, message.get("message_id")):
+                return
         if text.startswith("/"):
             command, _, rest = text.partition(" ")
             await self.handle_command(str(chat_id), command.lower(), rest.strip())
             return
-        await self.handle_text(str(chat_id), text)
+        await self.handle_text(str(chat_id), text, message_id=message.get("message_id"))
 
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data") or "")
@@ -485,6 +771,12 @@ class BotService:
         callback_id = str(callback.get("id") or "")
         if chat_id is None:
             return
+        try:
+            self._log_event(
+                "DEBUG", "callback", f"callback {data[:80]}", chat_id=str(chat_id), data=data[:200]
+            )
+        except Exception:
+            pass
         await self.api.answer_callback(callback_id)
         if not self.is_allowed(chat_id):
             # Allow callbacks from newly auto-added users (e.g. after /start ref_...)
@@ -495,6 +787,12 @@ class BotService:
         chat = str(chat_id)
 
         # Admin panel — exclusive to owner, intercepted before other handlers
+        if data.startswith("site-review:"):
+            await self._site_review_callback(chat, data)
+            return
+        if data == "sites:add":
+            await self._begin_site_add(chat)
+            return
         if data.startswith("admin:"):
             await self._handle_admin_callback(chat, data)
             return
@@ -503,7 +801,10 @@ class BotService:
             _, index, choice_index = (data.split(":") + ["", "", ""])[:3]
             flow = self._flows.get(chat)
             if not flow or str(flow.index) != index:
-                await self.send(chat_id, "این گزینه مربوط به پرسش فعلی نیست. /cancel و دوباره تلاش کن.")
+                await self.send(
+                    chat_id,
+                    "این دکمه مربوط به مرحلهٔ قبلی است و دیگر فعال نیست؛ برای شروع دوباره /market را بزن.",
+                )
                 return
             question = flow.current
             if question is None:
@@ -516,6 +817,44 @@ class BotService:
                 await self.send(chat_id, "گزینه نامعتبر است.")
                 return
             await self._consume_answer(chat, value)
+            return
+
+        if data.startswith("login-method:"):
+            method_id = data.split(":", 1)[1]
+            wizard = self._login_wizards.get(chat)
+            if wizard is None or not method_id or len(method_id) > 32:
+                await self.send(chat_id, "این انتخاب دیگر فعال نیست؛ دوباره /market را اجرا کن.")
+                return
+            result = await wizard.on_text(method_id)
+            if result is not None:
+                await self._login_wizard_done(chat, wizard, result)
+            return
+
+        if data.startswith("login-cookie:"):
+            site = data.split(":", 1)[1].strip().lower()
+            from .onboarding import site_cookie_questions
+            from .user_sites import user_sites
+
+            if not site or site not in user_sites(self.store, chat):
+                await self.send(chat_id, "انتخاب سایت معتبر نیست؛ دوباره /market را اجرا کن.")
+                return
+            set_user(self.store, chat, f"credentials.{site}.method", "cookie")
+            await self.send(
+                chat_id,
+                "🍪 اتصال نشست شخصی انتخاب شد. پس از ورود مستقیم به همین سایت، کوکی نشست را ارسال کن؛ "
+                "اعتبار آن با آداپتور همان سایت بررسی می‌شود.",
+            )
+            await self._start_flow(chat, "market_login_cookie", site_cookie_questions(self.store, chat, site))
+            return
+
+        if data.startswith("login-retry:"):
+            site = data.split(":", 1)[1].strip().lower()
+            from .user_sites import user_sites
+
+            if not site or site not in user_sites(self.store, chat):
+                await self.send(chat_id, "انتخاب سایت معتبر نیست؛ دوباره /market را اجرا کن.")
+                return
+            await self._start_smart_login(chat, site)
             return
 
         if data.startswith("site:"):
@@ -552,10 +891,11 @@ class BotService:
             await self._retry_profile_import(chat)
             return
         if data == "profile:restart":
-            from .profile_import import clear_pending_import
+            from .profile_import import clear_pending_import, pending_import
 
-            clear_pending_import(self.store)
-            await self._start_flow(chat, "profile", profile_questions(self.store))
+            scoped_pending = pending_import(self.store, chat_id=chat, include_global=False)
+            clear_pending_import(self.store, chat_id=chat, include_global=scoped_pending is None)
+            await self._start_profile_onboarding(chat)
             return
         if data == "cmd:check":
             await self._cmd_check(chat)
@@ -607,7 +947,12 @@ class BotService:
             await self._cmd_payments(chat)
         elif data == "plans:compare":
             from .bot_ui import compare_table_text
-            await self.send(chat_id, compare_table_text(), {"inline_keyboard": [[{"text": "↩️ پلن‌ها", "callback_data": "cmd:plans"}]]})
+
+            await self.send(
+                chat_id,
+                compare_table_text(),
+                {"inline_keyboard": [[{"text": "↩️ پلن‌ها", "callback_data": "cmd:plans"}]]},
+            )
         elif data.startswith("flt:"):
             await self._toggle_filter(chat, data.split(":", 1)[1])
         elif data == "cmd:help":
@@ -617,15 +962,65 @@ class BotService:
 
     # -------------------------------------------------------------- commands
     async def handle_command(self, chat_id: str, command: str, rest: str = "") -> None:
+        try:
+            self._log_event(
+                "INFO",
+                "command",
+                f"command {command}",
+                chat_id=str(chat_id),
+                command=command,
+                rest=rest[:200] if rest else "",
+            )
+        except Exception:
+            pass
+        # Cancellation has priority over onboarding and active conversations so
+        # /cancel closes the selected-site login wizard and any stale setup flow once.
+        if command.lower() == "/cancel":
+            login_cancelled = await self._cancel_login_wizard(chat_id)
+            flow_cancelled = self._flows.pop(chat_id, None) is not None
+            try:
+                self._log_event(
+                    "INFO",
+                    "conversation",
+                    "user cancelled active flow",
+                    chat_id=str(chat_id),
+                    login_wizard=login_cancelled,
+                    onboarding_flow=flow_cancelled,
+                )
+            except Exception:
+                pass
+            if login_cancelled:
+                await self.send(chat_id, "ورود لغو شد. هر وقت خواستی دوباره /market.")
+            elif flow_cancelled:
+                await self.send(chat_id, "لغو شد. هر وقت خواستی /setup یا /help.")
+            else:
+                await self.send(chat_id, "چیزی در جریان نیست. /help")
+            return
+
         # ── Gate: block all ops until LLM verified (Step 1) ──
         try:
             if is_onboarding_blocked(self.store, chat_id):
                 # Operational commands that must be blocked until onboarding done;
                 # informational/help commands remain allowed so tests and user can still navigate
-                blocked_ops = {"/preview", "/run", "/filters", "/mode", "/live", "/scheduler", "/autopilot", "/market", "/sites", "/credentials", "/setup", "/status"}
+                blocked_ops = {
+                    "/preview",
+                    "/run",
+                    "/filters",
+                    "/mode",
+                    "/live",
+                    "/scheduler",
+                    "/autopilot",
+                    "/market",
+                    "/sites",
+                    "/credentials",
+                    "/setup",
+                    "/status",
+                }
                 if command.lower() in blocked_ops:
-
-                    await self.send(chat_id, "⚠️ اول باید مراحل ۱ و ۲ را کامل کنی — کلید هوش مصنوعی و پروفایل.\n/llm را بزن تا کلیدت را ثبت و تأیید کنی.")
+                    await self.send(
+                        chat_id,
+                        "⚠️ اول باید مراحل ۱ و ۲ را کامل کنی — کلید هوش مصنوعی و پروفایل.\n/llm را بزن تا کلیدت را ثبت و تأیید کنی.",
+                    )
                     await self._enforce_onboarding(chat_id)
                     return
                 if command.lower() == "/cancel":
@@ -650,7 +1045,7 @@ class BotService:
             )
         elif command == "/profile":
             if is_llm_onboarding_done(self.store, chat_id):
-                await self._start_profile_onboarding(chat_id)
+                await self._cmd_profile(chat_id)
             else:
                 await self.send(chat_id, "⚠️ اول باید کلید هوش مصنوعی را تأیید کنی: /llm")
                 await self._start_llm_onboarding(chat_id)
@@ -664,9 +1059,18 @@ class BotService:
 
             await self._start_flow(chat_id, "proxy", proxy_questions(self.store))
         elif command == "/market":
-            await self._start_flow(chat_id, "market", marketplace_questions(self.store))
+            from .onboarding import marketplace_login_site_questions
+
+            await self._start_flow(
+                chat_id, "market_login_site", marketplace_login_site_questions(self.store, chat_id)
+            )
         elif command == "/sites":
             await self._cmd_sites(chat_id)
+        elif command == "/addsite":
+            if rest:
+                await self._process_site_add_input(chat_id, rest)
+            else:
+                await self._begin_site_add(chat_id)
         elif command == "/site":
             await self._cmd_site(chat_id, rest)
         elif command == "/mode":
@@ -716,7 +1120,8 @@ class BotService:
                 await self.send(chat_id, "⛔ فقط ادمین (7806301378) دسترسی دارد.")
                 return
             stats = await self._admin_stats()
-            from .admin import admin_main_text, admin_main_keyboard
+            from .admin import admin_main_keyboard, admin_main_text
+
             await self.send(chat_id, admin_main_text(stats), admin_main_keyboard())
         elif command.startswith("/admin_set"):
             if not self._require_admin(chat_id):
@@ -742,11 +1147,6 @@ class BotService:
                 await self.send(chat_id, "⛔ فقط ادمین.")
                 return
             await self._handle_broadcast(chat_id, rest)
-        elif command == "/cancel":
-            if self._flows.pop(chat_id, None):
-                await self.send(chat_id, "لغو شد. هر وقت خواستی /setup یا /help.")
-            else:
-                await self.send(chat_id, "چیزی در جریان نیست. /help")
         else:
             await self.send(chat_id, "این دستور را نمی‌شناسم.\n\n" + HELP_TEXT)
 
@@ -787,7 +1187,11 @@ class BotService:
             )
             return
 
-        target = self._uploads_dir() / name
+        # Use unique temp name per user to avoid collisions and mark as temp for cleanup
+        import time
+
+        safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)[:60]
+        target = self._uploads_dir() / f"tmp_{chat_id}_{int(time.time() * 1000)}_{safe_name}"
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -812,7 +1216,7 @@ class BotService:
         if ok:
             await self.send(chat_id, "✅ نصب شد؛ حالا فایل را می‌خوانم…")
             return True
-        self._note_import_error("pypdf نصب نیست")
+        self._note_import_error("pypdf نصب نیست", chat_id)
         await self.send(
             chat_id,
             "❌ نصب خودکار انجام نشد (اینترنت یا دسترسی نوشتن محیط مجازی).\n\n"
@@ -827,7 +1231,10 @@ class BotService:
             if chat_id is not None:
                 try:
                     from .per_user import set_user
-                    set_user(self.store, str(chat_id), "profile.import_error", (message or "خوانده نشد")[:300])
+
+                    set_user(
+                        self.store, str(chat_id), "profile.import_error", (message or "خوانده نشد")[:300]
+                    )
                     return
                 except Exception:
                     pass
@@ -851,11 +1258,12 @@ class BotService:
             summary_text,
         )
 
-        pending = pending_import(self.store, chat_id=chat_id)
-        if pending is None:
-            pending = pending_import(self.store)
+        scoped_pending = pending_import(self.store, chat_id=chat_id, include_global=False)
+        pending = scoped_pending or pending_import(self.store)
         if not pending:
             return
+        # Keep path for cleanup before we clear pending
+        pending_path = pending.get("value") if pending.get("type") == "file" else None
         if pending["type"] == "file" and not await self._ensure_pdf_reader(chat_id):
             return
         await self.send(chat_id, "🤖 دارم متن را با هوش مصنوعی شخصی تو تحلیل می‌کنم…")
@@ -869,8 +1277,9 @@ class BotService:
             await self.send(
                 chat_id,
                 f"⚠️ {escape(str(exc))}\n\n"
-                "اطلاعات قبلی پروفایل حفظ شد (چیزی پاک نشد).\n"
-                "می‌توانی دوباره با /profile فایل/لینک بدهی، یا «ورود دستی» را انتخاب کنی.",
+                "اطلاعات قبلی پروفایل حفظ شد. فایل/لینک در صف باقی ماند تا بتوانی دوباره تلاش کنی.\n"
+                "پس از رفع مشکل، دکمهٔ تلاش دوباره را بزن.",
+                {"inline_keyboard": [[{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}]]},
             )
             return
         except Exception as exc:
@@ -879,16 +1288,19 @@ class BotService:
             await self.send(
                 chat_id,
                 f"⚠️ تحلیل پروفایل انجام نشد: {escape(str(exc))}\n"
-                "اطلاعات فعلی حفظ شد؛ با /profile دوباره تلاش کن یا دستی وارد کن.",
+                "اطلاعات فعلی حفظ شد و فایل/لینک در صف باقی ماند. پس از رفع مشکل دوباره تلاش کن.",
+                {"inline_keyboard": [[{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}]]},
             )
             return
 
         if result is None:
+            self._cleanup_upload_file(pending_path)
             return
         from .profile_import import clear_import_error
 
         clear_import_error(self.store, chat_id=chat_id)
-        clear_import_error(self.store)
+        if scoped_pending is None:
+            clear_import_error(self.store)
         body = summary_text(result.fields)
         footer = (
             "🤖 استخراج با هوش مصنوعی انجام شد."
@@ -904,14 +1316,200 @@ class BotService:
             + (("\n" + warnings) if warnings else "")
             + "\n\nاگر چیزی درست نیست، /profile را بزن و دستی اصلاح کن.",
         )
+        # Cleanup: delete the uploaded PDF after successful extraction (privacy + disk)
+        self._cleanup_upload_file(pending_path)
+        # Clean only the resume path belonging to the queue that was imported.
+        try:
+            if scoped_pending is not None:
+                old_path = self.store.get(f"users.{chat_id}.profile.resume_path")
+                if old_path:
+                    self._cleanup_upload_file(str(old_path))
+                    from .per_user import delete_user
+
+                    delete_user(self.store, chat_id, "profile.resume_path")
+            else:
+                old_path = self.store.get("profile.resume_path")
+                if old_path:
+                    self._cleanup_upload_file(str(old_path))
+                    self.store.delete("profile.resume_path")
+        except Exception:
+            log.debug("Legacy resume cleanup skipped", exc_info=True)
+        # Do not sweep the shared uploads directory here: it may contain another
+        # user's queued file. The file just imported is already deleted above.
+
+    def _cleanup_upload_file(self, path: str | None) -> None:
+        """Delete one upload entry only when its resolved parent is inside uploads."""
+        if not path:
+            return
+        try:
+            from pathlib import Path as _P
+
+            candidate = _P(str(path)).expanduser()
+            uploads = self._uploads_dir().resolve()
+            parent = candidate.parent.resolve()
+            if parent != uploads and uploads not in parent.parents:
+                return
+            entry = parent / candidate.name
+            # Unlink a symlink itself, never the target it points to.
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError):
+            log.debug("Upload cleanup skipped for an untrusted path", exc_info=True)
+
+    def _cleanup_old_uploads(self, max_age_hours: int = 24) -> None:
+        """Delete tmp_* files older than max_age_hours in uploads."""
+        try:
+            import time as _time
+
+            uploads = self._uploads_dir()
+            if not uploads.is_dir():
+                return
+            now = _time.time()
+            for f in uploads.glob("tmp_*"):
+                try:
+                    if f.is_file() and now - f.stat().st_mtime > max_age_hours * 3600:
+                        f.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            for f in uploads.glob("resume-*.pdf"):
+                try:
+                    if f.is_file() and now - f.stat().st_mtime > 7 * 24 * 3600:
+                        f.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    # ── Professional logging helpers ─────────────────────────────────
+    def _log_event(self, level: str, category: str, message: str, **fields) -> None:
+        """Detailed, scrubbed logging for admin toggle — never breaks main flow."""
+        try:
+            from .logging_utils import log_event, scrub_sensitive
+
+            # Also scrub fields values that look like secrets
+            safe_fields = {}
+            for k, v in fields.items():
+                try:
+                    sv = str(v)
+                    # Truncate overly long
+                    if len(sv) > 500:
+                        sv = sv[:500] + "…"
+                    safe_fields[k] = scrub_sensitive(sv, self.store)
+                except Exception:
+                    safe_fields[k] = str(v)[:500]
+            safe_msg = scrub_sensitive(message, self.store)
+            log_event(log, level, category, safe_msg, store=self.store, **safe_fields)
+        except Exception:
+            pass
+
+    def _log_admin_action(self, chat_id: str | int, action: str, **details) -> None:
+        """Every admin change is logged at INFO — even minor ones."""
+        try:
+            old_vals = {}
+            # If details contain key/new_value, fetch old for audit
+            if "key" in details:
+                try:
+                    old_vals["old"] = str(self.store.get(details["key"]) or "—")[:300]
+                except Exception:
+                    pass
+            self._log_event(
+                "INFO",
+                "admin",
+                f"admin:{action} by {chat_id}",
+                chat_id=str(chat_id),
+                action=action,
+                **details,
+                **old_vals,
+            )
+        except Exception:
+            pass
+
+    def _refresh_logging(self) -> None:
+        """Re-apply file handler after toggle/level change (no restart needed)."""
+        try:
+            from .logging_utils import setup_file_logging
+
+            setup_file_logging(self.store)
+            self._log_event(
+                "INFO",
+                "system",
+                "logging reconfigured",
+                enabled=str(self.store.get("admin.logging.enabled")),
+                log_level=str(self.store.get("admin.logging.level") or "DEBUG"),
+            )
+        except Exception as e:
+            log.warning("Refresh logging failed: %s", e)
+
+    # ------------------------------------------------------------- runners
+    def _refresh_payment_flags(self) -> None:
+        from .subscriptions.manager import SubscriptionManager
+
+        SubscriptionManager.allow_simulated = bool(self.store.get("payments.allow_simulated"))
+
+    def _runner(self, chat_id: str | int) -> Automation:
+        """The bidder of ``chat_id``. Every user runs independently of the others.
+
+        There used to be one shared runner: while user A was running, user B's /run
+        answered with A's status and B could never start, stop or see anything of
+        their own. The first user reuses ``self.automation``; others get their own.
+        """
+        cid = str(chat_id)
+        found = self._runners.get(cid)
+        if found is not None:
+            return found
+        base = self.automation
+        if self._default_runner_owner is None and not base.running:
+            self._default_runner_owner = cid
+            self._runners[cid] = base
+            return base
+        runner = Automation(
+            store=self.store,
+            config_path=base.config_path,
+            notify=base.notify,
+            interval=base.interval,
+            sources=list(base.sources) if base.sources else None,
+        )
+        self._runners[cid] = runner
+        return runner
 
     # ------------------------------------------------------------ start/stop
+    async def _entitlements(self, chat_id: str | int):
+        from .subscriptions.entitlements import resolve_entitlements
+
+        db_url = self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"
+        return await resolve_entitlements(str(db_url), chat_id)
+
+    def _site_lines(self, sp) -> list[str]:
+        """Which sites run / wait / lack an account — one clear line each."""
+        lines: list[str] = []
+        if sp.running:
+            lines.append("🌐 سایت‌های فعال: " + "، ".join(escape(site_label(n)) for n in sp.running))
+        for name in sp.missing_account:
+            lines.append(
+                f"🔑 «{escape(site_label(name))}» هنوز حساب ندارد (از /market وصلش کن) — فعلاً رد می‌شود."
+            )
+        for name in sp.paused_by_plan:
+            lines.append(
+                f"⏸ «{escape(site_label(name))}» بیشتر از ظرفیت پلنت است و منتظر ارتقا می‌ماند (/plans)."
+            )
+        return lines
+
     async def _cmd_run(self, chat_id: str) -> None:
         """«شروع فعالیت» — confirm what will happen, then start the bidder."""
+        from .user_sites import plan_sites
+
         state = readiness(self.store)
-        missing = missing_steps(self.store, include_recommended=False)
-        if not state["credentials"]:
-            await self.send(chat_id, "🔑 اول حساب سایت را وصل کن: /market")
+        missing = missing_steps(self.store, chat_id=chat_id, include_recommended=False)
+        ent = await self._entitlements(chat_id)
+        sp = plan_sites(self.store, chat_id, ent)
+        if not sp.any_runnable:
+            names = sp.missing_account or [state["marketplace"]]
+            await self.send(
+                chat_id,
+                "🔑 اول حساب سایت را وصل کن: /market\n"
+                + "سایت‌های منتظر حساب: "
+                + "، ".join(escape(site_label(n)) for n in names),
+            )
             return
         if missing:
             await self.send(
@@ -919,12 +1517,13 @@ class BotService:
                 "⚠️ هنوز این‌ها ناقص است:\n" + "\n".join(f"• {escape(m)}" for m in missing) + "\n\n/setup",
             )
             return
-        if self.automation.running:
-            await self.send(chat_id, self.automation.status_text(), self._run_keyboard())
+        runner = self._runner(chat_id)
+        if runner.running:
+            await self.send(chat_id, runner.status_text(), self._run_keyboard())
             return
 
         live = state["mode"] == "live"
-        if live and not preview_is_fresh(self.store):
+        if live and not preview_is_fresh(self.store, chat_id=chat_id):
             await self.send(chat_id, self._need_test_text(), self._need_test_keyboard())
             return
         mode_line = (
@@ -933,14 +1532,17 @@ class BotService:
             else "🧪 <b>آزمایشی</b> — پیشنهادها ساخته می‌شوند ولی ارسال نمی‌شوند."
         )
         limits = self._limits()
+        month = "نامحدود" if ent.monthly_unlimited else str(ent.per_month)
+        site_block = "\n".join(self._site_lines(sp))
         await self.send(
             chat_id,
             "<b>آماده‌ی شروع</b>\n\n"
-            f"🌐 سایت: {escape(site_label(state['marketplace']))}\n"
+            f"{site_block}\n"
             f"💰 قیمت: {bid_percent(self.store)}٪ بودجه‌ی کارفرما\n"
             f"🎭 لحن: {escape(str(state['tone'] or 'پیش‌فرض'))}\n"
             f"⏱ فاصله‌ی بررسی: هر {limits['interval']} ثانیه\n"
-            f"📊 سقف: {limits['per_day']} پیشنهاد در روز، {limits['per_hour']} در ساعت\n\n"
+            f"{ent.plan_badge} پلن «{escape(ent.plan_title)}»: {ent.per_hour} پیشنهاد در ساعت، "
+            f"{ent.per_day} در روز، {month} در ماه\n\n"
             f"{mode_line}\n\n"
             "با «تأیید و شروع» رصد پروژه‌ها و ارسال پیشنهاد آغاز می‌شود.",
             {
@@ -951,7 +1553,10 @@ class BotService:
                         if live
                         else {"text": "🔴 حالت واقعی", "callback_data": "cmd:mode"}
                     ],
-                    [{"text": "لغو", "callback_data": "cmd:cancel"}],
+                    [
+                        {"text": "🌐 انتخاب سایت‌ها", "callback_data": "cmd:sites"},
+                        {"text": "لغو", "callback_data": "cmd:cancel"},
+                    ],
                 ]
             },
         )
@@ -992,25 +1597,47 @@ class BotService:
         }
 
     async def _start_work(self, chat_id: str) -> None:
-        if self.automation.running:
-            await self.send(chat_id, self.automation.status_text(), self._run_keyboard())
+        from .user_sites import plan_sites
+
+        runner = self._runner(chat_id)
+        if runner.running:
+            await self.send(chat_id, runner.status_text(), self._run_keyboard())
             return
-        if self.store.get("runtime.submit_mode") == "live" and not preview_is_fresh(self.store):
+        if self.store.get("runtime.submit_mode") == "live" and not preview_is_fresh(
+            self.store, chat_id=chat_id
+        ):
             await self.send(chat_id, self._need_test_text(), self._need_test_keyboard())
             return
-        await self.send(chat_id, "🔐 یک‌بار ورود به حساب را بررسی می‌کنم…")
-        check = await check_site(self.store, config_path=self.config_path)
-        if not check.ok:
+        ent = await self._entitlements(chat_id)
+        sp = plan_sites(self.store, chat_id, ent)
+        sites = sp.running or [self.store.get("marketplace.name") or "parscoders"]
+        await self.send(
+            chat_id,
+            "🔐 ورود به حساب " + ("همهٔ سایت‌ها" if len(sites) > 1 else "سایت") + " را یک‌بار بررسی می‌کنم…",
+        )
+        checks = await asyncio.gather(
+            *(
+                check_site(self.store, config_path=self.config_path, site=name, chat_id=chat_id)
+                for name in sites
+            )
+        )
+        good = [c for c in checks if c.ok]
+        for check in checks:
+            await self.send(chat_id, check.message())
+        if not good:
             await self.send(
                 chat_id,
-                check.message()
-                + "\n\n⛔ <b>ورود به حساب تأیید نشد؛ جست‌وجو و ارسال پیشنهاد شروع نمی‌شود.</b>\n"
+                "⛔ <b>ورود به حساب تأیید نشد؛ جست‌وجو و ارسال پیشنهاد شروع نمی‌شود.</b>\n"
                 "از /market کوکی/ورود را به‌روز کن، با /test دوباره بررسی کن و سپس /run را بزن.",
             )
             return
-        await self.send(chat_id, check.message())
-        # Per-user isolation: use this chat's own LLM key for search/proposals
-        ok, message = await self.automation.start(chat_id=chat_id)
+        if len(good) < len(checks):
+            bad = "، ".join(escape(c.label) for c in checks if not c.ok)
+            await self.send(
+                chat_id, f"⚠️ فقط سایت‌های سالم شروع می‌شوند؛ «{bad}» بعد از درست‌شدن حسابش با /run اضافه می‌شود."
+            )
+        # Per-user isolation: use this chat's own LLM key and accounts
+        ok, message = await runner.start(chat_id=chat_id)
         await self.send(
             chat_id,
             ("🚀 " if ok else "❌ ") + escape(message) + ("\n\nاولین نتیجه را همین‌جا می‌فرستم." if ok else ""),
@@ -1018,7 +1645,7 @@ class BotService:
         )
 
     async def _cmd_stop(self, chat_id: str) -> None:
-        ok, message = await self.automation.stop()
+        ok, message = await self._runner(chat_id).stop()
         await self.send(chat_id, ("⏸ " if ok else "ℹ️ ") + escape(message), self._run_keyboard())
 
     # ----------------------------------------------------------- dependencies
@@ -1102,7 +1729,8 @@ class BotService:
             self._rule_line(
                 bool(cfg.require_budget),
                 "بودجه اجباری",
-                "پروژه‌ای که بودجه‌اش اعلام نشده باشد بررسی نمی‌شود (قیمت حدسی نمی‌دهم).",
+                "در ارسال واقعی، پروژه‌ای که بودجه‌اش اعلام نشده بررسی نمی‌شود (قیمت حدسی نمی‌دهم). "
+                "پیش‌نمایش و حالت آزمایشی با قیمت پیش‌فرض ادامه می‌دهند.",
             ),
             "",
             self._rule_line(
@@ -1165,7 +1793,7 @@ class BotService:
 
     async def _cmd_check(self, chat_id: str) -> None:
         await self.send(chat_id, "🔐 دارم ورود به حساب سایت را بررسی می‌کنم…")
-        check = await check_site(self.store, config_path=self.config_path)
+        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id)
         await self.send(chat_id, check.message(), self._run_keyboard() if check.ok else None)
 
     @staticmethod
@@ -1179,27 +1807,87 @@ class BotService:
         }
 
     async def _cmd_sites(self, chat_id: str) -> None:
-        rows = sites_overview(self.store)
-        lines = ["<b>سایت‌های فریلنسری</b>", ""]
+        ent = await self._entitlements(chat_id)
+        rows = sites_overview(self.store, chat_id)
+        selected = [row for row in rows if row["active"]]
+        running = {row["site"] for row in selected[: ent.max_sites]}
+        lines = [
+            "<b>سایت‌های فریلنسری</b>",
+            f"{ent.plan_badge} پلن «{escape(ent.plan_title)}» — تا <b>{ent.max_sites}</b> سایت همزمان "
+            f"(الان {len(selected)} انتخاب شده)",
+            "",
+        ]
         for row in rows:
-            mark = "🟢" if row["active"] else ("✅" if row["ready"] else "⚪️")
-            lines.append(
-                f"{mark} <b>{escape(row['label'])}</b>\n"
-                f"     {escape(row['summary'])}" + ("\n     <i>سایت فعال</i>" if row["active"] else "")
-            )
+            if row["active"]:
+                mark = (
+                    "🟢"
+                    if row["site"] in running and row["ready"]
+                    else "⏳"
+                    if row["site"] in running
+                    else "⏸"
+                )
+            else:
+                mark = "✅" if row["ready"] else "⚪️"
+            note = ""
+            if row["active"] and row["site"] in running:
+                if row["ready"]:
+                    note = "\n     <i>در حال استفاده</i>"
+                elif not row.get("login_path_ready", True):
+                    state = row.get("login_state", "unlearned")
+                    if state in {"relearning", "paused"}:
+                        note = "\n     <i>ورود سایت موقتاً متوقف است؛ تحلیل مسیر در انتظار تأیید — /market</i>"
+                    else:
+                        note = "\n     <i>مسیر ورود هنوز با موفقیت تأیید نشده — /market</i>"
+                else:
+                    note = "\n     <i>حساب این سایت وصل نیست — /market</i>"
+            elif row["active"] and not row["ready"]:
+                if row.get("login_state") == "manual_only":
+                    note = "\n     <i>ورود این سایت دستی است؛ نشست همین سایت را با /market وصل کن</i>"
+                elif not row.get("login_path_ready", True):
+                    note = "\n     <i>مسیر ورود هنوز تأیید نشده؛ /market</i>"
+                else:
+                    note = "\n     <i>حساب همین سایت وصل یا تأیید نشده؛ /market</i>"
+            elif row["active"]:
+                note = "\n     <i>منتظر ظرفیت پلن — /plans</i>"
+            lines.append(f"{mark} <b>{escape(row['label'])}</b>\n     {escape(row['summary'])}{note}")
         lines.append("")
-        lines.append("برای عوض کردن سایت فعال یکی را بزن (یا <code>/site ponisha</code>):")
+        if ent.max_sites > 1:
+            lines.append(
+                "روی هر سایت بزن تا فعال یا غیرفعال شود (یا <code>/site ponisha</code>). سایت‌های فعال هم‌زمان کار می‌کنند."
+            )
+        else:
+            lines.append(
+                "پلن شما یک سایت فعال دارد؛ با زدن روی سایت دیگر، جایگزین می‌شود (یا <code>/site ponisha</code>). "
+                "برای کار روی چند سایت: /plans"
+            )
         keyboard = {
             "inline_keyboard": [
                 [
                     {
-                        "text": ("🔵 " if row["active"] else "") + row["label"].split(" (")[0],
+                        "text": ("🟢 " if row["active"] else "") + row["label"].split(" (")[0],
                         "callback_data": f"site:{row['site']}",
                     }
                 ]
                 for row in rows
             ]
         }
+        keyboard["inline_keyboard"].append([{"text": "➕ افزودن سایت جدید", "callback_data": "sites:add"}])
+        try:
+            from .site_registry import STAGE_TITLES, get_site_registry
+
+            mine = [
+                item
+                for item in get_site_registry().list()
+                if str(item.get("requested_by")) == str(chat_id) and item.get("status") != "approved"
+            ]
+        except Exception:
+            mine = []
+        if mine:
+            lines.append("")
+            lines.append("<b>درخواست‌های من</b>")
+        for item in mine:
+            title = STAGE_TITLES.get(str(item.get("status")), "")
+            lines.append(f"{title} — {escape(str(item.get('name') or item.get('base_url') or 'سایت'))}")
         await self.send(chat_id, "\n".join(lines), keyboard)
 
     async def _cmd_site(self, chat_id: str, name: str) -> None:
@@ -1207,26 +1895,76 @@ class BotService:
         if not name:
             await self._cmd_sites(chat_id)
             return
-        try:
-            active = switch_site(self.store, name)
-        except QuestionError as exc:
-            await self.send(chat_id, f"⚠️ {escape(str(exc))}\n\n/sites")
+        from .user_sites import registered_sites, toggle_user_site
+
+        visible = registered_sites(chat_id=chat_id, store=self.store)
+        if name.lower() not in visible:
+            options = "، ".join(f"{site_label(item)} = {item}" for item in visible if item != "mock")
+            await self.send(
+                chat_id,
+                f"⚠️ سایت «{escape(name)}» ثبت نشده است.\nسایت‌های موجود: {escape(options)}\n\n/sites",
+            )
+            return
+        ent = await self._entitlements(chat_id)
+        result = toggle_user_site(self.store, chat_id, name, ent)
+        from .config import reset_secret_cache
+
+        reset_secret_cache()
+        label = site_label(result.site)
+        if result.action == "refused_unavailable":
+            await self.send(chat_id, "⚠️ این سایت هنوز برای کاربران فعال نیست.", self._home_keyboard())
+            return
+        if result.action == "refused_limit":
+            await self.send(
+                chat_id,
+                f"⚠️ پلن «{escape(ent.plan_title)}» حداکثر {ent.max_sites} سایت همزمان را اجازه می‌دهد و همه‌اش پر است.\n"
+                "یکی از سایت‌های فعال را غیرفعال کن (رویش بزن) تا «" + escape(label) + "» جایش بیاید، "
+                "یا پلن را ارتقا بده.",
+                {
+                    "inline_keyboard": [
+                        [{"text": "⬆️ ارتقای پلن", "callback_data": "cmd:plans"}],
+                        [{"text": "🏠 همه سایت‌ها", "callback_data": "cmd:sites"}],
+                    ]
+                },
+            )
+            return
+        if result.action == "refused_last":
+            await self.send(
+                chat_id,
+                f"ℹ️ «{escape(label)}» تنها سایت فعال شماست و نمی‌شود غیرفعالش کرد؛ اول سایت دیگری را فعال کن.",
+                {"inline_keyboard": [[{"text": "🏠 همه سایت‌ها", "callback_data": "cmd:sites"}]]},
+            )
+            return
+        self._log(f"sites of {chat_id}: {result.sites} ({result.action} {result.site})")
+        if result.action == "removed":
+            await self.send(
+                chat_id,
+                f"⏸ «{escape(label)}» غیرفعال شد. سایت‌های فعال: "
+                + "، ".join(escape(site_label(n)) for n in result.sites)
+                + "\n(اگر رصد در حال اجراست، از دور بعد اعمال می‌شود.)",
+                {"inline_keyboard": [[{"text": "🏠 همه سایت‌ها", "callback_data": "cmd:sites"}]]},
+            )
             return
 
-        # keep the running daemon in sync (scheduler reloads on the next cycle)
-        self._log(f"active site switched to {active}")
         from .credentials import site_credentials
 
-        creds = site_credentials(active, self.store)
-        token = self.store.get("telegram.bot_token")
+        creds = site_credentials(result.site, self.store, chat_id=chat_id)
         hint = "برای وارد کردن حساب: /market"
         if creds.ready:
             hint = "حساب این سایت ثبت شده ✅ — /test برای بررسی، /preview برای نمونه"
-        if not token:
+        if not self.store.get("telegram.bot_token"):
             hint += "\n(توکن تلگرام هنوز در پنل ذخیره نشده است.)"
+        head = (
+            "✅ سایت فعال شد"
+            if result.action == "switched" or len(result.sites) == 1
+            else "✅ سایت به سایت‌های فعال اضافه شد"
+        )
         await self.send(
             chat_id,
-            f"✅ سایت فعال شد: <b>{escape(site_label(active))}</b>\n\n{escape(hint)}",
+            f"{head}: <b>{escape(label)}</b>\n"
+            f"سایت‌های فعال ({len(result.sites)} از {ent.max_sites}): "
+            + "، ".join(escape(site_label(n)) for n in result.sites)
+            + f"\n\n{escape(hint)}",
             {
                 "inline_keyboard": [
                     [
@@ -1253,7 +1991,6 @@ class BotService:
     async def _start_llm_onboarding(self, chat_id: str) -> None:
         prog = onboarding_progress(self.store, chat_id)
         # If provider not chosen, start at provider selection
-        from .onboarding import user_llm_questions
         # Build a focused flow: provider -> api_key -> model
         qs = user_llm_questions(self.store, chat_id)
         # If already has provider but not verified, skip provider question
@@ -1265,8 +2002,7 @@ class BotService:
             chat_id,
             "🔐 <b>مرحله ۱ از ۳ — اتصال هوش مصنوعی شخصی تو</b>\n"
             "برای اینکه پیشنهادها با <b>کلید خودت</b> ساخته شوند (ایزوله برای هر کاربر)، "
-            "ابتدا سرویس و کلیدت را وصل کنیم. این کلید فقط برای تو ذخیره می‌شود.\n"
-            + "—" * 12 + "\n"
+            "ابتدا سرویس و کلیدت را وصل کنیم. این کلید فقط برای تو ذخیره می‌شود.\n" + "—" * 12 + "\n"
             "❗ بدون این مرحله، هیچ جستجو یا پیشنهادی انجام نمی‌شود.",
         )
         await self._start_flow(chat_id, "user_llm", qs, mark_complete=False)
@@ -1278,21 +2014,25 @@ class BotService:
         # Simpler: show profile source intro then start flow
         from .bot_ui import profile_intro_text
         from .onboarding import profile_questions
+
         # Build per-user profile source question: need to map to per-user keys
         # We will use global profile_questions but apply_answer will handle per-user if we inject key_fn
         # Instead, construct per-user variant:
         def _make_per_user_profile_qs():
             base = profile_questions(self.store)
-            from .per_user import user_key, get_user
+            from .per_user import get_user, user_key
+
             new_qs = []
             for q in base:
                 if q.key.startswith("profile."):
                     orig_key = q.key
                     orig_when = q.when
+
                     # Make when per-user aware: check users.{chat}.profile.source
                     def _make_when(orig, ok=orig_key):
                         if orig is None:
                             return None
+
                         def _wrapped(s, ok=ok):
                             per_src = get_user(s, chat_id, "profile.source")
                             if per_src is not None:
@@ -1303,7 +2043,16 @@ class BotService:
                                         return str(per_src).lower() == "resume"
                                     if ok == "profile.source_url":
                                         return str(per_src).lower() in {"github", "portfolio"}
-                                    if ok in {"profile.first_name","profile.full_name","profile.role","profile.years_experience","profile.stack","profile.highlights","profile.portfolio_url","profile.signature"}:
+                                    if ok in {
+                                        "profile.first_name",
+                                        "profile.full_name",
+                                        "profile.role",
+                                        "profile.years_experience",
+                                        "profile.stack",
+                                        "profile.highlights",
+                                        "profile.portfolio_url",
+                                        "profile.signature",
+                                    }:
                                         return str(per_src).lower() == "manual"
                                 except Exception:
                                     pass
@@ -1312,7 +2061,9 @@ class BotService:
                                 return orig(s)
                             except Exception:
                                 return True
+
                         return _wrapped
+
                     new_when = _make_when(orig_when) if orig_key != "profile.source" else None
                     new_q = Question(
                         key=q.key,
@@ -1336,6 +2087,7 @@ class BotService:
                 else:
                     new_qs.append(q)
             return new_qs
+
         qs = _make_per_user_profile_qs()
         await self.send(chat_id, profile_intro_text(step="۱/۲", stage="پروفایل و نمونه‌کار"))
         await self._start_flow(chat_id, "user_profile", qs, mark_complete=False)
@@ -1343,25 +2095,47 @@ class BotService:
     async def _show_dashboard(self, chat_id: str) -> None:
         try:
             from .bot_ui import main_menu_keyboard, main_menu_text
-            from .per_user import user_status_text
-            from .subscriptions.plans import get_plan
             from .db import Database
+            from .per_user import user_status_text
             from .subscriptions.manager import SubscriptionManager
             from .subscriptions.zarinpal import ZarinpalConfig
+
             db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
             await db.init()
             async with db.session_factory() as s:
-                mgr = SubscriptionManager(s, zarinpal_config=ZarinpalConfig(merchant_id=str(self.store.get("zarinpal.merchant_id") or "")))
+                mgr = SubscriptionManager(
+                    s,
+                    zarinpal_config=ZarinpalConfig(
+                        merchant_id=str(self.store.get("zarinpal.merchant_id") or "")
+                    ),
+                )
                 _, plan = await mgr.effective_plan(chat_id)
                 plan_title = plan.title
             await db.dispose()
             # Strictly per-user: no global fallback
-            first = str(self.store.get(f"users.{chat_id}.profile.first_name") or self.store.get(f"users.{chat_id}.profile.full_name") or "").split()[0] if self.store.get(f"users.{chat_id}.profile.full_name") else None
-            await self.send(chat_id, main_menu_text(first_name=first, plan_title=plan_title) + "\n\n" + user_status_text(self.store, chat_id), main_menu_keyboard())
+            first = (
+                str(
+                    self.store.get(f"users.{chat_id}.profile.first_name")
+                    or self.store.get(f"users.{chat_id}.profile.full_name")
+                    or ""
+                ).split()[0]
+                if self.store.get(f"users.{chat_id}.profile.full_name")
+                else None
+            )
+            await self.send(
+                chat_id,
+                main_menu_text(first_name=first, plan_title=plan_title)
+                + "\n\n"
+                + user_status_text(self.store, chat_id),
+                main_menu_keyboard(),
+            )
         except Exception:
             from .per_user import user_status_text as _ust
+
             try:
-                await self.send(chat_id, _ust(self.store, chat_id) + "\n\n" + self._menu_hint(), self._menu_keyboard())
+                await self.send(
+                    chat_id, _ust(self.store, chat_id) + "\n\n" + self._menu_hint(), self._menu_keyboard()
+                )
             except Exception:
                 await self.send(chat_id, self._menu_hint(), self._menu_keyboard())
 
@@ -1377,9 +2151,13 @@ class BotService:
             return
         # fallback to legacy global readiness check for old installs
         state = readiness(self.store)
-        if not state["setup_completed"] or missing_steps(self.store, include_recommended=False):
+        if not state["setup_completed"] or missing_steps(
+            self.store, chat_id=chat_id, include_recommended=False
+        ):
             # If per-user done but global missing, skip legacy setup and show dashboard
-            if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(self.store, chat_id):
+            if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
+                self.store, chat_id
+            ):
                 await self._show_dashboard(chat_id)
                 return
             await self.send(
@@ -1395,38 +2173,59 @@ class BotService:
         # Premium welcome with professional menu
         try:
             from .bot_ui import main_menu_keyboard, main_menu_text
-            from .subscriptions.plans import get_plan
+
             # try to resolve user's plan title
             plan_title = None
             try:
                 from .db import Database
                 from .subscriptions.manager import SubscriptionManager
                 from .subscriptions.zarinpal import ZarinpalConfig
-                db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+
+                db = Database(
+                    str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                )
                 await db.init()
                 async with db.session_factory() as s:
-                    mgr = SubscriptionManager(s, zarinpal_config=ZarinpalConfig(merchant_id=str(self.store.get("zarinpal.merchant_id") or "")))
+                    mgr = SubscriptionManager(
+                        s,
+                        zarinpal_config=ZarinpalConfig(
+                            merchant_id=str(self.store.get("zarinpal.merchant_id") or "")
+                        ),
+                    )
                     _, plan = await mgr.effective_plan(chat_id)
                     plan_title = plan.title
                 await db.dispose()
             except Exception:
                 pass
-            first = str(self.store.get("profile.first_name") or self.store.get("profile.full_name") or "").split()[0] if self.store.get("profile.full_name") else None
-            await self.send(chat_id, main_menu_text(first_name=first, plan_title=plan_title) + "\n\n" + status_text(self.store), main_menu_keyboard())
+            first = (
+                str(
+                    self.store.get("profile.first_name") or self.store.get("profile.full_name") or ""
+                ).split()[0]
+                if self.store.get("profile.full_name")
+                else None
+            )
+            await self.send(
+                chat_id,
+                main_menu_text(first_name=first, plan_title=plan_title) + "\n\n" + status_text(self.store),
+                main_menu_keyboard(),
+            )
             return
         except Exception:
-            await self.send(chat_id, status_text(self.store) + "\n\n" + self._menu_hint(), self._menu_keyboard())
+            await self.send(
+                chat_id, status_text(self.store) + "\n\n" + self._menu_hint(), self._menu_keyboard()
+            )
 
     async def _cmd_status(self, chat_id: str) -> None:
-        text = status_text(self.store)
-        rows = sites_overview(self.store)
+        text = status_text(self.store, chat_id=chat_id)
+        rows = sites_overview(self.store, chat_id)
         sites = "\n".join(
             f"{'🟢' if row['active'] else ('✅' if row['ready'] else '⚪️')} "
             f"{escape(row['label'])}" + (" (فعال)" if row["active"] else "")
             for row in rows
         )
         text += f"\n\n<b>سایت‌ها</b>\n{sites}"
-        steps = missing_steps(self.store)
+        text += "\n\n" + self._runner(chat_id).status_text()
+        steps = missing_steps(self.store, chat_id=chat_id)
         if steps:
             text += "\n\n<b>باقی‌مانده:</b>\n" + "\n".join(f"• {escape(s)}" for s in steps)
         text += "\n\n" + tone_summary(self.store)
@@ -1450,11 +2249,14 @@ class BotService:
             text += "\n⚠️ " + escape(info.warning()) + f"\n<code>{escape(info.fix_command())}</code>"
         # Admin entry — only for owner
         from .admin import is_admin
+
         kb = self._menu_keyboard()
         if is_admin(chat_id, self.store):
             # inject admin button into keyboard
             try:
-                kb["inline_keyboard"].insert(0, [{"text": "🔐 پنل ادمین — مدیریت کامل", "callback_data": "admin:main"}])
+                kb["inline_keyboard"].insert(
+                    0, [{"text": "🔐 پنل ادمین — مدیریت کامل", "callback_data": "admin:main"}]
+                )
             except Exception:
                 pass
             text += "\n\n<i>🔐 شما ادمین هستید — <code>/admin</code> برای پنل کامل.</i>"
@@ -1463,33 +2265,77 @@ class BotService:
     # ── Admin Panel (owner only) ─────────────────────────────────────
     def _require_admin(self, chat_id: str) -> bool:
         from .admin import is_admin
+
         return is_admin(chat_id, self.store)
 
     async def _admin_stats(self) -> dict[str, Any]:
         stats: dict[str, Any] = {}
         try:
             from .db import Database
+
             db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
             await db.init()
             async with db.session_factory() as s:
                 from sqlalchemy import func, select
-                from .subscriptions.models import PaymentRow, ReferralRow, UserAccountRow
+
                 from .db import BidRow
+                from .subscriptions.models import PaymentRow, ReferralRow, UserAccountRow
+
                 # users
-                stats["users_total"] = (await s.execute(select(func.count()).select_from(UserAccountRow))).scalar() or 0
-                stats["users_active_7d"] = (await s.execute(select(func.count()).select_from(UserAccountRow).where(UserAccountRow.updated_at >= datetime.now(timezone.utc) - timedelta(days=7)))).scalar() or 0
+                stats["users_total"] = (
+                    await s.execute(select(func.count()).select_from(UserAccountRow))
+                ).scalar() or 0
+                stats["users_active_7d"] = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(UserAccountRow)
+                        .where(UserAccountRow.updated_at >= datetime.now(timezone.utc) - timedelta(days=7))
+                    )
+                ).scalar() or 0
                 # subs active (plan != free and not expired)
-                stats["subs_active"] = (await s.execute(select(func.count()).select_from(UserAccountRow).where(UserAccountRow.plan_id != "free"))).scalar() or 0
+                stats["subs_active"] = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(UserAccountRow)
+                        .where(UserAccountRow.plan_id != "free")
+                    )
+                ).scalar() or 0
                 # revenue
-                rev = (await s.execute(select(func.coalesce(func.sum(PaymentRow.amount_toman), 0)).where(PaymentRow.status == "verified"))).scalar() or 0
+                rev = (
+                    await s.execute(
+                        select(func.coalesce(func.sum(PaymentRow.amount_toman), 0)).where(
+                            PaymentRow.status == "verified"
+                        )
+                    )
+                ).scalar() or 0
                 stats["revenue_total"] = f"{int(rev):,} تومان".replace(",", "٬")
-                stats["payments_ok"] = (await s.execute(select(func.count()).select_from(PaymentRow).where(PaymentRow.status == "verified"))).scalar() or 0
-                stats["referrals_ok"] = (await s.execute(select(func.count()).select_from(ReferralRow).where(ReferralRow.status.in_(["qualified","purchased"])))).scalar() or 0
-                stats["bids_submitted"] = (await s.execute(select(func.count()).select_from(BidRow).where(BidRow.status == "submitted"))).scalar() or 0
+                stats["payments_ok"] = (
+                    await s.execute(
+                        select(func.count()).select_from(PaymentRow).where(PaymentRow.status == "verified")
+                    )
+                ).scalar() or 0
+                stats["referrals_ok"] = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(ReferralRow)
+                        .where(ReferralRow.status.in_(["qualified", "purchased"]))
+                    )
+                ).scalar() or 0
+                stats["bids_submitted"] = (
+                    await s.execute(
+                        select(func.count()).select_from(BidRow).where(BidRow.status == "submitted")
+                    )
+                ).scalar() or 0
                 # 7/30d revenue
-                for days, key in [(1,"revenue_today"),(7,"revenue_7d"),(30,"revenue_30d")]:
+                for days, key in [(1, "revenue_today"), (7, "revenue_7d"), (30, "revenue_30d")]:
                     since = datetime.now(timezone.utc) - timedelta(days=days)
-                    r = (await s.execute(select(func.coalesce(func.sum(PaymentRow.amount_toman),0)).where(PaymentRow.status=="verified", PaymentRow.verified_at >= since))).scalar() or 0
+                    r = (
+                        await s.execute(
+                            select(func.coalesce(func.sum(PaymentRow.amount_toman), 0)).where(
+                                PaymentRow.status == "verified", PaymentRow.verified_at >= since
+                            )
+                        )
+                    ).scalar() or 0
                     stats[key] = f"{int(r):,} تومان".replace(",", "٬")
             await db.dispose()
         except Exception as e:
@@ -1497,20 +2343,33 @@ class BotService:
         return stats
 
     async def _handle_admin_callback(self, chat_id: str, data: str) -> None:
+        try:
+            self._log_event(
+                "INFO", "admin", f"admin callback {data[:100]}", chat_id=str(chat_id), data=data[:300]
+            )
+        except Exception:
+            pass
         if not self._require_admin(chat_id):
+            try:
+                self._log_event(
+                    "WARNING", "admin", "admin access denied", chat_id=str(chat_id), data=data[:100]
+                )
+            except Exception:
+                pass
             await self.send(chat_id, "⛔ این بخش فقط برای ادمین (7806301378) است.")
             return
         # Routing
         try:
+            from sqlalchemy import func, select
+
             from . import admin as admin_ui
-            from sqlalchemy import select, func
             from .db import Database
-            from .subscriptions.models import PaymentRow, UserAccountRow, ReferralRow
+            from .subscriptions.models import ReferralRow, UserAccountRow
         except Exception as e:
             await self.send(chat_id, f"خطای بارگذاری پنل: {escape(str(e))}")
             return
 
-        cmd = data[len("admin:"):]
+        cmd = data[len("admin:") :]
         # Main
         if cmd == "main":
             stats = await self._admin_stats()
@@ -1520,24 +2379,45 @@ class BotService:
             parts = cmd.split(":")
             page = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
             if cmd == "users:search":
-                await self.send(chat_id, "🔍 برای جستجو: <code>/admin_search 78063</code> یا <code>/admin_set user:7806301378 plan elite</code>\nبرای دیدن جزئیات، شناسه را بفرست: <code>/admin_user 8697160216</code>")
+                await self.send(
+                    chat_id,
+                    "🔍 برای جستجو: <code>/admin_search 78063</code> یا <code>/admin_set user:7806301378 plan elite</code>\nبرای دیدن جزئیات، شناسه را بفرست: <code>/admin_user 8697160216</code>",
+                )
                 return
             # fetch page
             try:
-                db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+                db = Database(
+                    str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                )
                 await db.init()
                 async with db.session_factory() as s:
                     total = (await s.execute(select(func.count()).select_from(UserAccountRow))).scalar() or 0
                     limit = 6
-                    offset = (page-1)*limit
-                    rows_q = await s.execute(select(UserAccountRow).order_by(UserAccountRow.id.desc()).limit(limit).offset(offset))
+                    offset = (page - 1) * limit
+                    rows_q = await s.execute(
+                        select(UserAccountRow).order_by(UserAccountRow.id.desc()).limit(limit).offset(offset)
+                    )
                     rows = rows_q.scalars().all()
                     ui_rows = []
                     for r in rows:
                         exp = r.plan_expires_at.strftime("%Y-%m-%d") if r.plan_expires_at else "—"
-                        ui_rows.append({"chat_id": r.telegram_chat_id, "username": r.telegram_username, "plan_id": r.plan_id, "expires": exp, "is_active": r.is_active, "referral_code": r.referral_code, "referred_by": r.referred_by})
+                        ui_rows.append(
+                            {
+                                "chat_id": r.telegram_chat_id,
+                                "username": r.telegram_username,
+                                "plan_id": r.plan_id,
+                                "expires": exp,
+                                "is_active": r.is_active,
+                                "referral_code": r.referral_code,
+                                "referred_by": r.referred_by,
+                            }
+                        )
                     has_more = offset + limit < total
-                    await self.send(chat_id, admin_ui.users_text(ui_rows, total, page), admin_ui.users_keyboard(ui_rows, page, has_more))
+                    await self.send(
+                        chat_id,
+                        admin_ui.users_text(ui_rows, total, page),
+                        admin_ui.users_keyboard(ui_rows, page, has_more),
+                    )
                 await db.dispose()
             except Exception as e:
                 await self.send(chat_id, f"خطا: {escape(str(e))}")
@@ -1546,24 +2426,41 @@ class BotService:
             # admin:user:chat_id  or admin:user:plan:chat_id etc
             parts = cmd.split(":")
             # actions with 3 parts: user:action:chat_id
-            if len(parts) == 3 and parts[1] in {"plan","extend","toggle","delete","bonus"}:
+            if len(parts) == 3 and parts[1] in {"plan", "extend", "toggle", "delete", "bonus"}:
                 action, target = parts[1], parts[2]
                 if action == "plan":
-                    await self.send(chat_id, f"برای تغییر پلن کاربر <code>{escape(target)}</code>:\n<code>/admin_set user:{target} plan elite</code> یا free/starter/pro\nمثال: <code>/admin_set user:{target} plan pro</code>")
+                    await self.send(
+                        chat_id,
+                        f"برای تغییر پلن کاربر <code>{escape(target)}</code>:\n<code>/admin_set user:{target} plan elite</code> یا free/starter/pro\nمثال: <code>/admin_set user:{target} plan pro</code>",
+                    )
                     return
                 if action == "extend":
-                    await self.send(chat_id, f"تمدید برای <code>{escape(target)}</code>:\n<code>/admin_set user:{target} extend 30</code> → ۳۰ روز\n<code>/admin_set user:{target} extend_bonus 7 starter</code>")
+                    await self.send(
+                        chat_id,
+                        f"تمدید برای <code>{escape(target)}</code>:\n<code>/admin_set user:{target} extend 30</code> → ۳۰ روز\n<code>/admin_set user:{target} extend_bonus 7 starter</code>",
+                    )
                     return
                 if action == "toggle":
                     try:
-                        db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+                        db = Database(
+                            str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                        )
                         await db.init()
                         async with db.session_factory() as s:
-                            row = (await s.execute(select(UserAccountRow).where(UserAccountRow.telegram_chat_id==str(target)))).scalar_one_or_none()
+                            row = (
+                                await s.execute(
+                                    select(UserAccountRow).where(
+                                        UserAccountRow.telegram_chat_id == str(target)
+                                    )
+                                )
+                            ).scalar_one_or_none()
                             if row:
                                 row.is_active = not row.is_active
                                 await s.commit()
-                                await self.send(chat_id, f"{'✅ فعال شد' if row.is_active else '🚫 مسدود شد'}: {escape(target)}")
+                                await self.send(
+                                    chat_id,
+                                    f"{'✅ فعال شد' if row.is_active else '🚫 مسدود شد'}: {escape(target)}",
+                                )
                             else:
                                 await self.send(chat_id, "کاربر یافت نشد.")
                         await db.dispose()
@@ -1571,19 +2468,30 @@ class BotService:
                         await self.send(chat_id, f"خطا: {escape(str(e))}")
                     return
                 if action == "delete":
-                    await self.send(chat_id, f"⚠️ حذف کاربر <code>{escape(target)}</code> قطعی است:\n<code>/admin_set user:{target} delete yes</code>")
+                    await self.send(
+                        chat_id,
+                        f"⚠️ حذف کاربر <code>{escape(target)}</code> قطعی است:\n<code>/admin_set user:{target} delete yes</code>",
+                    )
                     return
                 if action == "bonus":
-                    await self.send(chat_id, f"هدیه روز: <code>/admin_set user:{target} bonus 7 pro</code> → ۷ روز حرفه‌ای")
+                    await self.send(
+                        chat_id, f"هدیه روز: <code>/admin_set user:{target} bonus 7 pro</code> → ۷ روز حرفه‌ای"
+                    )
                     return
             # view user detail: admin:user:CHATID
-            if len(parts)==2:
+            if len(parts) == 2:
                 target = parts[1]
                 try:
-                    db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+                    db = Database(
+                        str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                    )
                     await db.init()
                     async with db.session_factory() as s:
-                        row = (await s.execute(select(UserAccountRow).where(UserAccountRow.telegram_chat_id==str(target)))).scalar_one_or_none()
+                        row = (
+                            await s.execute(
+                                select(UserAccountRow).where(UserAccountRow.telegram_chat_id == str(target))
+                            )
+                        ).scalar_one_or_none()
                         if not row:
                             await self.send(chat_id, "کاربر یافت نشد.")
                         else:
@@ -1593,15 +2501,21 @@ class BotService:
                                 "first_name": row.telegram_first_name,
                                 "plan_id": row.plan_id,
                                 "is_active": row.is_active,
-                                "started": row.plan_started_at.strftime("%Y-%m-%d %H:%M") if row.plan_started_at else None,
-                                "expires": row.plan_expires_at.strftime("%Y-%m-%d %H:%M") if row.plan_expires_at else None,
+                                "started": row.plan_started_at.strftime("%Y-%m-%d %H:%M")
+                                if row.plan_started_at
+                                else None,
+                                "expires": row.plan_expires_at.strftime("%Y-%m-%d %H:%M")
+                                if row.plan_expires_at
+                                else None,
                                 "referral_code": row.referral_code,
                                 "referred_by": row.referred_by,
                                 "total_bids": row.total_bids,
                                 "successful_bids": row.successful_bids,
                                 "created": row.created_at.strftime("%Y-%m-%d") if row.created_at else None,
                             }
-                            await self.send(chat_id, admin_ui.user_detail_text(u), admin_ui.user_detail_keyboard(target))
+                            await self.send(
+                                chat_id, admin_ui.user_detail_text(u), admin_ui.user_detail_keyboard(target)
+                            )
                     await db.dispose()
                 except Exception as e:
                     await self.send(chat_id, f"خطا: {escape(str(e))}")
@@ -1610,114 +2524,264 @@ class BotService:
             # plan list or single plan actions
             if cmd == "plans":
                 from .subscriptions.plans import all_plans as _all
-                plans = [{"id":p.id,"title":p.title,"tagline":p.tagline,"price_toman":p.price_toman,"period_days":p.period_days,"badge":p.badge,"limits":p.limits.__dict__, "features": p.features} for p in _all()]
-                overrides = {k.replace("admin.plans.",""): self.store.get(k) for k in [f"admin.plans.{p['id']}.price_toman" for p in plans] if self.store.get(k) is not None}
+
+                plans = [
+                    {
+                        "id": p.id,
+                        "title": p.title,
+                        "tagline": p.tagline,
+                        "price_toman": p.price_toman,
+                        "period_days": p.period_days,
+                        "badge": p.badge,
+                        "limits": p.limits.__dict__,
+                        "features": p.features,
+                    }
+                    for p in _all()
+                ]
+                overrides = {
+                    k.replace("admin.plans.", ""): self.store.get(k)
+                    for k in [f"admin.plans.{p['id']}.price_toman" for p in plans]
+                    if self.store.get(k) is not None
+                }
                 # also collect limit overrides
                 for p in plans:
-                    for f in ["max_bids_per_hour","max_bids_per_day","max_bids_per_month","min_seconds_between_bids","max_active_sites"]:
+                    for f in [
+                        "max_bids_per_hour",
+                        "max_bids_per_day",
+                        "max_bids_per_month",
+                        "min_seconds_between_bids",
+                        "max_active_sites",
+                    ]:
                         v = self.store.get(f"admin.plans.{p['id']}.limits.{f}")
                         if v is not None:
                             overrides.setdefault(f"{p['id']}_limits", {})[f] = v
-                await self.send(chat_id, admin_ui.plans_admin_text(plans, overrides), admin_ui.plans_admin_keyboard(plans))
+                await self.send(
+                    chat_id, admin_ui.plans_admin_text(plans, overrides), admin_ui.plans_admin_keyboard(plans)
+                )
                 return
             # single plan view / actions
             parts = cmd.split(":")
-            if len(parts)==2:
+            if len(parts) == 2:
                 pid = parts[1]
                 if pid == "new":
-                    await self.send(chat_id, "پلن سفارشی: <code>/admin_set plan:custom price 450000</code> سپس <code>/admin_set plan:custom title \"پلن ویژه\"</code>")
+                    await self.send(
+                        chat_id,
+                        'پلن سفارشی: <code>/admin_set plan:custom price 450000</code> سپس <code>/admin_set plan:custom title "پلن ویژه"</code>',
+                    )
                     return
                 from .subscriptions.plans import get_plan
+
                 try:
                     p = get_plan(pid)
-                    plan_dict = {"id":p.id,"title":p.title,"tagline":p.tagline,"price_toman":p.price_toman,"period_days":p.period_days,"badge":p.badge,"limits":p.limits.__dict__,"features":p.features}
+                    plan_dict = {
+                        "id": p.id,
+                        "title": p.title,
+                        "tagline": p.tagline,
+                        "price_toman": p.price_toman,
+                        "period_days": p.period_days,
+                        "badge": p.badge,
+                        "limits": p.limits.__dict__,
+                        "features": p.features,
+                    }
                     ov = {}
                     # gather overrides for this plan
                     for k in [f"admin.plans.{pid}.price_toman", f"admin.plans.{pid}.period_days"]:
                         v = self.store.get(k)
                         if v is not None:
-                            ov[pid] = ov.get(pid,{})
+                            ov[pid] = ov.get(pid, {})
                             ov[pid][k.split(".")[-1]] = v
-                    for f in ["max_bids_per_hour","max_bids_per_day","max_bids_per_month","min_seconds_between_bids","max_active_sites"]:
+                    for f in [
+                        "max_bids_per_hour",
+                        "max_bids_per_day",
+                        "max_bids_per_month",
+                        "min_seconds_between_bids",
+                        "max_active_sites",
+                    ]:
                         v = self.store.get(f"admin.plans.{pid}.limits.{f}")
                         if v is not None:
-                            ov.setdefault(f"{pid}_limits", {})[f]=v
-                    await self.send(chat_id, admin_ui.single_plan_text(plan_dict, ov), admin_ui.single_plan_keyboard(pid))
+                            ov.setdefault(f"{pid}_limits", {})[f] = v
+                    await self.send(
+                        chat_id, admin_ui.single_plan_text(plan_dict, ov), admin_ui.single_plan_keyboard(pid)
+                    )
                 except Exception as e:
                     await self.send(chat_id, f"پلن نامعتبر: {escape(str(e))}")
                 return
-            if len(parts)==3:
+            if len(parts) == 3:
                 _, field, pid = parts
                 if field == "price":
-                    await self.send(chat_id, f"قیمت جدید برای <b>{esc(pid)}</b> را بفرست:\n<code>/admin_set plan:{pid} price 350000</code>")
+                    self.store.set(f"admin.pending_input:{chat_id}", f"admin.plans.{pid}.price_toman")
+                    await self.send(
+                        chat_id,
+                        f"💰 قیمت جدید برای <b>{esc(pid)}</b> را بفرست (عدد به تومان):\nمثلا <code>350000</code>\nلغو: /cancel\nیا دستی: <code>/admin_set plan:{pid} price 350000</code>",
+                    )
                     return
                 if field == "period":
-                    await self.send(chat_id, f"دوره جدید (روز): <code>/admin_set plan:{pid} period 30</code>")
+                    self.store.set(f"admin.pending_input:{chat_id}", f"admin.plans.{pid}.period_days")
+                    await self.send(
+                        chat_id,
+                        f"📅 دوره جدید برای <b>{esc(pid)}</b> (روز) را بفرست:\nمثلا <code>30</code>\nلغو: /cancel\nیا دستی: <code>/admin_set plan:{pid} period 30</code>",
+                    )
                     return
                 if field == "limits":
-                    await self.send(chat_id, f"سقف‌ها: <code>/admin_set plan:{pid} limits max_bids_per_hour 20</code>\nیا <code>/admin_set plan:{pid} limits max_bids_per_day 100</code>")
+                    await self.send(
+                        chat_id,
+                        f"سقف‌ها برای <b>{esc(pid)}</b> — یکی را انتخاب کن یا دستی بفرست:\n<code>/admin_set plan:{pid} limits max_bids_per_hour 20</code>\n<code>/admin_set plan:{pid} limits max_bids_per_day 100</code>\nبرای تغییر سریع، فقط عدد را بفرست و من از تو می‌پرسم کدام سقف.",
+                        {
+                            "inline_keyboard": [
+                                [
+                                    {
+                                        "text": "⚡ در ساعت",
+                                        "callback_data": f"admin:plan:limit:max_bids_per_hour:{pid}",
+                                    },
+                                    {
+                                        "text": "📅 در روز",
+                                        "callback_data": f"admin:plan:limit:max_bids_per_day:{pid}",
+                                    },
+                                ],
+                                [
+                                    {
+                                        "text": "📆 در ماه",
+                                        "callback_data": f"admin:plan:limit:max_bids_per_month:{pid}",
+                                    },
+                                    {
+                                        "text": "⏱ تاخیر",
+                                        "callback_data": f"admin:plan:limit:min_seconds_between_bids:{pid}",
+                                    },
+                                ],
+                                [{"text": "◀️ بازگشت", "callback_data": f"admin:plan:{pid}"}],
+                            ]
+                        },
+                    )
                     return
+                if field == "limit":
+                    # 4-part: admin:plan:limit:max_bids_per_hour:starter -> handled here
+                    full_parts = cmd.split(":")
+                    if len(full_parts) == 4:
+                        _, _, limit_field, target_pid = full_parts
+                        self.store.set(
+                            f"admin.pending_input:{chat_id}", f"admin.plans.{target_pid}.limits.{limit_field}"
+                        )
+                        await self.send(
+                            chat_id,
+                            f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\nلغو: /cancel",
+                        )
+                        return
                 if field == "recommend":
                     cur = self.store.get(f"admin.plans.{pid}.recommended")
                     new = not bool(cur) if cur is not None else True
                     # simplified: store flag
                     self.store.set(f"admin.plans.{pid}.recommended", new)
-                    await self.send(chat_id, f"{'⭐ پیشنهاد ویژه شد' if new else 'حذف از پیشنهاد ویژه'}: {esc(pid)}")
+                    self._log_admin_action(chat_id, "plan:recommend", plan=pid, recommended=str(new))
+                    await self.send(
+                        chat_id, f"{'⭐ پیشنهاد ویژه شد' if new else 'حذف از پیشنهاد ویژه'}: {esc(pid)}"
+                    )
                     return
+            if len(parts) == 4 and parts[1] == "limit":
+                # admin:plan:limit:max_bids_per_hour:starter
+                _, _, limit_field, target_pid = parts
+                self.store.set(
+                    f"admin.pending_input:{chat_id}", f"admin.plans.{target_pid}.limits.{limit_field}"
+                )
+                await self.send(
+                    chat_id,
+                    f"مقدار جدید برای <b>{esc(limit_field)}</b> در پلن <b>{esc(target_pid)}</b> را بفرست (عدد):\nلغو: /cancel",
+                )
+                return
         if cmd == "revenue":
             await self.send(chat_id, admin_ui.revenue_text(self.store), admin_ui.revenue_keyboard())
             return
         if cmd.startswith("rev:"):
             sub = cmd.split(":")[1]
             if sub == "ratio":
-                await self.send(chat_id, "نسبت داخل بازه (۰٫۱ تا ۱٫۰) یا درصد تخفیف بودجه ثابت:\n<code>/admin_set pricing.ratio 0.5</code> یا <code>/admin_set pricing.bid_percent 60</code>")
+                await self.send(
+                    chat_id,
+                    "نسبت داخل بازه (۰٫۱ تا ۱٫۰) یا درصد تخفیف بودجه ثابت:\n<code>/admin_set pricing.ratio 0.5</code> یا <code>/admin_set pricing.bid_percent 60</code>",
+                )
                 return
             if sub == "strategy":
-                await self.send(chat_id, "استراتژی: <code>/admin_set pricing.strategy midpoint_round</code>\nگزینه‌ها: midpoint_round / aggressive_low / premium_high / fixed")
+                await self.send(
+                    chat_id,
+                    "استراتژی: <code>/admin_set pricing.strategy midpoint_round</code>\nگزینه‌ها: midpoint_round / aggressive_low / premium_high / fixed",
+                )
                 return
             if sub == "commission":
-                await self.send(chat_id, "کمیسیون پلتفرم ٪: <code>/admin_set admin.revenue.commission_percent 10</code>")
+                await self.send(
+                    chat_id, "کمیسیون پلتفرم ٪: <code>/admin_set admin.revenue.commission_percent 10</code>"
+                )
                 return
             if sub == "promo":
-                await self.send(chat_id, "کد تخفیف: <code>/admin_set admin.promo.active_code WELCOME10</code> و درصد: <code>/admin_set admin.promo.discount_percent 10</code>")
+                await self.send(
+                    chat_id,
+                    "کد تخفیف: <code>/admin_set admin.promo.active_code WELCOME10</code> و درصد: <code>/admin_set admin.promo.discount_percent 10</code>",
+                )
                 return
         if cmd == "gateways":
             await self.send(chat_id, admin_ui.gateways_text(self.store), admin_ui.gateways_keyboard())
             return
         if cmd.startswith("gw:"):
             gid = cmd.split(":")[1]
-            await self.send(chat_id, f"مرچنت {esc(gid)}:\n<code>/admin_set payments.{gid}.merchant_id YOUR_MERCHANT</code>\nسندباکس: <code>/admin_set payments.{gid}.sandbox 1</code>")
+            await self.send(
+                chat_id,
+                f"مرچنت {esc(gid)}:\n<code>/admin_set payments.{gid}.merchant_id YOUR_MERCHANT</code>\nسندباکس: <code>/admin_set payments.{gid}.sandbox 1</code>",
+            )
             return
         if cmd == "referrals":
             # stats
             try:
-                db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+                db = Database(
+                    str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                )
                 await db.init()
                 async with db.session_factory() as s:
                     total = (await s.execute(select(func.count()).select_from(ReferralRow))).scalar() or 0
-                    qual = (await s.execute(select(func.count()).select_from(ReferralRow).where(ReferralRow.status.in_(["qualified","purchased"])))).scalar() or 0
-                    purch = (await s.execute(select(func.count()).select_from(ReferralRow).where(ReferralRow.status=="purchased"))).scalar() or 0
+                    qual = (
+                        await s.execute(
+                            select(func.count())
+                            .select_from(ReferralRow)
+                            .where(ReferralRow.status.in_(["qualified", "purchased"]))
+                        )
+                    ).scalar() or 0
+                    purch = (
+                        await s.execute(
+                            select(func.count())
+                            .select_from(ReferralRow)
+                            .where(ReferralRow.status == "purchased")
+                        )
+                    ).scalar() or 0
                     stats = {"total": total, "qualified": qual, "purchased": purch}
                 await db.dispose()
             except Exception:
                 stats = {}
-            await self.send(chat_id, admin_ui.referrals_text(self.store, stats), admin_ui.referrals_keyboard())
+            await self.send(
+                chat_id, admin_ui.referrals_text(self.store, stats), admin_ui.referrals_keyboard()
+            )
             return
         if cmd.startswith("ref:"):
             sub = cmd.split(":")[1]
             if sub == "milestones":
-                await self.send(chat_id, "میل‌استون‌ها JSON:\n<code>/admin_set admin.referrals.milestones [{\"count\":3,\"days\":7,\"plan\":\"starter\"}]</code>")
+                await self.send(
+                    chat_id,
+                    'میل‌استون‌ها JSON:\n<code>/admin_set admin.referrals.milestones [{"count":3,"days":7,"plan":"starter"}]</code>',
+                )
                 return
             if sub == "bonus":
-                await self.send(chat_id, "پاداش خرید معرف: <code>/admin_set admin.referrals.purchase_bonus_days 7</code>")
+                await self.send(
+                    chat_id, "پاداش خرید معرف: <code>/admin_set admin.referrals.purchase_bonus_days 7</code>"
+                )
                 return
             if sub == "list":
                 try:
-                    db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+                    db = Database(
+                        str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                    )
                     await db.init()
                     async with db.session_factory() as s:
-                        rows = (await s.execute(select(ReferralRow).order_by(ReferralRow.id.desc()).limit(8))).scalars().all()
-                        txt = "<b>آخرین دعوت‌ها</b>\n"+hr()+"\n" if rows else "هنوز دعوتی نیست."
+                        rows = (
+                            (await s.execute(select(ReferralRow).order_by(ReferralRow.id.desc()).limit(8)))
+                            .scalars()
+                            .all()
+                        )
+                        txt = "<b>آخرین دعوت‌ها</b>\n" + hr() + "\n" if rows else "هنوز دعوتی نیست."
                         for r in rows:
                             txt += f"<code>{esc(r.inviter_chat_id)}</code> → <code>{esc(r.invitee_chat_id)}</code> · {esc(r.status)}\n"
                         await self.send(chat_id, txt)
@@ -1728,9 +2792,11 @@ class BotService:
         if cmd == "reports":
             stats = await self._admin_stats()
             # enrich
-            total_users = stats.get("users_total",0)
-            subs = stats.get("subs_active",0)
-            conv = f"{(int(subs)/max(int(total_users),1)*100):.1f}٪" if str(total_users).isdigit() else "—"
+            total_users = stats.get("users_total", 0)
+            subs = stats.get("subs_active", 0)
+            conv = (
+                f"{(int(subs) / max(int(total_users), 1) * 100):.1f}٪" if str(total_users).isdigit() else "—"
+            )
             stats["conversion_rate"] = conv
             await self.send(chat_id, admin_ui.reports_text(stats), admin_ui.reports_keyboard())
             return
@@ -1738,10 +2804,16 @@ class BotService:
             sub = cmd.split(":")[1]
             if sub == "csv":
                 which = cmd.split(":")[2] if ":" in cmd[8:] else "users"
-                await self.send(chat_id, f"در حال تولید CSV <b>{esc(which)}</b>...\nبرای دانلود دستی: روی سرور <code>sqlite3 data/bidpilot.sqlite3 \"SELECT * FROM user_accounts;\" > export.csv</code>")
+                await self.send(
+                    chat_id,
+                    f'در حال تولید CSV <b>{esc(which)}</b>...\nبرای دانلود دستی: روی سرور <code>sqlite3 data/bidpilot.sqlite3 "SELECT * FROM user_accounts;" > export.csv</code>',
+                )
                 return
             if sub == "chart":
-                await self.send(chat_id, "نمودار ۷روزه (درآمد/ثبت‌نام) بزودی — فعلاً از <b>Reports</b> بخش درآمد روزانه را ببینید.")
+                await self.send(
+                    chat_id,
+                    "نمودار ۷روزه (درآمد/ثبت‌نام) بزودی — فعلاً از <b>Reports</b> بخش درآمد روزانه را ببینید.",
+                )
                 return
         if cmd == "system":
             await self.send(chat_id, admin_ui.system_text(self.store), admin_ui.system_keyboard())
@@ -1749,30 +2821,50 @@ class BotService:
         if cmd.startswith("sys:"):
             sub = cmd.split(":")[1]
             if sub == "poll":
-                await self.send(chat_id, "پولینگ: <code>/admin_set runtime.poll_interval_seconds 120</code> و جیتر <code>/admin_set runtime.jitter_seconds 30</code>")
+                await self.send(
+                    chat_id,
+                    "پولینگ: <code>/admin_set runtime.poll_interval_seconds 120</code> و جیتر <code>/admin_set runtime.jitter_seconds 30</code>",
+                )
                 return
             if sub == "mode":
                 cur = self.store.get("runtime.submit_mode") or "dry_run"
                 nxt = "live" if cur == "dry_run" else "dry_run"
                 self.store.set("runtime.submit_mode", nxt)
+                self._log_admin_action(chat_id, "sys:mode", old=cur, new=nxt)
                 await self.send(chat_id, f"حالت ارسال → <b>{esc(nxt)}</b>")
                 return
             if sub == "llm":
-                await self.send(chat_id, "LLM: <code>/admin_set llm.provider groq</code> و مدل <code>/admin_set llm.model openai/gpt-oss-120b</code>")
+                await self.send(
+                    chat_id,
+                    "LLM: <code>/admin_set llm.provider groq</code> و مدل <code>/admin_set llm.model openai/gpt-oss-120b</code>",
+                )
                 return
             if sub == "proxy":
-                await self.send(chat_id, "پروکسی: <code>/admin_set network.proxy http://127.0.0.1:10809</code> یا <code>off</code>")
+                await self.send(
+                    chat_id,
+                    "پروکسی: <code>/admin_set network.proxy http://127.0.0.1:10809</code> یا <code>off</code>",
+                )
                 return
             if sub == "filters":
-                await self.send(chat_id, "فیلترها: <code>/admin_set filters.require_budget true</code> / <code>filters.require_skill_match</code>")
+                await self.send(
+                    chat_id,
+                    "فیلترها: <code>/admin_set filters.require_budget true</code> / <code>filters.require_skill_match</code>",
+                )
                 return
             if sub == "site":
-                await self.send(chat_id, "سایت فعال: <code>/admin_set marketplace.name parscoders</code> (یا ponisha/karlancer)")
+                await self.send(
+                    chat_id,
+                    "سایت فعال: <code>/admin_set marketplace.name parscoders</code> (یا ponisha/karlancer)",
+                )
                 return
             if sub == "maintenance":
                 cur = self.store.get_bool("admin.maintenance")
                 self.store.set("admin.maintenance", not cur)
-                await self.send(chat_id, f"حالت نگهداری: {'🔴 روشن — کاربران عادی بلاک می‌شوند' if not cur else '🟢 خاموش'}")
+                self._log_admin_action(chat_id, "sys:maintenance", old=str(cur), new=str(not cur))
+                await self.send(
+                    chat_id,
+                    f"حالت نگهداری: {'🔴 روشن — کاربران عادی بلاک می‌شوند' if not cur else '🟢 خاموش'}",
+                )
                 return
         if cmd == "advanced":
             await self.send(chat_id, admin_ui.advanced_text(self.store), admin_ui.advanced_keyboard())
@@ -1780,16 +2872,29 @@ class BotService:
         if cmd.startswith("adv:"):
             sub = cmd.split(":")[1]
             if sub == "logs":
-                await self.send(chat_id, "لاگ: روی سرور <code>tail -f data/bidpilot.log</code> یا <code>bidpilot doctor</code>")
+                # Redirect to new professional logs center
+                try:
+                    self._refresh_logging()
+                except Exception:
+                    pass
+                await self.send(chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store))
                 return
             if sub == "cleanup":
-                await self.send(chat_id, "پاکسازی: <code>/admin_set admin.adv.cleanup yes</code> (فعلاً دستی روی سرور انجام می‌شود)")
+                await self.send(
+                    chat_id,
+                    "پاکسازی: <code>/admin_set admin.adv.cleanup yes</code> (فعلاً دستی روی سرور انجام می‌شود)",
+                )
                 return
             if sub == "addadmin":
-                await self.send(chat_id, "افزودن ادمین دوم: <code>/admin_set admin.extra_ids 123456,789012</code>")
+                await self.send(
+                    chat_id, "افزودن ادمین دوم: <code>/admin_set admin.extra_ids 123456,789012</code>"
+                )
                 return
         if cmd == "broadcast":
-            await self.send(chat_id, "📢 پیام همگانی: <code>/broadcast سلام — آپدیت جدید ...</code>\nهمه کاربران فعال پیام را دریافت می‌کنند.")
+            await self.send(
+                chat_id,
+                "📢 پیام همگانی: <code>/broadcast سلام — آپدیت جدید ...</code>\nهمه کاربران فعال پیام را دریافت می‌کنند.",
+            )
             return
         if cmd.startswith("broadcast:"):
             # admin:broadcast:confirm:123
@@ -1799,18 +2904,26 @@ class BotService:
                     await self.send(chat_id, "پیام همگانی یافت نشد — دوباره <code>/broadcast</code> بفرست.")
                     return
                 # send to all users
+                from sqlalchemy import select
+
                 from .db import Database
                 from .subscriptions.models import UserAccountRow
-                from sqlalchemy import select
-                await self.send(chat_id, f"⏳ در حال ارسال به همه کاربران... \n<code>{esc(str(pending)[:200])}...</code>")
-                db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+
+                await self.send(
+                    chat_id, f"⏳ در حال ارسال به همه کاربران... \n<code>{esc(str(pending)[:200])}...</code>"
+                )
+                db = Database(
+                    str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                )
                 await db.init()
                 count = 0
                 async with db.session_factory() as s:
                     rows = (await s.execute(select(UserAccountRow.telegram_chat_id))).scalars().all()
                     for uid in rows:
                         try:
-                            await self.send(str(uid), f"📢 <b>پیام از تیم BidPilot</b>\n{hr()}\n{esc(str(pending))}")
+                            await self.send(
+                                str(uid), f"📢 <b>پیام از تیم BidPilot</b>\n{hr()}\n{esc(str(pending))}"
+                            )
                             count += 1
                             await asyncio.sleep(0.05)
                         except Exception:
@@ -1819,16 +2932,193 @@ class BotService:
                 self.store.delete("admin.pending_broadcast")
                 await self.send(chat_id, f"✅ پیام همگانی به {count} کاربر ارسال شد.")
                 return
+        if cmd == "logs" or cmd.startswith("logs:"):
+            # ── Professional logging center ──
+            if cmd == "logs":
+                try:
+                    self._refresh_logging()
+                except Exception:
+                    pass
+                await self.send(chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store))
+                return
+            if cmd == "logs:toggle":
+                try:
+                    from .logging_utils import get_logging_level, is_logging_enabled, set_logging_enabled
+
+                    cur = is_logging_enabled(self.store)
+                    set_logging_enabled(self.store, not cur)
+                    self._refresh_logging()
+                    purge_note = ""
+                    if cur:  # just switched OFF -> say what was cleaned
+                        from .logging_utils import LAST_PURGE
+
+                        purge_note = f"\n🧹 {LAST_PURGE['removed']} فایل لاگ/دیباگ پاک شد."
+                        if LAST_PURGE["locked"]:
+                            purge_note += f" ⚠️ {LAST_PURGE['locked']} فایل را سیستم‌عامل قفل کرده بود (محتوایش خالی شد؛ با خاموش/روشن‌کردن ربات پاک می‌شود)."
+                    await self.send(
+                        chat_id,
+                        f"{'🟢 لاگ فعال شد' if not cur else '🔴 لاگ غیرفعال شد'} — سطح: <code>{escape(get_logging_level(self.store))}</code>\n<i>از این لحظه همه جزئیات {'ثبت می‌شود' if not cur else 'دیگر ثبت نمی‌شود'}.</i>{purge_note}",
+                    )
+                    await self.send(
+                        chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store)
+                    )
+                    self._log_admin_action(chat_id, "logs:toggle", enabled=str(not cur))
+                except Exception as e:
+                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                return
+            if cmd.startswith("logs:level:"):
+                try:
+                    lvl = cmd.split(":")[2].upper()
+                    from .logging_utils import set_logging_level
+
+                    set_logging_level(self.store, lvl)
+                    self._refresh_logging()
+                    desc = {
+                        "DEBUG": "همه جزئیات حتی ریزترین خطاها",
+                        "INFO": "رویدادهای مهم",
+                        "WARNING": "فقط هشدارها",
+                        "ERROR": "فقط خطاهای بحرانی",
+                    }.get(lvl, lvl)
+                    await self.send(chat_id, f"✅ سطح لاگ → <b>{escape(lvl)}</b>\n<i>{escape(desc)}</i>")
+                    await self.send(
+                        chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store)
+                    )
+                    self._log_admin_action(chat_id, "logs:level", level=lvl)
+                except Exception as e:
+                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                return
+            if cmd == "logs:tail" or cmd.startswith("logs:tail:"):
+                try:
+                    from .logging_utils import tail_logs
+
+                    lvl = None
+                    if cmd.count(":") == 2:
+                        lvl = cmd.split(":")[2].upper()
+                    lines = tail_logs(
+                        n=50, level=lvl if lvl in ("ERROR", "WARNING", "INFO", "DEBUG", "CRITICAL") else None
+                    )
+                    if not lines:
+                        await self.send(
+                            chat_id,
+                            "📭 هنوز لاگی ثبت نشده — اول «فعال کردن لاگ» را بزن و چند دستور امتحان کن.",
+                            admin_ui.logs_keyboard(self.store),
+                        )
+                    else:
+                        text = "\n".join(lines)
+                        if len(text) > 3800:
+                            import tempfile
+                            from pathlib import Path as _P
+
+                            tmp = _P(tempfile.gettempdir()) / f"bidpilot-tail-{chat_id}.log"
+                            try:
+                                tmp.write_text(text, encoding="utf-8")
+                                await self.api.send_document(
+                                    chat_id,
+                                    tmp,
+                                    caption=f"📜 {len(lines)} خط آخر" + (f" — سطح {lvl}" if lvl else ""),
+                                )
+                                tmp.unlink(missing_ok=True)
+                            except Exception:
+                                await self.send(
+                                    chat_id,
+                                    f"<pre>{escape(text[:3800])}</pre>\n<i>... ادامه دارد — {len(lines)} خط</i>",
+                                    admin_ui.logs_keyboard(self.store),
+                                )
+                        else:
+                            await self.send(
+                                chat_id,
+                                f"<b>📜 {len(lines)} خط آخر"
+                                + (f" — {escape(lvl)}" if lvl else "")
+                                + "</b>\n<pre>"
+                                + escape(text)
+                                + "</pre>",
+                                admin_ui.logs_keyboard(self.store),
+                            )
+                    self._log_event(
+                        "DEBUG",
+                        "admin",
+                        f"view tail {lvl or 'all'}",
+                        chat_id=str(chat_id),
+                        lines=str(len(lines)),
+                    )
+                except Exception as e:
+                    await self.send(chat_id, f"خطا در نمایش لاگ: {escape(str(e))}")
+                return
+            if cmd == "logs:clear:ask":
+                await self.send(
+                    chat_id, admin_ui.logs_clear_confirm_text(), admin_ui.logs_clear_confirm_keyboard()
+                )
+                return
+            if cmd == "logs:clear:yes":
+                try:
+                    from .logging_utils import clear_logs
+
+                    stats = clear_logs(self.store)
+                    await self.send(
+                        chat_id,
+                        f"🧹 لاگ‌ها پاک شد — {stats.get('lines', 0)} خط ({stats.get('size', 0)} بایت) حذف شد.\n<i>لاگ‌نویسی ادامه دارد.</i>",
+                        admin_ui.logs_keyboard(self.store),
+                    )
+                    self._log_admin_action(
+                        chat_id,
+                        "logs:clear",
+                        cleared_lines=str(stats.get("lines")),
+                        cleared_size=str(stats.get("size")),
+                    )
+                except Exception as e:
+                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                return
+            if cmd == "logs:download":
+                try:
+                    from pathlib import Path as _P
+
+                    from .logging_utils import get_log_stats
+
+                    stats = get_log_stats(self.store)
+                    target = _P(stats["file"])
+                    if not target.exists():
+                        await self.send(
+                            chat_id,
+                            "📭 فایلی برای دانلود نیست — هنوز لاگی ثبت نشده.",
+                            admin_ui.logs_keyboard(self.store),
+                        )
+                        return
+                    await self.api.send_document(
+                        chat_id,
+                        target,
+                        caption=f"📜 BidPilot logs — {stats['lines']} خط · {stats['size_mb']} MB · سطح {stats['level']}",
+                    )
+                    self._log_event(
+                        "INFO",
+                        "admin",
+                        "download logs",
+                        chat_id=str(chat_id),
+                        file=str(target),
+                        size=str(stats["size"]),
+                    )
+                except Exception as e:
+                    log.exception("log download failed")
+                    await self.send(chat_id, f"❌ دانلود ناموفق: {escape(str(e))}")
+                return
+            await self.send(chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store))
+            return
         await self.send(chat_id, "دستور ادمین نامعتبر.", admin_ui.admin_main_keyboard())
 
     async def _handle_admin_set(self, chat_id: str, rest: str) -> None:
+        try:
+            self._log_event("INFO", "admin", f"admin_set {rest[:150]}", chat_id=str(chat_id), rest=rest[:300])
+        except Exception:
+            pass
         if not rest or " " not in rest.strip():
-            await self.send(chat_id, "<b>فرمت:</b> <code>/admin_set &lt;key&gt; &lt;value&gt;</code>\nنمونه‌ها:\n"
-                                      "<code>/admin_set pricing.ratio 0.4</code>\n"
-                                      "<code>/admin_set admin.revenue.commission_percent 12</code>\n"
-                                      "<code>/admin_set plan:starter price 350000</code> (میانبر)\n"
-                                      "<code>/admin_set user:8697160216 plan elite</code>\n"
-                                      "<code>/admin_set user:8697160216 extend 30</code>")
+            await self.send(
+                chat_id,
+                "<b>فرمت:</b> <code>/admin_set &lt;key&gt; &lt;value&gt;</code>\nنمونه‌ها:\n"
+                "<code>/admin_set pricing.ratio 0.4</code>\n"
+                "<code>/admin_set admin.revenue.commission_percent 12</code>\n"
+                "<code>/admin_set plan:starter price 350000</code> (میانبر)\n"
+                "<code>/admin_set user:8697160216 plan elite</code>\n"
+                "<code>/admin_set user:8697160216 extend 30</code>",
+            )
             return
         # user:xxx sugar
         rest = rest.strip()
@@ -1850,16 +3140,21 @@ class BotService:
                         field = parts[1]
                         value = " ".join(parts[2:])
                         pid = plan_part.split(":")[1]
-                        key_map = {"price":"admin.plans.{}.price_toman","period":"admin.plans.{}.period_days","title":"admin.plans.{}.title"}
+                        key_map = {
+                            "price": "admin.plans.{}.price_toman",
+                            "period": "admin.plans.{}.period_days",
+                            "title": "admin.plans.{}.title",
+                        }
                         key_tmpl = key_map.get(field, f"admin.plans.{{}}.{field}")
                         key = key_tmpl.format(pid)
                         # try convert numeric
                         try:
-                            if field in {"price","period"} or "price" in key:
-                                value = str(int(value.replace(",","").replace("٬","")))
+                            if field in {"price", "period"} or "price" in key:
+                                value = str(int(value.replace(",", "").replace("٬", "")))
                             self.store.set(key, int(value))
                         except ValueError:
                             self.store.set(key, value)
+                        self._log_admin_action(chat_id, f"plan:{pid}:{field}", key=key, value=value)
                         await self.send(chat_id, f"✅ ذخیره شد: <code>{esc(key)} = {esc(value)}</code>")
                         return
                 if rest.startswith("user:"):
@@ -1870,14 +3165,23 @@ class BotService:
                         value = " ".join(parts[2:])
                         uid = user_part.split(":")[1]
                         # handle user actions via DB
-                        from .db import Database
-                        from sqlalchemy import select
-                        from .subscriptions.models import UserAccountRow
                         from datetime import timedelta, timezone
-                        db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
+
+                        from sqlalchemy import select
+
+                        from .db import Database
+                        from .subscriptions.models import UserAccountRow
+
+                        db = Database(
+                            str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
+                        )
                         await db.init()
                         async with db.session_factory() as s:
-                            row = (await s.execute(select(UserAccountRow).where(UserAccountRow.telegram_chat_id==str(uid)))).scalar_one_or_none()
+                            row = (
+                                await s.execute(
+                                    select(UserAccountRow).where(UserAccountRow.telegram_chat_id == str(uid))
+                                )
+                            ).scalar_one_or_none()
                             if not row:
                                 await self.send(chat_id, "کاربر یافت نشد.")
                                 await db.dispose()
@@ -1887,19 +3191,29 @@ class BotService:
                                 row.plan_started_at = datetime.now(timezone.utc)
                                 row.plan_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
                                 await s.commit()
-                                await self.send(chat_id, f"✅ پلن {esc(uid)} → <b>{esc(row.plan_id)}</b> تا {esc(row.plan_expires_at.strftime('%Y-%m-%d'))}")
-                            elif field in {"extend","extend_bonus","bonus"}:
+                                await self.send(
+                                    chat_id,
+                                    f"✅ پلن {esc(uid)} → <b>{esc(row.plan_id)}</b> تا {esc(row.plan_expires_at.strftime('%Y-%m-%d'))}",
+                                )
+                            elif field in {"extend", "extend_bonus", "bonus"}:
                                 days = int(value.split()[0])
-                                plan_id = value.split()[1] if len(value.split())>1 else row.plan_id
+                                plan_id = value.split()[1] if len(value.split()) > 1 else row.plan_id
                                 # extend
                                 now = datetime.now(timezone.utc)
-                                base = row.plan_expires_at if row.plan_expires_at and row.plan_expires_at>now else now
+                                base = (
+                                    row.plan_expires_at
+                                    if row.plan_expires_at and row.plan_expires_at > now
+                                    else now
+                                )
                                 row.plan_expires_at = base + timedelta(days=days)
-                                if field != "extend" and len(value.split())>1:
+                                if field != "extend" and len(value.split()) > 1:
                                     row.plan_id = plan_id
                                 await s.commit()
-                                await self.send(chat_id, f"✅ تمدید {days} روز برای {esc(uid)} → انقضا {esc(row.plan_expires_at.strftime('%Y-%m-%d'))}")
-                            elif field == "delete" and value.lower() in {"yes","true","1"}:
+                                await self.send(
+                                    chat_id,
+                                    f"✅ تمدید {days} روز برای {esc(uid)} → انقضا {esc(row.plan_expires_at.strftime('%Y-%m-%d'))}",
+                                )
+                            elif field == "delete" and value.lower() in {"yes", "true", "1"}:
                                 await s.delete(row)
                                 await s.commit()
                                 await self.send(chat_id, f"🗑️ حذف شد: {esc(uid)}")
@@ -1917,41 +3231,59 @@ class BotService:
             val = val.strip()
             # try json / int / bool
             lowered = val.lower()
-            if lowered in {"true","false","yes","no","on","off"}:
-                b = lowered in {"true","yes","on"}
+            if lowered in {"true", "false", "yes", "no", "on", "off"}:
+                b = lowered in {"true", "yes", "on"}
                 self.store.set(key, b)
             else:
                 try:
                     # int?
-                    if val.replace(",","").replace("٬","").replace("-","").isdigit():
-                        self.store.set(key, int(val.replace(",","").replace("٬","")))
-                    elif val.replace(".","",1).replace(",","").isdigit():
+                    if val.replace(",", "").replace("٬", "").replace("-", "").isdigit():
+                        self.store.set(key, int(val.replace(",", "").replace("٬", "")))
+                    elif val.replace(".", "", 1).replace(",", "").isdigit():
                         self.store.set(key, float(val))
                     else:
                         # try json
-                        if (val.startswith("{") or val.startswith("[")):
+                        if val.startswith("{") or val.startswith("["):
                             self.store.set(key, json.loads(val))
                         else:
                             self.store.set(key, val)
                 except Exception:
                     self.store.set(key, val)
+            self._log_admin_action(chat_id, "admin_set", key=key, value=val)
             await self.send(chat_id, f"✅ ذخیره شد: <code>{esc(key)} = {esc(val)}</code>")
         except Exception as e:
+            self._log_event(
+                "ERROR", "admin", f"admin_set failed {key}={val}", chat_id=str(chat_id), error=str(e)
+            )
             await self.send(chat_id, f"❌ ذخیره ناموفق: {escape(str(e))}")
 
     async def _handle_admin_search(self, chat_id: str, rest: str) -> None:
         q = (rest or "").strip()
         if not q:
-            await self.send(chat_id, "مثال: <code>/admin_search ali</code> یا <code>/admin_search 8697</code>")
+            await self.send(
+                chat_id, "مثال: <code>/admin_search ali</code> یا <code>/admin_search 8697</code>"
+            )
             return
         try:
+            from sqlalchemy import or_, select
+
             from .db import Database
-            from sqlalchemy import select, or_
             from .subscriptions.models import UserAccountRow
+
             db = Database(str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"))
             await db.init()
             async with db.session_factory() as s:
-                stmt = select(UserAccountRow).where(or_(UserAccountRow.telegram_chat_id.contains(q), UserAccountRow.telegram_username.contains(q), UserAccountRow.telegram_first_name.contains(q))).limit(10)
+                stmt = (
+                    select(UserAccountRow)
+                    .where(
+                        or_(
+                            UserAccountRow.telegram_chat_id.contains(q),
+                            UserAccountRow.telegram_username.contains(q),
+                            UserAccountRow.telegram_first_name.contains(q),
+                        )
+                    )
+                    .limit(10)
+                )
                 rows = (await s.execute(stmt)).scalars().all()
                 if not rows:
                     await self.send(chat_id, "نتیجه‌ای نبود.")
@@ -1966,27 +3298,56 @@ class BotService:
 
     async def _handle_broadcast(self, chat_id: str, rest: str) -> None:
         if not rest or len(rest.strip()) < 5:
-            await self.send(chat_id, "متن پیام همگانی را بفرست:\n<code>/broadcast سلام — فردا تخفیف ۲۰٪ برای پلن حرفه‌ای!</code>")
+            await self.send(
+                chat_id,
+                "متن پیام همگانی را بفرست:\n<code>/broadcast سلام — فردا تخفیف ۲۰٪ برای پلن حرفه‌ای!</code>",
+            )
             return
         text = rest.strip()
         # confirmation keyboard
-        await self.send(chat_id, f"<b>پیش‌نمایش پیام همگانی:</b>\n\n{esc(text)}\n\n{hr()}\nآیا ارسال شود به همه کاربران؟", {"inline_keyboard": [[{"text": "✅ بله، ارسال کن", "callback_data": f"admin:broadcast:confirm:{len(text)}"} , {"text": "❌ لغو", "callback_data": "admin:main"}]]})
+        await self.send(
+            chat_id,
+            f"<b>پیش‌نمایش پیام همگانی:</b>\n\n{esc(text)}\n\n{hr()}\nآیا ارسال شود به همه کاربران؟",
+            {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ بله، ارسال کن", "callback_data": f"admin:broadcast:confirm:{len(text)}"},
+                        {"text": "❌ لغو", "callback_data": "admin:main"},
+                    ]
+                ]
+            },
+        )
         # store pending broadcast in memory/flow? simple: store in store temp
         self.store.set("admin.pending_broadcast", text)
 
     async def _cmd_profile(self, chat_id: str) -> None:
-        """A failed import keeps its queue: offer the retry before asking again."""
+        """Resume this user's queued import without exposing another user's legacy error."""
+        from .per_user import get_user
         from .profile_import import pending_import
 
-        pending = pending_import(self.store)
-        error = str(self.store.get("profile.import_error") or "")
-        if pending and error:
+        user_pending = pending_import(self.store, chat_id=chat_id, include_global=False)
+        if user_pending is not None:
+            pending = user_pending
+            error = str(get_user(self.store, chat_id, "profile.import_error") or "")
+        else:
+            pending = pending_import(self.store)
+            error = str(self.store.get("profile.import_error") or "") if pending else ""
+
+        if pending is not None:
             kind = "فایل PDF" if pending["type"] == "file" else "همان لینک"
+            if error:
+                message = (
+                    "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\n"
+                    f"<pre>{escape(error[:400])}</pre>\n"
+                    f"{kind} هنوز نگه داشته شده است؛ می‌توانی بدون ارسال دوباره، تلاش کنی."
+                )
+            else:
+                message = (
+                    f"📥 {kind} هنوز در صف واردسازی است؛ می‌توانی بدون ارسال دوباره، پردازش آن را ادامه بدهی."
+                )
             await self.send(
                 chat_id,
-                "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\n"
-                f"<pre>{escape(error[:400])}</pre>\n"
-                f"{kind} هنوز ذخیره است — می‌توانم بدون اینکه دوباره بفرستی، از نو پردازشش کنم.",
+                message,
                 {
                     "inline_keyboard": [
                         [{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}],
@@ -1995,13 +3356,13 @@ class BotService:
                 },
             )
             return
-        await self._start_flow(chat_id, "profile", profile_questions(self.store))
+        await self._start_profile_onboarding(chat_id)
 
     async def _retry_profile_import(self, chat_id: str) -> None:
         from .deps import ensure, has
         from .profile_import import pending_import
 
-        if pending_import(self.store) is None:
+        if pending_import(self.store, chat_id=chat_id) is None and pending_import(self.store) is None:
             await self.send(
                 chat_id,
                 "چیزی در صف نیست (فایل/لینک قبلی پاک شده).\n/profile را بزن و از نو بفرست.",
@@ -2156,13 +3517,16 @@ class BotService:
                     ]
                 },
             )
-        check = await check_site(self.store, config_path=self.config_path)
+        check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id)
         await self.send(chat_id, check.message(), self._run_keyboard() if check.ok else None)
 
     async def _cmd_preview(self, chat_id: str) -> None:
         # Block preview until onboarding done
         if is_onboarding_blocked(self.store, chat_id):
-            await self.send(chat_id, "⚠️ اول باید کلید هوش مصنوعی و پروفایل را کامل کنی.\n/ start را بزن تا مرحله ۱ را شروع کنیم.")
+            await self.send(
+                chat_id,
+                "⚠️ اول باید کلید هوش مصنوعی و پروفایل را کامل کنی.\n/ start را بزن تا مرحله ۱ را شروع کنیم.",
+            )
             await self._enforce_onboarding(chat_id)
             return
         await self.send(
@@ -2171,43 +3535,59 @@ class BotService:
         )
         try:
             messages = await self._generate_preview(limit=1, chat_id=chat_id)
-        except Exception as exc:
-            await self.send(chat_id, f"❌ پیش‌نمایش ناموفق بود: {escape(str(exc))}")
+        except Exception:
+            log.exception("[PREVIEW] generation failed chat_id=%s", chat_id)
+            invalidate_preview_proof(self.store, chat_id=chat_id)
+            await self.send(
+                chat_id,
+                "❌ پیش‌نمایش ساخته نشد؛ جزئیات خطا فقط در لاگ ترمینال ثبت شد. /test و /llm را بررسی کن.",
+            )
             return
         if not messages:
+            invalidate_preview_proof(self.store, chat_id=chat_id)
             await self.send(
                 chat_id,
                 "پروژه‌ای برای پیش‌نمایش پیدا نشد (یا همه با فیلترها/بودجه رد شدند).\n"
-                "برای دیدن دلیل رد شدن‌ها و روشن/خاموش کردن قاعده‌ها: /filters",
+                "هنوز آزمایش موفقی ثبت نشده و ارسال واقعی قفل می‌ماند. برای بررسی فیلترها /filters را بزن.",
             )
             return
-        mark_preview_ok(self.store, "preview", note=messages[-1][:200])
+        proposal_marker = "🧪 <b>پیش‌نمایش پیشنهاد</b>"
+        proposal_generated = any(proposal_marker in message for message in messages)
+        if proposal_generated:
+            mark_preview_ok(
+                self.store,
+                "preview",
+                note=next(m[:200] for m in messages if proposal_marker in m),
+                chat_id=chat_id,
+            )
+        else:
+            # A discovery note, adapter warning, or rejection summary is not a
+            # generated proposal and must never unlock live submission.
+            invalidate_preview_proof(self.store, chat_id=chat_id)
         for message in messages:
             await self.send(chat_id, message)
-        if any("403" in message or "۴۰۳" in message or "Forbidden" in message for message in messages):
-            # a blocked IP is not something the user can fix by reading the log
+        notice = next((m for m in messages if llm_help.MARKER in m), "")
+        if notice:
             await self.send(
                 chat_id,
-                "🔌 سرویس هوش مصنوعی به این اتصال ۴۰۳ داد. با یک پروکسی/VPN محلی درست می‌شود؛ "
-                "آدرسش را همین‌جا بده.",
-                {
-                    "inline_keyboard": [
-                        [{"text": "🔌 تنظیم پروکسی", "callback_data": "llm:proxy"}],
-                        [{"text": "⚙️ عوض کردن سرویس/مدل", "callback_data": "cmd:llm"}],
-                    ]
-                },
+                "برای رفع مشکل می‌توانی از دکمه‌های زیر استفاده کنی (اختیاری است).",
+                llm_help.keyboard("403 Forbidden" if "پروکسی" in notice else ""),
             )
-        if self.store.get("runtime.submit_mode") == "live":
+        if not proposal_generated:
             await self.send(
                 chat_id,
-                "✅ آزمایش انجام شد؛ حالا /run در حالت واقعی باز است.",
+                "⚠️ این بار متن پیشنهاد واقعی تولید نشد؛ بنابراین آزمایش موفق ثبت نشد و /run در حالت واقعی همچنان قفل است.\n"
+                "پس از رفع مشکل و مشاهدهٔ پیش‌نمایش یک پیشنهاد، قفل خودکار باز می‌شود.",
+            )
+        elif self.store.get("runtime.submit_mode") == "live":
+            await self.send(
+                chat_id, "✅ یک پیش‌نمایش واقعی از پیشنهاد ساخته شد؛ حالا /run در حالت واقعی باز است."
             )
 
     async def _generate_preview(self, limit: int = 1, chat_id: str | None = None) -> list[str]:
         """Build a throw-away Application and generate real proposals (per-user LLM)."""
         from .app import build_application
-        from .config import load_config, reset_secret_cache, Secrets
-        from .config import secrets_from_store
+        from .config import Secrets, load_config, reset_secret_cache, secrets_from_store
 
         reset_secret_cache()
         cfg = load_config(self.config_path)
@@ -2215,6 +3595,7 @@ class BotService:
         if chat_id is not None:
             try:
                 from .per_user import build_user_llm_provider, get_user
+
                 provider = build_user_llm_provider(self.store, chat_id)
                 if provider is not None:
                     cfg.llm.provider = provider.id
@@ -2253,17 +3634,27 @@ class BotService:
                     # Inject per-user key into secrets
                     secrets = secrets_from_store(secrets, self.store)
                     # Override with per-user key
-                    from .llm_providers import DEFAULT_PROVIDER
                     pid = provider.id
                     # Ensure secrets has the right key for this provider
                     secrets.llm_keys[pid] = provider.api_key or ""
                     secrets.llm_api_key = provider.api_key
                     # Build app with per-user secrets
-                    config_name = str(self.store.get("marketplace.name") or "")
+                    config_name = str(
+                        get_user(self.store, chat_id, "marketplace.name")
+                        or self.store.get("marketplace.name")
+                        or ""
+                    )
                     if config_name and not cfg.source(config_name):
                         from .config import SourceConfig
+
                         cfg.sources = [SourceConfig(type=config_name, settings={})]
-                    application = build_application(cfg, secrets)
+                    from .per_user import user_scope
+
+                    # Source adapters resolve and bind this user's site credentials
+                    # during construction; without this scope preview silently
+                    # falls back to the machine/global account and fails auth gates.
+                    with user_scope(chat_id):
+                        application = build_application(cfg, secrets)
                     # Continue with per-user application
                     try:
                         await application.db.init()
@@ -2289,12 +3680,36 @@ class BotService:
                         if notes:
                             messages.append(notes)
                         rejected: dict[str, int] = {}
+                        pre_filter_preview = application.filter_preview(defer_budget=True)
                         filter_preview = application.filter_preview()
+                        enrich_project = getattr(source, "enrich_project", None)
                         proposals = 0
                         for project in projects:
                             if proposals >= limit:
                                 break
-                            decision = filter_preview.evaluate(project)
+                            decision = pre_filter_preview.evaluate(project, listing_stage=True)
+                            if not decision:
+                                key = decision.reason.split("—")[0].strip()[:90]
+                                rejected[key] = rejected.get(key, 0) + 1
+                                continue
+                            if enrich_project is not None:
+                                try:
+                                    enriched = await enrich_project(project)
+                                    if enriched is not None:
+                                        project = enriched
+                                except Exception as exc:  # detail is best-effort; strict filters still apply
+                                    import logging
+
+                                    logging.getLogger(__name__).warning(
+                                        "[PREVIEW][ENRICH-FAILED] source=%s id=%s error_type=%s",
+                                        name,
+                                        project.external_id,
+                                        type(exc).__name__,
+                                    )
+                            # A preview never submits, so a missing budget must
+                            # not dead-end the safety-proof cycle (Ponisha
+                            # pages often print no budget at all).
+                            decision = filter_preview.evaluate(project, defer_budget=True)
                             if not decision:
                                 key = decision.reason.split("—")[0].strip()[:90]
                                 rejected[key] = rejected.get(key, 0) + 1
@@ -2305,7 +3720,10 @@ class BotService:
                                 try:
                                     # Try async variant for more accurate price (warn slower)
                                     if pricing.name == "ai_search":
-                                        await self.send(chat_id, "🤖 قیمت هوشمند: دارم قیمت بازار را تحلیل می‌کنم (کمی کندتر)…")
+                                        await self.send(
+                                            chat_id,
+                                            "🤖 قیمت هوشمند: دارم قیمت بازار را تحلیل می‌کنم (کمی کندتر)…",
+                                        )
                                         price_async = await pricing.price_async(project, project.budget)  # type: ignore
                                         if price_async:
                                             price = price_async
@@ -2316,10 +3734,13 @@ class BotService:
                                 rejected[key] = rejected.get(key, 0) + 1
                                 continue
                             from .text import parse_days
+
                             hint = parse_days(project.employer_deadline)
                             bid_delivery = min(delivery, hint) if hint else delivery
                             hide_price = bool(cfg.pricing.get("hide_price_in_text"))
-                            proposal = await generator.generate(project, price.amount, bid_delivery, hide_price=hide_price)  # type: ignore[union-attr]
+                            proposal = await generator.generate(
+                                project, price.amount, bid_delivery, hide_price=hide_price
+                            )  # type: ignore[union-attr]
                             deadline_line = (
                                 f"⏱ کارفرما: {escape(project.employer_deadline)} | پیشنهاد من: {bid_delivery} روز"
                                 if project.employer_deadline
@@ -2330,21 +3751,30 @@ class BotService:
                                 "🧪 <b>پیش‌نمایش پیشنهاد</b>\n"
                                 f"<b>{escape(project.title)}</b>\n"
                                 f"💵 {price.amount:,} تومان | {deadline_line} | 🤖 {escape(proposal.generated_by)}\n"
-                                f"🔗 {escape(project.url)}\n\n"
-                                f"<pre>{escape(proposal.text)}</pre>"
+                                f"🔗 {escape(project.url)}\n"
+                                + (
+                                    "\n⚠️ بودجهٔ این پروژه در سایت اعلام نشده؛ قیمت پیش‌فرض پروفایل "
+                                    "استفاده شد. برای ارسال واقعیِ چنین پروژه‌هایی «بودجه الزامی» را "
+                                    "در /filters خاموش کن.\n"
+                                    if not (project.budget and project.budget.is_known)
+                                    else "\n"
+                                )
+                                + f"<pre>{escape(proposal.text)}</pre>"
                             )
                         if proposals == 0 and rejected:
                             lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]
                             lines += [f"• {count}× {escape(reason)}" for reason, count in rejected.items()]
+                            if any("بودجه" in reason and "اعلام نشده" in reason for reason in rejected):
+                                lines.append(
+                                    "ℹ️ اگر این سایت بودجه را در صفحه نشان نمی‌دهد، در /filters گزینهٔ «بودجه الزامی» را خاموش کن."
+                                )
                             lines.append("/filters — قاعده‌ها را ببین یا موقتاً خاموش کن.")
                             messages.append("\n".join(lines))
                         reason = str(getattr(generator, "last_llm_error", "") or "")
                         if messages and reason:
                             messages.insert(
                                 0,
-                                "⚠️ <b>هوش مصنوعی جواب نداد</b> — پیشنهاد زیر از قالب آماده ساخته شد.\n"
-                                f"<pre>{escape(reason[:700])}</pre>"
-                                "🔧 کلید را با /test تست کن یا در /llm عوضش کن.",
+                                llm_help.user_message(reason),
                             )
                         return messages
                     finally:
@@ -2352,14 +3782,29 @@ class BotService:
             except Exception as e:
                 # Fall through to global path on error
                 import logging
+
                 logging.getLogger(__name__).debug("per-user preview path failed, fallback to global: %s", e)
-        config_name = str(self.store.get("marketplace.name") or "")
+        user_scope = None
+        if chat_id is not None:
+            from .per_user import get_user
+            from .per_user import user_scope as _user_scope
+
+            user_scope = _user_scope
+            config_name = str(
+                get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or ""
+            )
+        else:
+            config_name = str(self.store.get("marketplace.name") or "")
         if config_name and not cfg.source(config_name):
             # the store enabled a source that is not in config.yaml
             from .config import SourceConfig
 
             cfg.sources = [SourceConfig(type=config_name, settings={})]
-        application = build_application(cfg)
+        if user_scope is not None:
+            with user_scope(chat_id):
+                application = build_application(cfg)
+        else:
+            application = build_application(cfg)
         try:
             await application.db.init()
             name = config_name if config_name in application.sources else None
@@ -2379,12 +3824,36 @@ class BotService:
                 messages.append(notes)
 
             rejected: dict[str, int] = {}
+            pre_filter_preview = application.filter_preview(defer_budget=True)
             filter_preview = application.filter_preview()
+            enrich_project = getattr(source, "enrich_project", None)
             proposals = 0
             for project in projects:
                 if proposals >= limit:
                     break
-                decision = filter_preview.evaluate(project)
+                decision = pre_filter_preview.evaluate(project, listing_stage=True)
+                if not decision:
+                    key = decision.reason.split("—")[0].strip()[:90]
+                    rejected[key] = rejected.get(key, 0) + 1
+                    continue
+                if enrich_project is not None:
+                    try:
+                        enriched = await enrich_project(project)
+                        if enriched is not None:
+                            project = enriched
+                    except Exception as exc:  # detail is best-effort; strict filters still apply
+                        import logging
+
+                        logging.getLogger(__name__).warning(
+                            "[PREVIEW][ENRICH-FAILED] source=%s id=%s error_type=%s",
+                            name,
+                            project.external_id,
+                            type(exc).__name__,
+                        )
+                # A preview never submits, so a missing budget must not
+                # dead-end the safety-proof cycle (Ponisha pages often print
+                # no budget at all).
+                decision = filter_preview.evaluate(project, defer_budget=True)
                 if not decision:
                     key = decision.reason.split("—")[0].strip()[:90]
                     rejected[key] = rejected.get(key, 0) + 1
@@ -2409,12 +3878,23 @@ class BotService:
                     "🧪 <b>پیش‌نمایش پیشنهاد</b>\n"
                     f"<b>{escape(project.title)}</b>\n"
                     f"💵 {price.amount:,} تومان | {deadline_line} | 🤖 {escape(proposal.generated_by)}\n"
-                    f"🔗 {escape(project.url)}\n\n"
-                    f"<pre>{escape(proposal.text)}</pre>"
+                    f"🔗 {escape(project.url)}\n"
+                    + (
+                        "\n⚠️ بودجهٔ این پروژه در سایت اعلام نشده؛ قیمت پیش‌فرض پروفایل "
+                        "استفاده شد. برای ارسال واقعیِ چنین پروژه‌هایی «بودجه الزامی» را "
+                        "در /filters خاموش کن.\n"
+                        if not (project.budget and project.budget.is_known)
+                        else "\n"
+                    )
+                    + f"<pre>{escape(proposal.text)}</pre>"
                 )
             if proposals == 0 and rejected:
                 lines = ["⚠️ <b>هیچ پروژه‌ای از فیلترها نگذشت</b>"]
                 lines += [f"• {count}× {escape(reason)}" for reason, count in rejected.items()]
+                if any("بودجه" in reason and "اعلام نشده" in reason for reason in rejected):
+                    lines.append(
+                        "ℹ️ اگر این سایت بودجه را در صفحه نشان نمی‌دهد، در /filters گزینهٔ «بودجه الزامی» را خاموش کن."
+                    )
                 lines.append("/filters — قاعده‌ها را ببین یا موقتاً خاموش کن.")
                 messages.append("\n".join(lines))
             reason = str(getattr(generator, "last_llm_error", "") or "")
@@ -2422,9 +3902,7 @@ class BotService:
                 # The template fallback is silent by design; the *reason* must not be.
                 messages.insert(
                     0,
-                    "⚠️ <b>هوش مصنوعی جواب نداد</b> — پیشنهاد زیر از قالب آماده ساخته شد.\n"
-                    f"<pre>{escape(reason[:700])}</pre>"
-                    "🔧 کلید را با /test تست کن یا در /llm عوضش کن.",
+                    llm_help.user_message(reason),
                 )
             return messages
         finally:
@@ -2436,27 +3914,17 @@ class BotService:
         result = getattr(source, "last_discovery", None)
         error = str(getattr(source, "last_discovery_error", "") or "")
         if result is not None and project_count:
-            return (
-                "🧭 <b>جست‌وجوی هوشمند در سایت</b>\n"
-                f"• {result.pages_read} صفحه خوانده شد، {len(result.visited)} آدرس باز شد\n"
-                f"• {project_count} پروژه پیدا شد ({result.llm_calls} درخواست به مدل)\n"
-                "<i>مدل خودش فهرست‌ها و صفحه‌ی پروژه‌ها را با حساب تو خوانده است.</i>"
-            )
+            return f"🧭 {project_count} پروژه از سایت خوانده شد."
         if error:
             # a failed search must not be reported as «nothing found»
             from .sources.discovery import friendly_llm_error
 
             return (
-                "⚠️ <b>جست‌وجوی هوشمند انجام نشد</b> — با سلکتورهای ثابت سایت ادامه دادم.\n"
-                f"{escape(friendly_llm_error(error))}\n"
-                "<i>جزئیات کامل در لاگ است؛ /test یا /llm را هم ببین.</i>"
+                "⚠️ جست‌وجوی هوشمند الان انجام نشد؛ با روش ثابت ادامه دادم.\n"
+                f"{escape(friendly_llm_error(error))}"
             )
         if result is not None:
-            return (
-                "🧭 <b>جست‌وجوی هوشمند در سایت</b>\n"
-                f"• {result.pages_read} صفحه خوانده شد، {result.llm_calls} درخواست به مدل\n"
-                "• صفحه‌ها را خواندم ولی پروژه‌ی مرتبطی پیدا نشد."
-            )
+            return "🧭 سایت را خواندم ولی پروژهٔ مرتبطی پیدا نشد."
         return ""
 
     # ----------------------------------------------------------------- flows
@@ -2528,18 +3996,32 @@ class BotService:
         rows.append([{"text": "لغو", "callback_data": "cmd:cancel"}])
         return {"inline_keyboard": rows}
 
-    async def handle_text(self, chat_id: str, text: str) -> None:
+    async def handle_text(self, chat_id: str, text: str, *, message_id: int | str | None = None) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             await self.send(chat_id, "دستور را نمی‌شناسم.\n\n" + HELP_TEXT, self._menu_keyboard())
             return
-        await self._consume_answer(chat_id, text)
+        await self._consume_answer(chat_id, text, message_id=message_id)
 
-    async def _consume_answer(self, chat_id: str, raw: Any) -> None:
+    async def _consume_answer(self, chat_id: str, raw: Any, *, message_id: int | str | None = None) -> None:
         flow = self._flows.get(chat_id)
         if flow is None or flow.current is None:
             return
         question = flow.current
+        if question.kind == "secret" and message_id is not None:
+            # Delete secret-bearing Telegram messages before validation or persistence.
+            # The user can re-send the value if validation fails; the secret must not
+            # remain visible in chat history.
+            deleter = getattr(self.api, "delete_message", None)
+            if callable(deleter):
+                try:
+                    await deleter(chat_id, message_id)
+                except Exception as exc:  # noqa: BLE001 - deletion is best effort
+                    log.warning(
+                        "Could not delete secret Telegram message chat=%s error=%s",
+                        chat_id,
+                        type(exc).__name__,
+                    )
         try:
             value = parse_answer(question, raw, self.store)
         except QuestionError as exc:
@@ -2548,11 +4030,15 @@ class BotService:
 
         # ── Per-user LLM key live verification ──
         store_key = question.store_key(self.store)
-        if store_key.startswith(f"users.{chat_id}.llm.api_key") or store_key == f"users.{chat_id}.llm.api_key":
+        if (
+            store_key.startswith(f"users.{chat_id}.llm.api_key")
+            or store_key == f"users.{chat_id}.llm.api_key"
+        ):
             # value is the raw API key
             provider_id = str(self.store.get(f"users.{chat_id}.llm.provider") or "groq").strip().lower()
             # For provider that doesn't require key (ollama), skip verification
             from .llm_providers import get_preset, verify_user_key
+
             try:
                 preset = get_preset(provider_id)
                 if preset.requires_key:
@@ -2577,7 +4063,10 @@ class BotService:
                         return
                     set_user_llm_verified(self.store, chat_id, True)
                     # Also persist model explicitly if not yet set (apply will handle)
-                    await self.send(chat_id, f"✅ {escape(msg)}\nحالا مدل را انتخاب کن — این مدل دقیقاً برای تو ذخیره می‌شود.")
+                    await self.send(
+                        chat_id,
+                        f"✅ {escape(msg)}\nحالا مدل را انتخاب کن — این مدل دقیقاً برای تو ذخیره می‌شود.",
+                    )
                     self._log(f"chat {chat_id}: verified LLM key for {provider_id} model {model}")
                     flow.index += 1
                     await self._advance(chat_id)
@@ -2589,23 +4078,43 @@ class BotService:
         # Verify model choice too — test key+model combo (catches deprecated qwen/qwen3-32b etc)
         if store_key.startswith(f"users.{chat_id}.llm.model"):
             provider_id = str(self.store.get(f"users.{chat_id}.llm.provider") or "groq").strip().lower()
-            api_key = str(self.store.get(f"users.{chat_id}.llm.api_key") or self.store.get(f"users.{chat_id}.llm.keys.{provider_id}") or "")
+            api_key = str(
+                self.store.get(f"users.{chat_id}.llm.api_key")
+                or self.store.get(f"users.{chat_id}.llm.keys.{provider_id}")
+                or ""
+            )
             from .llm_providers import get_preset, verify_user_key
+
             try:
                 preset = get_preset(provider_id)
                 if preset.requires_key and not api_key:
-                    await self.send(chat_id, "⚠️ هنوز کلید API ثبت نشده؛ اول کلید را بفرست یا سرویس بدون کلید (Ollama) انتخاب کن.")
+                    await self.send(
+                        chat_id,
+                        "⚠️ هنوز کلید API ثبت نشده؛ اول کلید را بفرست یا سرویس بدون کلید (Ollama) انتخاب کن.",
+                    )
                     return
                 chosen_model = str(value).strip()
                 if chosen_model:
                     proxy = str(self.store.get("network.proxy") or self.store.get("llm.proxy") or "")
-                    await self.send(chat_id, f"⏳ در حال تست مدل <code>{escape(chosen_model)}</code> با کلید تو…")
+                    await self.send(
+                        chat_id, f"⏳ در حال تست مدل <code>{escape(chosen_model)}</code> با کلید تو…"
+                    )
                     ok, msg = await verify_user_key(provider_id, api_key, chosen_model, proxy=proxy)
                     if not ok:
-                        if "مدل یافت نشد" in msg or "model_not_found" in msg.lower() or "does not exist" in msg.lower():
-                            await self.send(chat_id, f"⚠️ <b>مدل در دسترس نیست</b>\n{escape(msg)}\n\nمدل دیگری از لیست انتخاب کن یا با /llm سرویس را عوض کن.")
+                        if (
+                            "مدل یافت نشد" in msg
+                            or "model_not_found" in msg.lower()
+                            or "does not exist" in msg.lower()
+                        ):
+                            await self.send(
+                                chat_id,
+                                f"⚠️ <b>مدل در دسترس نیست</b>\n{escape(msg)}\n\nمدل دیگری از لیست انتخاب کن یا با /llm سرویس را عوض کن.",
+                            )
                         else:
-                            await self.send(chat_id, f"❌ <b>API key معتبر نیست</b>\n{escape(msg)}\n\nکلید را دوباره چک کن یا مدل دیگری امتحان کن.")
+                            await self.send(
+                                chat_id,
+                                f"❌ <b>API key معتبر نیست</b>\n{escape(msg)}\n\nکلید را دوباره چک کن یا مدل دیگری امتحان کن.",
+                            )
                         return
                     try:
                         apply_answer(self.store, question, value)
@@ -2613,7 +4122,10 @@ class BotService:
                         await self.send(chat_id, f"❌ ذخیره نشد: {escape(str(exc))}")
                         return
                     set_user_llm_verified(self.store, chat_id, True)
-                    await self.send(chat_id, f"✅ {escape(msg)}\nاین مدل دقیقاً برای تو ذخیره شد و همه درخواست‌ها با آن انجام می‌شود.")
+                    await self.send(
+                        chat_id,
+                        f"✅ {escape(msg)}\nاین مدل دقیقاً برای تو ذخیره شد و همه درخواست‌ها با آن انجام می‌شود.",
+                    )
                     self._log(f"chat {chat_id}: verified LLM model {chosen_model} for {provider_id}")
                     flow.index += 1
                     await self._advance(chat_id)
@@ -2624,12 +4136,14 @@ class BotService:
 
         # Per-user profile skip: parse returns KEEP, but we need to store "skip" explicitly to mark onboarding done
         from .onboarding import KEEP as _KEEP
+
         if value is _KEEP and store_key.startswith(f"users.{chat_id}.profile.source"):
             # raw was skip-like
             normalized = str(raw or "").strip().lower()
             if normalized in {"skip", "/skip", "رد", "بعدا", "-"} or "skip" in normalized or raw == "skip":
                 try:
                     from .per_user import set_user
+
                     set_user(self.store, chat_id, "profile.source", "skip")
                     set_user(self.store, chat_id, "onboarding.profile_skipped", True)
                     self._log(f"chat {chat_id}: profile skip stored")
@@ -2667,7 +4181,10 @@ class BotService:
             if not is_llm_onboarding_done(self.store, chat_id):
                 await self.send(chat_id, "⚠️ هنوز مرحله‌ی هوش مصنوعی کامل نشده — دوباره /start بزن.")
                 return
-            await self.send(chat_id, "✅ <b>کلید تأیید شد و مدل ذخیره شد.</b>\nاین مدل دقیقاً برای تمام درخواست‌های تو استفاده خواهد شد.")
+            await self.send(
+                chat_id,
+                "✅ <b>کلید تأیید شد و مدل ذخیره شد.</b>\nاین مدل دقیقاً برای تمام درخواست‌های تو استفاده خواهد شد.",
+            )
             # Now enforce profile step
             if is_profile_onboarding_done(self.store, chat_id):
                 await self.send(chat_id, "✅ پروفایل هم کامل است — می‌ریم به داشبورد.")
@@ -2677,9 +4194,16 @@ class BotService:
             await self._start_profile_onboarding(chat_id)
             return
         if flow.name == "user_profile":
-            err = str(self.store.get(f"users.{chat_id}.profile.import_error") or self.store.get("profile.import_error") or "")
+            err = str(
+                self.store.get(f"users.{chat_id}.profile.import_error")
+                or self.store.get("profile.import_error")
+                or ""
+            )
             if err:
-                await self.send(chat_id, f"⚠️ پروفایل با فایل کامل نشد: {escape(err)}\nدوباره /profile را بزن یا دستی وارد کن.")
+                await self.send(
+                    chat_id,
+                    f"⚠️ پروفایل با فایل کامل نشد: {escape(err)}\nدوباره /profile را بزن یا دستی وارد کن.",
+                )
                 return
             if not is_profile_onboarding_done(self.store, chat_id):
                 await self.send(chat_id, "✅ پروفایل ذخیره شد.")
@@ -2689,11 +4213,14 @@ class BotService:
                 await self.send(chat_id, "✅ پروفایل ذخیره شد.")
                 await self._show_dashboard(chat_id)
                 return
-            await self.send(chat_id, "✅ پروفایل ذخیره شد.\nحالا تنظیمات تکمیلی (سایت، لحن، قیمت‌گذاری) را انجام می‌دهیم.")
+            await self.send(
+                chat_id, "✅ پروفایل ذخیره شد.\nحالا تنظیمات تکمیلی (سایت، لحن، قیمت‌گذاری) را انجام می‌دهیم."
+            )
             try:
-                from .onboarding import user_marketplace_questions, user_style_questions
+                from .onboarding import marketplace_login_site_questions, user_style_questions
+
                 qs = []
-                qs.extend(user_marketplace_questions(self.store, chat_id))
+                qs.extend(marketplace_login_site_questions(self.store, chat_id))
                 qs.extend(user_style_questions(self.store, chat_id))
                 qs.extend(user_pricing_questions(self.store, chat_id))
                 await self.send(
@@ -2710,10 +4237,30 @@ class BotService:
             return
         if flow.name == "user_market_style_pricing":
             await self.send(chat_id, "✅ تنظیمات تکمیلی ذخیره شد.")
-            await self._show_dashboard(chat_id)
+            from .per_user import get_user
+
+            site = (
+                str(
+                    get_user(self.store, chat_id, "marketplace.login_site")
+                    or get_user(self.store, chat_id, "marketplace.name")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            if not site:
+                await self.send(chat_id, "⚠️ سایت انتخاب نشده؛ برای اتصال سایت /market را بزن.")
+                await self._show_dashboard(chat_id)
+                return
+            await self._connect_marketplace_site(chat_id, site)
             return
         if flow.mark_complete:
-            mark_setup_complete(self.store, complete=not missing_steps(self.store, include_recommended=False))
+            mark_setup_complete(
+                self.store,
+                complete=not missing_steps(
+                    self.store, chat_id=chat_id, include_recommended=False, include_credentials=False
+                ),
+            )
             # referral qualification happens async
             try:
                 await self._maybe_qualify_referral(chat_id)
@@ -2727,7 +4274,8 @@ class BotService:
                 + self._menu_hint(),
                 self._menu_keyboard(),
             )
-            await self._post_setup(chat_id)
+            selected_site = str(self.store.get("marketplace.name") or "parscoders").strip().lower()
+            await self._connect_marketplace_site(chat_id, selected_site)
             return
         if flow.name == "profile":
             error = str(self.store.get("profile.import_error") or "")
@@ -2756,7 +4304,7 @@ class BotService:
             return
         if flow.name == "mode":
             live = str(self.store.get("runtime.submit_mode")) == "live"
-            if live and not preview_is_fresh(self.store):
+            if live and not preview_is_fresh(self.store, chat_id=chat_id):
                 await self.send(
                     chat_id,
                     "🔴 حالت واقعی ثبت شد — ولی تا یک آزمایش موفق، /run واقعی را باز نمی‌کند.\n"
@@ -2765,24 +4313,701 @@ class BotService:
                 return
             await self.send(chat_id, "✅ حالت ذخیره شد.")
             return
+        if flow.name == "market_login_site":
+            from .per_user import get_user
+
+            site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
+            if not site:
+                await self.send(chat_id, "⚠️ سایت انتخاب‌شده ثبت نشد؛ دوباره /market را بزن.")
+                return
+            await self._connect_marketplace_site(chat_id, site)
+            return
+        if flow.name == "market_login_cookie":
+            from .per_user import get_user, set_user
+
+            site = str(get_user(self.store, chat_id, "marketplace.login_site") or "").strip().lower()
+            # Replacing a session always invalidates the old live-test mark.
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{cred_field}", None)
+            await self.send(chat_id, f"🔐 نشست «{escape(site_label(site))}» را بررسی می‌کنم…")
+            if not await self._post_setup(chat_id, site=site):
+                from .onboarding import site_cookie_questions
+                from .sitepath.login_manager import get_login_manager
+
+                if get_login_manager().state(site).get("login_state") == "manual_only":
+                    await self.send(
+                        chat_id,
+                        "❌ نشست این سایت تأیید نشد. در مرورگر دوباره وارد حساب شو و کوکیِ تازهٔ همین دامنه را بفرست.",
+                    )
+                    await self._start_flow(
+                        chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+                    )
+                else:
+                    await self._start_smart_login(chat_id, site)
+            return
         if flow.name == "market":
-            # right after the account is entered: prove the login and offer «شروع فعالیت»
-            await self.send(chat_id, "✅ حساب ذخیره شد.")
+            if await self._maybe_smart_login(chat_id):
+                return
+            await self.send(chat_id, "✅ اطلاعات حساب ثبت شد.")
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id)
             return
         await self.send(chat_id, "✅ ذخیره شد.\n\n" + status_text(self.store))
 
-    async def _post_setup(self, chat_id: str) -> None:
-        """Right after setup: prove the login works, then offer «شروع فعالیت»."""
-        state = readiness(self.store)
-        if not state["credentials"]:
+    # ---------------------------------------------------- custom marketplace discovery
+    async def _begin_site_add(self, chat_id: str) -> None:
+        self._site_add_waiting.add(str(chat_id))
+        await self.send(
+            chat_id,
+            "➕ <b>درخواست سایت جدید</b>\n"
+            "نام و لینک سایت را در یک پیام بفرست:\n"
+            "<code>پونیشا | https://ponisha.ir</code>\n\n"
+            "درخواستت بررسی می‌شود و اگر تأیید شد، مسیر ارسال پیشنهاد همان سایت "
+            "را اختصاصی طراحی می‌کنیم و خبرت می‌کنیم.\n"
+            "<i>انصراف: /cancel</i>",
+        )
+
+    async def _requester_llm_client(self, chat_id: str):
+        """The requesting user's OWN verified AI — the check must run on their key, not the system's."""
+        from .config import load_config
+        from .llm_providers import build_client
+        from .per_user import build_user_llm_provider
+
+        provider = build_user_llm_provider(self.store, chat_id)
+        if provider is None:
+            return None
+        return build_client(provider, load_config(store=self.store).llm)
+
+    def _admin_chats(self) -> list[str]:
+        try:
+            return [str(x) for x in self.store.get_list("telegram.chat_ids") if self._require_admin(str(x))]
+        except Exception:
+            return []
+
+    async def _process_site_add_input(self, chat_id: str, raw: str) -> None:
+        from . import site_requests as sreq
+        from .site_registry import get_site_registry
+
+        self._site_add_waiting.discard(str(chat_id))
+        try:
+            name, url_text = sreq.parse_request(raw)
+            base_url = sreq.validate_for_request(url_text)
+        except ValueError as exc:
+            await self.send(
+                chat_id,
+                f"⚠️ {escape(str(exc))}\n\nدوباره امتحان کن: /addsite",
+                {"inline_keyboard": [[{"text": "➕ تلاش دوباره", "callback_data": "sites:add"}]]},
+            )
             return
-        await self.send(chat_id, "🔐 حالا ورود به حساب سایت را بررسی می‌کنم…")
-        check = await check_site(self.store, config_path=self.config_path)
+        name = name or sreq.default_name(base_url)
+        client = await self._requester_llm_client(str(chat_id))
+        if client is None:
+            await self.send(
+                chat_id,
+                "🔑 <b>برای بررسی درخواست به کلید هوش مصنوعی خودت نیاز داریم.</b>\n"
+                "سایت جدید با هوش مصنوعیِ خودِ تو بررسی می‌شود (کسب‌وکار و امنیت سایت)، "
+                "و فقط اگر مناسب بود برای مدیر ارسال می‌شود.\n"
+                "بعد از ثبت کلید، دوباره /addsite را بزن.",
+                {"inline_keyboard": [[{"text": "🔑 ثبت کلید هوش مصنوعی", "callback_data": "cmd:llm"}]]},
+            )
+            return
+        await self.send(chat_id, "⌛ سایت را با هوش مصنوعی خودت بررسی می‌کنم؛ چند لحظه…")
+        try:
+            report = await sreq.classify_site(base_url, client)
+            record = get_site_registry().create_request(
+                base_url, name=name, requested_by=str(chat_id), report=report
+            )
+        except sreq.SiteRejected as exc:
+            self._log(f"site request rejected chat={chat_id} url={base_url}: {exc}")
+            await self.send(
+                chat_id,
+                "❌ <b>این درخواست برای مدیر ارسال نشد.</b>\n"
+                f"{escape(str(exc))}\n\n"
+                "فقط سایت‌های بازار پروژهٔ فریلنسری (مثل پونیشا و کارلنسر) پذیرفته می‌شوند.",
+                self._home_keyboard(),
+            )
+            return
+        except ValueError as exc:
+            await self.send(chat_id, f"⚠️ {escape(str(exc))}", self._home_keyboard())
+            return
+        except Exception as exc:
+            log.info("[SITE_REQUEST] failed chat=%s error_type=%s", chat_id, type(exc).__name__)
+            await self.send(
+                chat_id, llm_help.user_message(str(exc), fallback_note=False), llm_help.keyboard(str(exc))
+            )
+            return
+        finally:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+        await self.send(
+            chat_id,
+            f"✅ <b>درخواست «{escape(str(record['name']))}» ثبت شد.</b>\n"
+            "مدیر بررسی می‌کند و در هر مرحله همین‌جا خبرت می‌کنم.\n"
+            "وضعیت درخواست‌ها: /sites",
+            self._home_keyboard(),
+        )
+        admin_markup = {
+            "inline_keyboard": [
+                [{"text": "🔎 بررسی درخواست", "callback_data": f"site-review:view:{record['site_id']}"}]
+            ]
+        }
+        for admin_chat in self._admin_chats():
+            await self.send(
+                admin_chat,
+                f"📥 <b>درخواست سایت جدید</b>\n{escape(str(record['name']))} — {escape(str(record['base_url']))}",
+                admin_markup,
+            )
+
+    def _home_keyboard(self) -> dict:
+        return {"inline_keyboard": [[{"text": "🏠 سایت‌ها", "callback_data": "cmd:sites"}]]}
+
+    async def _notify_requester(self, record: dict, stage: str, admin_chat: str, note: str = "") -> None:
+        from .site_requests import requester_message
+
+        requester = str(record.get("requested_by") or "")
+        text = requester_message(record, stage, note)
+        if requester and requester != str(admin_chat) and text:
+            await self.send(requester, text, self._home_keyboard())
+
+    async def _site_review_callback(self, chat_id: str, data: str) -> None:
+        from . import site_requests as sreq
+        from .site_registry import STATUS_PENDING, get_site_registry
+
+        if not self._require_admin(str(chat_id)):
+            await self.send(chat_id, "⛔ این بخش فقط برای مدیر است.")
+            return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        site_id = parts[2] if len(parts) > 2 else ""
+        action = {"approve": "accept"}.get(action, action)
+        registry = get_site_registry()
+        try:
+            if action == "list":
+                records = [r for r in registry.list() if r.get("status") != "rejected"] or []
+                records.sort(key=lambda r: (r.get("status") != STATUS_PENDING, str(r.get("created_at"))))
+                await self.send(chat_id, sreq.admin_list_text(records), sreq.admin_list_keyboard(records))
+                return
+            if action in {"guide", "prompt"}:
+                record = registry.get(site_id) if site_id else None
+                if action == "guide":
+                    markup = sreq.admin_detail_keyboard(record) if record else sreq.admin_list_keyboard([])
+                    await self.send(chat_id, sreq.ADMIN_GUIDE, markup)
+                elif not record:
+                    await self.send(chat_id, "درخواست پیدا نشد.")
+                else:
+                    import tempfile
+                    from pathlib import Path
+
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / f"prompt-{site_id}.md"
+                        path.write_text(sreq.integration_prompt(record), encoding="utf-8")
+                        await self.api.send_document(
+                            chat_id,
+                            path,
+                            caption="🧠 این فایل را به AI برنامه‌نویس (Claude Code / Cursor) بده؛ راهنما: «📘 راهنمای ساخت مسیر».",
+                        )
+                return
+            if action == "view":
+                record = registry.get(site_id)
+                if not record:
+                    await self.send(chat_id, "درخواست پیدا نشد.")
+                    return
+                await self.send(chat_id, sreq.admin_report_text(record), sreq.admin_detail_keyboard(record))
+                return
+            admin_id = str(chat_id)
+            if action == "accept":
+                record = registry.accept_for_integration(site_id, admin_id=admin_id)
+                stage = "approved_for_integration"
+                guide = f"\n\nبرای ساخت مسیر اختصاصی:\n<code>bidpilot site-scaffold {escape(site_id)}</code>"
+            elif action == "test":
+                record = registry.start_testing(site_id, admin_id=admin_id)
+                stage, guide = (
+                    "testing",
+                    "\n\nسایت فقط برای خودت فعال است؛ پیشنهاد واقعی روی پروژه واقعی بفرست.",
+                )
+            elif action == "live":
+                record = registry.go_live(site_id, admin_id=admin_id)
+                stage, guide = "live", ""
+            elif action == "suspend":
+                record = registry.back_to_testing(site_id, admin_id=admin_id)
+                stage, guide = "testing", "\n\nسایت از دسترس کاربران خارج شد."
+            elif action == "reject":
+                record = registry.reject_request(
+                    site_id, admin_id=admin_id, reason="مطابق سیاست‌های ربات نبود"
+                )
+                stage, guide = "rejected", ""
+            else:
+                await self.send(chat_id, "درخواست معتبر نیست.")
+                return
+        except (KeyError, ValueError) as exc:
+            await self.send(chat_id, f"⚠️ {escape(str(exc.args[0] if exc.args else exc))}")
+            return
+        from .sources import available_sources
+
+        available_sources()
+        await self.send(
+            chat_id,
+            f"✅ انجام شد.\n\n{sreq.admin_report_text(record)}{guide}",
+            sreq.admin_detail_keyboard(record),
+        )
+        if stage != "testing" or action == "test":
+            await self._notify_requester(
+                record, stage, chat_id, "مطابق سیاست‌های ربات نبود" if stage == "rejected" else ""
+            )
+        try:
+            self._log_admin_action(chat_id, f"site_{action}", site_id=site_id)
+        except Exception:
+            pass
+
+    # ---------------------------------------------------- AI-guided site login
+    async def _connect_marketplace_site(self, chat_id: str, site: str) -> bool:
+        """Select one marketplace and reuse this user's proven session where possible."""
+        from .credentials import site_credentials
+        from .user_sites import set_user_sites, user_sites
+
+        site = str(site).strip().lower()
+        if site == "mock":
+            await self.send(chat_id, "✅ سایت آزمایشی به حساب کاربری نیاز ندارد.")
+            return True
+        entitlements = await self._entitlements(chat_id)
+        selected = [site, *(name for name in user_sites(self.store, chat_id) if name != site)]
+        set_user_sites(self.store, chat_id, selected[: max(1, entitlements.max_sites)])
+        existing = site_credentials(site, self.store, chat_id=chat_id)
+        from .sitepath.login_manager import get_login_manager
+
+        login_manager = get_login_manager()
+        # Do not run the adapter/session preflight until the shared login route is
+        # ready. Otherwise a perfectly valid saved cookie produces a misleading
+        # "login failed" message before the bot even starts learning the route.
+        if existing.verified_ready and login_manager.is_available(site):
+            if await self._post_setup(chat_id, site=site):
+                return True
+        login_state = login_manager.state(site).get("login_state")
+        if login_state == "manual_only":
+            # A previous CAPTCHA/external-auth verdict must not permanently skip
+            # discovery. Re-open the site's real login page; the wizard claims the
+            # relearning lease and only falls back to a user-owned cookie if the
+            # current page still proves that automatic login is unsafe.
+            from . import obs
+
+            obs.event(
+                "login_manual_only_recheck_requested",
+                logging.INFO,
+                site=site,
+                reason_code="previous_manual_only_verdict",
+            )
+            await self._start_smart_login(chat_id, site)
+            return True
+        await self._start_smart_login(chat_id, site)
+        return True
+
+    async def _maybe_smart_login(self, chat_id: str) -> bool:
+        """Start the site-specific login wizard when the selected site's method is auto."""
+        from .per_user import get_user
+        from .user_sites import user_sites
+
+        site = (
+            str(
+                get_user(self.store, chat_id, "marketplace.login_site")
+                or get_user(self.store, chat_id, "marketplace.name")
+                or self.store.get("marketplace.name")
+                or user_sites(self.store, chat_id)[0]
+            )
+            .strip()
+            .lower()
+        )
+        method = (
+            get_user(self.store, chat_id, f"credentials.{site}.method")
+            or self.store.get(f"credentials.{site}.method")
+            or "auto"
+        )
+        if str(method).lower() != "auto":
+            return False
+        await self._start_smart_login(chat_id, site)
+        return True
+
+    async def _start_smart_login(self, chat_id: str, site: str) -> None:
+        from .sitepath.login_manager import get_login_manager, site_login_target
+        from .sitepath.login_wizard import LoginWizard
+
+        await self._cancel_login_wizard(chat_id)
+        base_url, login_url = site_login_target(site)
+        # Authentication is deliberately independent of the user's LLM provider,
+        # key, model availability and token budget.
+        client = None
+
+        async def send(text: str) -> None:
+            await self.send(chat_id, text)
+
+        async def delete(message_id: Any) -> None:
+            await self.api.delete_message(chat_id, message_id)
+
+        async def send_options(text: str, markup: dict[str, Any]) -> None:
+            await self.send(chat_id, text, markup)
+
+        async def send_hourglass() -> None:
+            from .hourglass_sticker import STICKER_WEBP
+
+            sender = getattr(self.api, "send_sticker", None)
+            if callable(sender):
+                try:
+                    await sender(chat_id, STICKER_WEBP)
+                    return
+                except Exception as exc:  # noqa: BLE001 - keep the text notice as fallback
+                    log.debug("hourglass sticker could not be sent (%s)", type(exc).__name__)
+            await self.send(chat_id, "⏳")
+
+        wizard = LoginWizard(
+            site=site,
+            label=site_label(site),
+            base_url=base_url,
+            login_url=login_url,
+            manager=get_login_manager(),
+            send=send,
+            delete_message=delete,
+            send_options=send_options,
+            send_hourglass=send_hourglass,
+            llm=client,
+            requester_id=str(chat_id),
+        )
+        wizard._llm_client = client  # type: ignore[attr-defined]  # closed when the wizard ends
+        self._login_wizards[chat_id] = wizard
+        try:
+            result = await wizard.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("login wizard start failed: %s", type(exc).__name__)
+            await self.send(chat_id, "⚠️ ورود هوشمند شروع نشد؛ با روش کوکی ادامه می‌دهیم.")
+            result = None
+            await wizard.cancel()
+            from .sitepath.login_wizard import WizardResult
+
+            result = WizardResult("fallback", reason="error")
+        if result is not None:
+            await self._login_wizard_done(chat_id, wizard, result)
+
+    async def _login_wizard_message(self, chat_id: str, text: str, message_id: Any) -> bool:
+        wizard = self._login_wizards.get(chat_id)
+        if wizard is None:
+            return False
+        if text.startswith("/"):
+            if text.split()[0].lower() != "/cancel":
+                await self._cancel_login_wizard(chat_id)  # any other command abandons the login
+            return False
+        result = await wizard.on_text(text, message_id)
+        if result is not None:
+            await self._login_wizard_done(chat_id, wizard, result)
+        return True
+
+    async def _cancel_login_wizard(self, chat_id: str) -> bool:
+        wizard = self._login_wizards.pop(chat_id, None)
+        if wizard is None:
+            return False
+        await wizard.cancel()
+        client = getattr(wizard, "_llm_client", None)
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    async def _login_wizard_done(self, chat_id: str, wizard: Any, result: Any) -> None:
+        from .onboarding import site_cookie_questions
+
+        self._login_wizards.pop(chat_id, None)
+        client = getattr(wizard, "_llm_client", None)
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        site = wizard.site
+        if result.status != "ok" and result.reason == "manual_cookie":
+            set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+            await self.send(
+                chat_id,
+                f"🍪 روش اتصال نشست برای «{escape(site_label(site))}» انتخاب شد. "
+                "کوکی را فقط پس از ورود مستقیم به همین سایت ارسال کن؛ نشست با آداپتور سایت بررسی می‌شود.\n"
+                "مقدار کوکی محرمانه است و فقط در حساب خودت ذخیره می‌شود.",
+            )
+            await self._start_flow(
+                chat_id, "market_login_cookie", site_cookie_questions(self.store, chat_id, site)
+            )
+            return
+        if result.status == "paused":
+            # The wizard already sent the short user-facing paused notice.
+            return
+        if result.status != "ok" and result.reason == "invalid_input":
+            await self.send(
+                chat_id,
+                "❌ سایت چند بار مقدار واردشده را نامعتبر دانست (دکمهٔ ورود فعال نشد) و چیزی ارسال نشد. "
+                "قالب شماره/شناسه را بررسی کن (مثلاً شمارهٔ موبایل ۱۱ رقمی با 09 شروع می‌شود) و دوباره /market را اجرا کن.",
+            )
+            return
+        if result.status != "ok" and result.reason == "bad_login":
+            if not getattr(wizard.session, "catalog_mode", False):
+                try:
+                    from .sitepath.login_manager import get_login_manager
+
+                    manager = get_login_manager()
+                    state = manager.state(site)
+                    if state.get("login_state") == "relearning" and str(
+                        state.get("relogin_owner") or ""
+                    ) == str(chat_id):
+                        manager.mark_paused(
+                            site,
+                            reason="bad_login_attempts_exhausted",
+                            owner_id=chat_id,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "could not release login-learning lease site=%s error_type=%s",
+                        site,
+                        type(exc).__name__,
+                    )
+            await self.send(
+                chat_id,
+                "❌ سایت اطلاعات ورود را نپذیرفت. مشخصات حساب را بررسی کن و بعداً دوباره /market را اجرا کن.",
+            )
+            return
+        if result.status != "ok" and not getattr(wizard.session, "catalog_mode", False):
+            try:
+                from .sitepath.login_manager import get_login_manager
+
+                manager = get_login_manager()
+                state = manager.state(site)
+                method_id = str(getattr(wizard.session, "selected_method_id", "") or "")
+                if result.reason in {"captcha", "external_auth", "unsafe_form"}:
+                    if method_id and manager.catalog(site) is not None:
+                        manager.mark_method_manual_only(
+                            site,
+                            method_id,
+                            reason=f"manual_auth_required:{result.reason}",
+                            owner_id=chat_id,
+                        )
+                    else:
+                        manager.mark_manual_only(
+                            site, reason=f"manual_login_required:{result.reason}", owner_id=chat_id
+                        )
+                elif state.get("login_state") == "relearning" and str(
+                    state.get("relogin_owner") or ""
+                ) == str(chat_id):
+                    manager.mark_paused(
+                        site, reason=f"catalogue_not_proven:{result.status}", owner_id=chat_id
+                    )
+                state = manager.state(site)
+                if state.get("login_state") not in {"ready", "manual_only"} and result.reason not in {
+                    "transient",
+                    "llm_error",
+                }:
+                    from .sitepath.login_wizard import _user_facing_failure
+
+                    await self.send(chat_id, "⏸ " + _user_facing_failure(result.reason or "failed"))
+                    return
+            except Exception:  # noqa: BLE001
+                await self.send(chat_id, "⏸ وضعیت مسیر ورود قابل تأیید نیست؛ سایت برای امنیت متوقف می‌ماند.")
+                return
+        if result.status == "ok" and result.cookie_header:
+            # A freshly issued cookie is unverified until the site's own adapter accepts it.
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site}.{cred_field}", None)
+            set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
+            set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+            await self._maybe_qualify_referral(chat_id)
+            await self._post_setup(chat_id, site=site, login_wizard=wizard)
+            return
+        # A local DOM detector may fail closed for an unfamiliar form, CAPTCHA
+        # or external identity provider. Offer the explicit user-owned session path.
+        await self.send(
+            chat_id,
+            f"⚠️ ورود خودکار «{escape(site_label(site))}» از این صفحه قابل انجام نبود. "
+            "می‌توانی پس از ورود مستقیم به سایت، نشست شخصی خودت را متصل کنی. "
+            "کوکی فقط پس از بررسی آداپتور همین سایت پذیرفته می‌شود.",
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "🍪 اتصال نشست / کوکی", "callback_data": f"login-cookie:{site}"}],
+                    [{"text": "🔄 تلاش دوباره برای تحلیل ورود", "callback_data": f"login-retry:{site}"}],
+                ]
+            },
+        )
+
+    def _release_unverified_login_method(
+        self, login_wizard: Any | None, site: str, chat_id: str, *, reason: str
+    ) -> None:
+        if login_wizard is None or not getattr(login_wizard, "method_lease_claimed", False):
+            return
+        session = getattr(login_wizard, "session", None)
+        method_id = str(getattr(session, "selected_method_id", "") or "")
+        if not method_id:
+            return
+        try:
+            from .sitepath.login_manager import get_login_manager
+
+            get_login_manager().release_method_learning(
+                site,
+                method_id,
+                owner_id=chat_id,
+                reason=reason,
+            )
+            login_wizard.method_lease_claimed = False
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "could not release method learning lease site=%s error_type=%s",
+                site,
+                type(exc).__name__,
+            )
+
+    def _confirm_login_method_route(self, login_wizard: Any | None, site: str, chat_id: str) -> None:
+        """Keep login selectors ephemeral; only the user's verified session is persisted."""
+        session = getattr(login_wizard, "session", None)
+        if not getattr(session, "catalog_mode", False):
+            return
+        # Release any lease left by a legacy caller; adaptive login itself never
+        # claims or writes a shared route.
+        if getattr(login_wizard, "method_lease_claimed", False):
+            self._release_unverified_login_method(
+                login_wizard, site, chat_id, reason="adaptive_route_not_persisted"
+            )
+        try:
+            from . import obs
+
+            obs.event(
+                "login_runtime_route_not_persisted",
+                logging.INFO,
+                site=site,
+                method_id=str(getattr(session, "selected_method_id", "") or ""),
+                reason_code="live_dom_discovery",
+                user_session_verified=True,
+            )
+        except Exception:  # noqa: BLE001 - observability must not affect login completion
+            pass
+
+    async def _post_setup(
+        self,
+        chat_id: str,
+        *,
+        site: str | None = None,
+        login_wizard: Any | None = None,
+    ) -> bool:
+        """Right after setup: prove the login works, then offer «شروع فعالیت».
+
+        Only a *successful* test keeps a username/password credential: it is
+        stored encrypted (settings-store vault) and marked verified, so later
+        runs reuse it and never ask for the login method again.  A password
+        whose test fails is discarded instead of being kept on disk.
+
+        Returns True only when this exact user's session is accepted by the
+        site's adapter. Login form selectors are discovered live and are not shared.
+        """
+        from .credentials import site_credentials as _site_credentials
+        from .per_user import get_user as _get_user
+
+        site_name = (
+            str(
+                site
+                or _get_user(self.store, chat_id, "marketplace.login_site")
+                or _get_user(self.store, chat_id, "marketplace.name")
+                or self.store.get("marketplace.name")
+                or "parscoders"
+            )
+            .strip()
+            .lower()
+        )
+        if site_name == "mock":
+            return False
+        # Never let a global credential for another marketplace make this site look ready.
+        creds_ready = _site_credentials(site_name, self.store, chat_id=chat_id).ready
+        if not creds_ready:
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="user_session_not_ready"
+            )
+            await self.send(
+                chat_id,
+                f"🔐 هنوز نشست «{escape(site_label(site_name))}» متصل نیست؛ /market را برای همین سایت کامل کن.",
+            )
+            return False
+        self._log(f"checking session for {site_name} chat={chat_id}")
+        try:
+            check = await check_site(
+                self.store,
+                config_path=self.config_path,
+                chat_id=chat_id,
+                site=site_name,
+                # the wizard's own browser has just seen this login succeed
+                browser_proven=login_wizard is not None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "site session verification failed site=%s error_type=%s error=%s",
+                site_name,
+                type(exc).__name__,
+                str(exc)[:200],
+                exc_info=True,
+            )
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="site_session_verification_error"
+            )
+            await self.send(
+                chat_id,
+                "بررسی نهایی نشست این سایت کامل نشد؛ دوباره از /market تلاش کن.",
+            )
+            return False
         await self.send(chat_id, check.message())
+        log.log(
+            logging.INFO if check.ok else logging.WARNING,
+            "post-login verification site=%s ok=%s session_ok=%s reason_code=%s method=%s",
+            site_name,
+            check.ok,
+            check.session_ok,
+            check.reason_code or "ok",
+            check.method,
+        )
         if not check.ok:
-            return
+            self._release_unverified_login_method(
+                login_wizard, site_name, chat_id, reason="site_session_test_failed"
+            )
+            try:
+                from .credentials import discard_unverified_password
+
+                if check.method == "credentials" and discard_unverified_password(
+                    self.store, check.site, chat_id=chat_id
+                ):
+                    await self.send(
+                        chat_id,
+                        "🔐 رمزی که تست ورودش موفق نبود نگه داشته نشد؛ از /market دوباره واردش کن. "
+                        "فقط رمزی ذخیره می‌شود که ورودش همین‌جا تأیید شود.",
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            from .per_user import set_user
+
+            for cred_field in ("verified", "verified_at", "verified_method"):
+                set_user(self.store, chat_id, f"credentials.{site_name}.{cred_field}", None)
+            return False
+        try:
+            from .credentials import mark_credentials_verified
+
+            mark_credentials_verified(self.store, check.site, chat_id=chat_id, method=check.method)
+        except Exception:  # noqa: BLE001
+            pass
+        self._confirm_login_method_route(login_wizard, site_name, chat_id)
+        if check.method == "credentials":
+            await self.send(
+                chat_id,
+                "🔐 نام کاربری و رمزت با ورود موفق تست شد و به‌صورت <b>رمزنگاری‌شده</b> ذخیره شد؛ "
+                "از این به بعد با زدن «شروع فعالیت» دیگر روش ورود از تو پرسیده نمی‌شود.",
+            )
+        from .sitepath.login_manager import get_login_manager
+
+        if not get_login_manager().is_available(site_name):
+            await self.send(
+                chat_id,
+                f"✅ نشست حساب «{escape(site_label(site_name))}» تأیید شد، اما موتور ورود برای این سایت در دسترس نیست. "
+                "تا ثبت و فعال‌سازی سایت، ارسال پیشنهاد متوقف می‌ماند.",
+            )
+            return False
         await self.send(
             chat_id,
             "همه‌چیز آماده است. با زدن دکمه‌ی زیر، رصد پروژه‌ها و ارسال پیشنهاد شروع می‌شود.",
@@ -2796,7 +5021,7 @@ class BotService:
                 ]
             },
         )
-
+        return True
 
     # ── referral & start with deep link ──────────────────────────
     def _bot_username(self) -> str:
@@ -2850,7 +5075,10 @@ class BotService:
                 ok = await rm.record_referral(chat_id, code)
                 await s.commit()
                 if ok:
-                    await self.send(chat_id, f"🎁 خوش آمدید! شما با لینک دوست وارد شدید — کد <code>{code}</code> ثبت شد.\nبا تکمیل اتصال بازار، دوست‌تان پاداش می‌گیرد و شما هم می‌توانید دوستان خود را دعوت کنید: /invite")
+                    await self.send(
+                        chat_id,
+                        f"🎁 خوش آمدید! شما با لینک دوست وارد شدید — کد <code>{code}</code> ثبت شد.\nبا تکمیل اتصال بازار، دوست‌تان پاداش می‌گیرد و شما هم می‌توانید دوستان خود را دعوت کنید: /invite",
+                    )
                     # also ensure invitee has code
                     async with db.session_factory() as s2:
                         rm2 = ReferralManager(s2, bot_username=self._bot_username())
@@ -2860,29 +5088,63 @@ class BotService:
             await db.dispose()
         except Exception as exc:
             import logging
+
             logging.getLogger(__name__).debug("referral start failed: %s", exc)
         return False
 
     async def _maybe_qualify_referral(self, chat_id: str) -> None:
-        """Call after setup/market complete — if invitee finishes, inviter gets milestone."""
+        """An invited user counts once they really set the bot up; then the inviter is told.
+
+        "Really" = own AI key verified + profile saved + marketplace account connected
+        (anti-abuse: empty throw-away accounts do not earn rewards).
+        """
         try:
+            from .per_user import (
+                is_llm_onboarding_done,
+                is_marketplace_onboarding_done,
+                is_profile_onboarding_done,
+            )
+
+            if not (
+                is_llm_onboarding_done(self.store, chat_id)
+                and is_profile_onboarding_done(self.store, chat_id)
+                and is_marketplace_onboarding_done(self.store, chat_id)
+            ):
+                return
             from .db import Database
             from .subscriptions.referrals import ReferralManager
 
             db_url = self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"
             db = Database(str(db_url))
             await db.init()
-            async with db.session_factory() as s:
-                rm = ReferralManager(s, bot_username=self._bot_username())
-                grants = await rm.mark_setup_complete(chat_id)
-                await s.commit()
-                # notify inviter if milestone hit (best-effort)
-                for g in grants:
-                    # we don't know inviter chat to push — log only; they will see on /invite
-                    pass
-            await db.dispose()
-        except Exception:
-            pass
+            try:
+                async with db.session_factory() as s:
+                    rm = ReferralManager(s, bot_username=self._bot_username())
+                    outcome = await rm.qualify_invitee(chat_id)
+                    await s.commit()
+            finally:
+                await db.dispose()
+            if outcome:
+                await self._tell_inviter(outcome)
+        except Exception as exc:  # noqa: BLE001 - rewards must never break onboarding
+            log.debug("referral qualify failed: %s", exc)
+
+    async def _tell_inviter(self, outcome: dict) -> None:
+        """Push a clear message to the inviter: friend counted, progress, reward earned."""
+        lines = [
+            "🎉 <b>یکی از دوستانی که دعوت کردی تنظیمات را کامل کرد!</b>",
+            f"👥 دعوت‌های موفق تو: <b>{outcome['total']}</b>",
+        ]
+        for grant in outcome.get("grants") or []:
+            plan = get_plan_title(grant.get("plan"))
+            lines.append(
+                f"🎁 پاداش فعال شد: <b>{grant.get('days')} روز پلن {plan}</b> — همین الان قابل استفاده است (/account)."
+            )
+        nxt = outcome.get("next")
+        if nxt:
+            left = max(0, int(nxt["count"]) - int(outcome["total"]))
+            lines.append(f"🎯 تا پاداش بعدی ({nxt['title']}) {left} دعوت دیگر مانده — /invite")
+        await self.send(outcome["inviter"], "\n".join(lines))
 
     async def _cmd_start(self, chat_id: str, rest: str = "") -> None:
         await self._ensure_bot_username_cached()
@@ -2896,11 +5158,16 @@ class BotService:
             return
         # Fallback to legacy global readiness check for old installs (e.g. tests expecting token question)
         try:
-            from .onboarding import readiness, missing_steps
+            from .onboarding import missing_steps, readiness
+
             state = readiness(self.store)
-            if not state["setup_completed"] or missing_steps(self.store, include_recommended=False):
+            if not state["setup_completed"] or missing_steps(
+                self.store, chat_id=chat_id, include_recommended=False
+            ):
                 # If per-user done but global missing, skip legacy setup and show dashboard
-                if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(self.store, chat_id):
+                if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
+                    self.store, chat_id
+                ):
                     pass
                 else:
                     await self.send(
@@ -2925,7 +5192,12 @@ class BotService:
             db = Database(str(db_url))
             await db.init()
             async with db.session_factory() as s:
-                mgr = SubscriptionManager(s, zarinpal_config=ZarinpalConfig(merchant_id=str(self.store.get("zarinpal.merchant_id") or "")))
+                mgr = SubscriptionManager(
+                    s,
+                    zarinpal_config=ZarinpalConfig(
+                        merchant_id=str(self.store.get("zarinpal.merchant_id") or "")
+                    ),
+                )
                 user, plan = await mgr.effective_plan(chat_id)
                 title = plan.title if plan else None
                 rm = ReferralManager(s, bot_username=self._bot_username())
@@ -2957,7 +5229,7 @@ class BotService:
         await self._ensure_bot_username_cached()
         try:
             from .db import Database
-            from .subscriptions.referrals import ReferralManager, MILESTONES
+            from .subscriptions.referrals import MILESTONES, ReferralManager
 
             db_url = self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"
             db = Database(str(db_url))
@@ -2997,7 +5269,15 @@ class BotService:
                 _, link = await rm.invite_link(chat_id)
                 await s.commit()
             await db.dispose()
-            await self.send(chat_id, f"🔗 لینک دعوت شما:\n<code>{link}</code>\n\nروی لینک بزنید و نگه دارید تا کپی شود، یا از دکمه اشتراک استفاده کنید.", {"inline_keyboard": [[{"text": "📤 اشتراک در تلگرام", "url": f"https://t.me/share/url?url={link}"}]]})
+            await self.send(
+                chat_id,
+                f"🔗 لینک دعوت شما:\n<code>{link}</code>\n\nروی لینک بزنید و نگه دارید تا کپی شود، یا از دکمه اشتراک استفاده کنید.",
+                {
+                    "inline_keyboard": [
+                        [{"text": "📤 اشتراک در تلگرام", "url": f"https://t.me/share/url?url={link}"}]
+                    ]
+                },
+            )
         except Exception as exc:
             await self.send(chat_id, f"⚠️ {exc}")
 
@@ -3011,7 +5291,11 @@ class BotService:
 
             db_url = self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"
             # settings_store may hold zarinpal merchant
-            merchant = str(self.store.get("zarinpal.merchant_id") or self.store.get("payments.zarinpal_merchant_id") or "")
+            merchant = str(
+                self.store.get("zarinpal.merchant_id")
+                or self.store.get("payments.zarinpal_merchant_id")
+                or ""
+            )
             sandbox = bool(self.store.get("zarinpal.sandbox"))
             cfg = ZarinpalConfig(merchant_id=merchant, sandbox=sandbox)
             db = Database(str(db_url))
@@ -3042,23 +5326,34 @@ class BotService:
 
         plan = get_plan(plan_id.strip().lower())
         if plan.is_free():
-            await self.send(chat_id, "پلن رایگان فعال است — نیاز به پرداخت ندارد. ✅\nبرای سقف بالاتر یک پلن پولی بخرید: /plans")
+            await self.send(
+                chat_id,
+                "پلن رایگان فعال است — نیاز به پرداخت ندارد. ✅\nبرای سقف بالاتر یک پلن پولی بخرید: /plans",
+            )
             return
         gw = (gateway or "zibal").lower()
         # friendly label
         try:
             from .subscriptions.gateways import GATEWAYS_META as _GM
+
             gname = _GM.get(gw, _GM["zarinpal"]).label_fa
         except Exception:
             gname = gw
-        await self.send(chat_id, f"⏳ در حال ساخت لینک پرداخت <b>{escape(gname)}</b> برای <b>{escape(plan.title)}</b> ({escape(plan.formatted_price)}) ...")
+        await self.send(
+            chat_id,
+            f"⏳ در حال ساخت لینک پرداخت <b>{escape(gname)}</b> برای <b>{escape(plan.title)}</b> ({escape(plan.formatted_price)}) ...",
+        )
         try:
             from .db import Database
             from .subscriptions.manager import SubscriptionManager
             from .subscriptions.zarinpal import ZarinpalConfig
 
             db_url = self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"
-            merchant = str(self.store.get("zarinpal.merchant_id") or self.store.get("payments.zarinpal_merchant_id") or "")
+            merchant = str(
+                self.store.get("zarinpal.merchant_id")
+                or self.store.get("payments.zarinpal_merchant_id")
+                or ""
+            )
             sandbox = bool(self.store.get("zarinpal.sandbox"))
             cb = str(self.store.get("zarinpal.callback_url") or "https://bidpilot.local/payment/callback")
             cfg = ZarinpalConfig(merchant_id=merchant, sandbox=sandbox, callback_url=cb)
@@ -3071,7 +5366,11 @@ class BotService:
             await db.dispose()
             from .bot_ui import payment_created_text, payment_keyboard
 
-            await self.send(chat_id, payment_created_text(plan, url, payment.authority or "", gateway=gw), payment_keyboard(payment.authority or "", url, gateway=gw))
+            await self.send(
+                chat_id,
+                payment_created_text(plan, url, payment.authority or "", gateway=gw),
+                payment_keyboard(payment.authority or "", url, gateway=gw),
+            )
         except Exception as exc:
             log.exception("buy failed")
             await self.send(chat_id, f"❌ ساخت پرداخت ناموفق: {escape(str(exc))}\n\nراهنما: /zarinpal")
@@ -3084,7 +5383,11 @@ class BotService:
             from .subscriptions.zarinpal import ZarinpalConfig
 
             db_url = self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3"
-            merchant = str(self.store.get("zarinpal.merchant_id") or self.store.get("payments.zarinpal_merchant_id") or "")
+            merchant = str(
+                self.store.get("zarinpal.merchant_id")
+                or self.store.get("payments.zarinpal_merchant_id")
+                or ""
+            )
             sandbox = bool(self.store.get("zarinpal.sandbox"))
             cfg = ZarinpalConfig(merchant_id=merchant, sandbox=sandbox)
             db = Database(str(db_url))
@@ -3099,23 +5402,33 @@ class BotService:
                 plan = _gp(payment.plan_id)
                 from .bot_ui import payment_verified_text
 
-                await self.send(chat_id, payment_verified_text(plan, payment.ref_id or "—", sub.expires_at if sub else None))
+                await self.send(
+                    chat_id,
+                    payment_verified_text(plan, payment.ref_id or "—", sub.expires_at if sub else None),
+                )
                 # referral bonus: if this user was invited, give inviter +7 days
                 try:
                     from .subscriptions.referrals import ReferralManager
 
                     rm2 = ReferralManager(s, bot_username=self._bot_username())
+                    inviter = await rm2.inviter_of(chat_id)
                     bonus = await rm2.mark_purchase(chat_id, plan.id)
                     await s.commit()
-                    if bonus:
+                    if bonus and inviter:
                         days = bonus[0].get("days", 7)
-                        await self.send(chat_id, f"🎁 پاداش دعوت برای معرف شما ثبت شد: +{days} روز")
+                        await self.send(
+                            inviter,
+                            f"🎁 <b>دوستی که دعوت کرده بودی پلن «{escape(plan.title)}» خرید!</b>\n"
+                            f"برای تشکر، <b>{days} روز</b> به پلن تو اضافه شد — /account",
+                        )
                 except Exception:
                     pass
                 await self._cmd_account(chat_id)
             await db.dispose()
         except Exception as exc:
-            await self.send(chat_id, f"❌ تأیید ناموفق: {escape(str(exc))}\nکد را چک کن یا دوباره /plans → خرید بزن.")
+            await self.send(
+                chat_id, f"❌ تأیید ناموفق: {escape(str(exc))}\nکد را چک کن یا دوباره /plans → خرید بزن."
+            )
 
     async def _cmd_account(self, chat_id: str) -> None:
         try:
@@ -3138,21 +5451,70 @@ class BotService:
                 ph = await repo.bids_per_hour(user_chat_id=chat_id)
                 pd = await repo.bids_per_day(user_chat_id=chat_id)
                 pm = await repo.bids_per_month(user_chat_id=chat_id)
-                from .bot_ui import status_card, progress_bar
+                from datetime import datetime, timedelta, timezone
 
-                exp = user.plan_expires_at.strftime("%Y/%m/%d") if user and user.plan_expires_at else "—"
+                from .bot_ui import progress_bar, status_card
+                from .ratelimit import format_wait
+                from .user_sites import plan_sites, user_sites
+
+                now = datetime.now(timezone.utc)
+                if user and user.plan_expires_at:
+                    expires = (
+                        user.plan_expires_at
+                        if user.plan_expires_at.tzinfo
+                        else user.plan_expires_at.replace(tzinfo=timezone.utc)
+                    )
+                    days_left = max(0, (expires - now).days)
+                    exp = (
+                        f"{expires.strftime('%Y/%m/%d')} ({days_left} روز مانده)"
+                        if plan.id != "free"
+                        else "—"
+                    )
+                else:
+                    exp = "بدون انقضا" if plan.id == "free" else "—"
                 usage = {"per_hour": ph, "per_day": pd}
+                from .subscriptions.entitlements import entitlements_for_plan
+
+                ent = entitlements_for_plan(plan)
+                sp = plan_sites(self.store, chat_id, ent)
+                chosen = user_sites(self.store, chat_id)
+                waits: list[str] = []
+                if ph >= plan.limits.max_bids_per_hour:
+                    first = await repo.oldest_bid_since(now - timedelta(hours=1), user_chat_id=str(chat_id))
+                    if first:
+                        waits.append(
+                            f"⏳ ظرفیت ساعتی پر است؛ حدود {format_wait((first + timedelta(hours=1) - now).total_seconds())} دیگر آزاد می‌شود."
+                        )
+                if pd >= plan.limits.max_bids_per_day:
+                    first = await repo.oldest_bid_since(now - timedelta(days=1), user_chat_id=str(chat_id))
+                    if first:
+                        waits.append(
+                            f"⏳ ظرفیت روزانه پر است؛ حدود {format_wait((first + timedelta(days=1) - now).total_seconds())} دیگر آزاد می‌شود."
+                        )
                 card = (
                     f"<b>👤 حساب {escape(str(chat_id))}</b>\n"
                     f"{plan.badge} <b>{escape(plan.title)}</b> — {escape(plan.tagline)}\n"
                     f"💳 {escape(plan.formatted_price)} · {escape(plan.price_per_day)}\n"
                     f"⏰ انقضا: <b>{exp}</b>\n"
-                    f"{'─'*28}\n"
+                    f"{'─' * 28}\n"
                     f"<b>مصرف</b>\n"
                     f"ساعتی: {ph}/{plan.limits.max_bids_per_hour} {progress_bar(ph, plan.limits.max_bids_per_hour)}\n"
                     f"روزانه: {pd}/{plan.limits.max_bids_per_day} {progress_bar(pd, plan.limits.max_bids_per_day)}\n"
                     f"ماهانه: {pm}/{plan.limits.max_bids_per_month if plan.limits.max_bids_per_month < 999999 else '∞'}\n"
                     f"فاصله ایمن: {plan.limits.min_seconds_between_bids}s\n"
+                    f"{'─' * 28}\n"
+                    f"<b>قابلیت‌ها</b>\n"
+                    f"🌐 سایت همزمان: {min(len(chosen), plan.limits.max_active_sites)}/{plan.limits.max_active_sites} — "
+                    + "، ".join(escape(site_label(n)) for n in chosen[: plan.limits.max_active_sites])
+                    + "\n"
+                    f"🔎 بررسی تا {plan.limits.max_projects_per_poll} پروژه در هر دور\n"
+                    + (
+                        f"⏸ منتظر ارتقا: {'، '.join(escape(site_label(n)) for n in sp.paused_by_plan)}\n"
+                        if sp.paused_by_plan
+                        else ""
+                    )
+                    + ("".join(w + "\n" for w in waits))
+                    + ("\n🎁 ارتقای رایگان با دعوت دوستان: /invite\n" if plan.id == "free" else "")
                 )
                 await self.send(chat_id, status_card(card, plan, usage), self._menu_keyboard())
             await db.dispose()
@@ -3167,8 +5529,12 @@ class BotService:
         # also surface current merchant status
         merchant = str(self.store.get("zarinpal.merchant_id") or "")
         sandbox = bool(self.store.get("zarinpal.sandbox"))
-        status = f"\n\n<b>وضعیت فعلی:</b>\n• merchant_id: {'<code>'+escape(merchant)+'</code>' if merchant else '<i>تنظیم نشده — پرداخت شبیه‌سازی می‌شود</i>'}\n• حالت: {'سندباکس (تست)' if sandbox else 'واقعی (Production)'}\n\n<i>برای تنظیم: <code>/settings</code> → zarinpal.merchant_id یا دستور: <code>bidpilot settings set zarinpal.merchant_id &lt;MERCHANT&gt;</code></i>"
-        await self.send(chat_id, guide + status, {"inline_keyboard": [[{"text": "💳 دیدن پلن‌ها", "callback_data": "cmd:plans"}]]})
+        status = f"\n\n<b>وضعیت فعلی:</b>\n• merchant_id: {'<code>' + escape(merchant) + '</code>' if merchant else '<i>تنظیم نشده — پرداخت شبیه‌سازی می‌شود</i>'}\n• حالت: {'سندباکس (تست)' if sandbox else 'واقعی (Production)'}\n\n<i>برای تنظیم: <code>/settings</code> → zarinpal.merchant_id یا دستور: <code>bidpilot settings set zarinpal.merchant_id &lt;MERCHANT&gt;</code></i>"
+        await self.send(
+            chat_id,
+            guide + status,
+            {"inline_keyboard": [[{"text": "💳 دیدن پلن‌ها", "callback_data": "cmd:plans"}]]},
+        )
 
     async def _cmd_payments(self, chat_id: str) -> None:
         try:
@@ -3180,14 +5546,21 @@ class BotService:
             db = Database(str(db_url))
             await db.init()
             async with db.session_factory() as s:
-                mgr = SubscriptionManager(s, zarinpal_config=ZarinpalConfig(merchant_id=str(self.store.get("zarinpal.merchant_id") or "")))
+                mgr = SubscriptionManager(
+                    s,
+                    zarinpal_config=ZarinpalConfig(
+                        merchant_id=str(self.store.get("zarinpal.merchant_id") or "")
+                    ),
+                )
                 pays = await mgr.list_payments(chat_id, limit=8)
                 if not pays:
                     await self.send(chat_id, "🧾 هنوز پرداختی ثبت نشده است.\n/plans برای خرید → زرین‌پال")
                 else:
-                    lines = ["<b>🧾 آخرین پرداخت‌ها</b>", "─"*28]
+                    lines = ["<b>🧾 آخرین پرداخت‌ها</b>", "─" * 28]
                     for p in pays:
-                        lines.append(f"• {p.plan_id} — {p.amount_toman:,} تومان — <b>{escape(p.status)}</b> — <code>{escape(p.authority or '—')}</code>")
+                        lines.append(
+                            f"• {p.plan_id} — {p.amount_toman:,} تومان — <b>{escape(p.status)}</b> — <code>{escape(p.authority or '—')}</code>"
+                        )
                     await self.send(chat_id, "\n".join(lines))
             await db.dispose()
         except Exception as exc:

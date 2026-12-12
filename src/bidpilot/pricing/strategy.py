@@ -188,7 +188,9 @@ class AISearchStrategy(PricingStrategy):
         result = self._fallback.price(project, budget)
         if result:
             result.strategy = self.name
-            result.rationale = f"🤖 قیمت پیشنهادی با تحلیل هوشمند (جستجوی بازار) — کندتر اما بهینه: {result.rationale}"
+            result.rationale = (
+                f"🤖 قیمت پیشنهادی با تحلیل هوشمند (جستجوی بازار) — کندتر اما بهینه: {result.rationale}"
+            )
         return result
 
     async def price_async(self, project: Project, budget: Budget | None) -> PricingResult | None:
@@ -196,7 +198,6 @@ class AISearchStrategy(PricingStrategy):
         # Try LLM estimate if provider available
         if self.llm_provider is not None and budget and budget.is_known:
             try:
-                from ..proposals.llm_client import LLMClient
                 from ..llm_providers import build_client
 
                 # Build a quick prompt to estimate market price
@@ -219,6 +220,7 @@ class AISearchStrategy(PricingStrategy):
                         tokens_per_minute = 0
                         proxy = ""
                         reasoning_effort = ""
+
                     cfg = _Cfg()
                 client = build_client(self.llm_provider, cfg)  # type: ignore[arg-type]
                 resp = await client.complete(system, user, max_tokens=256)

@@ -40,10 +40,11 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from ..config import Profile
-from ..jsonparse import parse_json_object
-from ..models import Project
+from ..jsonparse import parse_json_object, salvage_truncated_object
+from ..models import Budget, Project
 from ..text import clean_text, truncate
 from . import html_parser as parser
+from .listing_budget import detect_currency, listing_budget
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +108,19 @@ _SKIP_WORDS = (
     "twitter",
 )
 
+# The site's own /project/<id> URL scheme proves a page is a project even when
+# the model momentarily claims otherwise (live: 765797 answered
+# {"is_project": false} on its own project URL and silently dropped the only
+# skill-matching candidate of the preview run).
+_PROJECT_PATH_RE = re.compile(r"/projects?/\d+", re.IGNORECASE)
+
+# Appended to the extract prompt for the one retry: temperature 0.6 samples
+# again, and spelling out the URL contradiction usually corrects the miss.
+_NOT_PROJECT_NUDGE = (
+    "\n\n# یادآوری\nاین آدرس صفحهٔ پروژهٔ همین سایت است؛ اگر متن واقعاً محتوای "
+    "یک پروژهٔ باز را دارد، is_project را true بگذار و فیلدها را استخراج کن."
+)
+
 AGENT_SYSTEM = """تو «دستیار جست‌وجوی پروژه» هستی و مثل یک فریلنسر باتجربه داخل حساب کاربری \
 یک کاربر در یک سایت فریلنسری ایرانی کار می‌کنی.
 
@@ -123,6 +137,9 @@ AGENT_SYSTEM = """تو «دستیار جست‌وجوی پروژه» هستی و
 - فهرست‌های مختلف را با هم اشتباه نگیر: فهرست مخصوص تخصص من، فهرست همه‌ی پروژه‌های باز، \
 دسته‌بندی‌ها و جست‌وجو.
 - پروژه‌های بی‌ربط به تخصص کاربر را جمع نکن (مثلاً پروژه‌ی طراحی لوگو برای یک برنامه‌نویس موبایل).
+- ربطِ حوزه‌ای به‌تنهایی کافی نیست: دست‌کم یک مهارتِ دقیق از فهرست تخصص کاربر باید \
+به‌صورت مشخص در عنوان، شرح یا برچسب‌های پروژه دیده شود؛ پروژه‌ای که فقط به حوزه‌ی \
+کاری شبیه است ولی هیچ‌کدام از مهارت‌های کاربر را ندارد، جمع نکن.
 - فقط یک کار در هر پاسخ انجام بده و فقط JSON برگردان؛ هیچ توضیح اضافه‌ای ننویس."""
 
 STEP_PROMPT = """# تخصص کاربر (منبع مجاز برای سنجش ارتباط)
@@ -213,6 +230,8 @@ class PageSnapshot:
     text: str
     links: list[PageLink] = field(default_factory=list)
     is_login: bool = False
+    #: visible text of each project card on a list page, keyed by the project's id
+    cards: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -223,6 +242,11 @@ class DiscoveryResult:
     visited: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     used_llm: bool = True
+    #: what this run learned about the site's route (saved as a shared route profile)
+    list_url: str = ""
+    budget_where: str = ""  # listing | detail | none
+    currency: str = "toman"
+    currency_assumed: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +394,43 @@ def _extract_description(html: str, *, max_chars: int = 12_000) -> str:
     return ""
 
 
+def _card_key(url: str) -> str:
+    return _external_id(url, "")
+
+
+def _listing_cards(soup: Any, url: str, base_url: str) -> dict[str, str]:
+    """Text of every project card on a list page, keyed by project id.
+
+    A card is the largest ancestor of a project link that still holds links to ONE project only,
+    so the budget printed next to a title is read for that title and never for its neighbour.
+    """
+
+    def item_keys(node: Any) -> set[str]:
+        keys: set[str] = set()
+        for anchor in node.find_all("a", href=True):
+            absolute = urljoin(url, str(anchor.get("href") or "")).split("#")[0]
+            if _same_host(absolute, base_url) and _looks_like_item(absolute):
+                keys.add(_card_key(absolute))
+        return keys
+
+    cards: dict[str, str] = {}
+    for anchor in soup.find_all("a", href=True):
+        absolute = urljoin(url, str(anchor.get("href") or "")).split("#")[0]
+        if not (_same_host(absolute, base_url) and _looks_like_item(absolute)):
+            continue
+        key = _card_key(absolute)
+        node = anchor
+        for _ in range(8):
+            parent = node.parent
+            if parent is None or parent.name in {"body", "html", "[document]"} or len(item_keys(parent)) > 1:
+                break
+            node = parent
+        text = clean_text(node.get_text(" ", strip=True))
+        if len(text) <= 1_500 and len(text) > len(cards.get(key, "")):
+            cards[key] = text
+    return cards
+
+
 def digest_html(
     html: str,
     url: str,
@@ -428,6 +489,8 @@ def digest_html(
         links.append(PageLink(index=len(links), url=absolute, label=label or "بدون عنوان"))
         if len(links) >= max_links:
             break
+
+    cards = _listing_cards(soup, url, base_url)
 
     # Keep menu links above, but remove repetitive/hidden UI from the text sent to the model.
     for tag in soup(
@@ -489,7 +552,9 @@ def digest_html(
 
     if not text:
         text = clean_text(body.get_text(" ", strip=True))[:max_text]
-    return PageSnapshot(url=url, title=title, text=text[:max_text], links=links, is_login=is_login)
+    return PageSnapshot(
+        url=url, title=title, text=text[:max_text], links=links, is_login=is_login, cards=cards
+    )
 
 
 def render_links(links: list[PageLink], *, limit: int = 30) -> str:
@@ -560,12 +625,17 @@ class DiscoveryAgent:
         self.page_delay = max(0.0, page_delay)
         self._detail_pages = 0
         self._login_seen = False
+        self._cards: dict[str, str] = {}
+        self._listing_url = ""
+        self._currency, self._currency_assumed = "toman", True
+        self._budget_from_listing = 0
 
     # ------------------------------------------------------------------ public
     async def discover(self) -> DiscoveryResult:
         result = DiscoveryResult()
         self._detail_pages = 0
         self._login_seen = False
+        self._cards, self._listing_url, self._budget_from_listing = {}, "", 0
         queue: deque[str] = deque(self._seeds())
         visited: set[str] = set()
         history: list[str] = []
@@ -632,6 +702,23 @@ class DiscoveryAgent:
             )
             if page.is_login:
                 raise DiscoveryError("سایت فرم ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن.")
+            if page.cards:
+                self._cards.update(page.cards)
+                self._currency, self._currency_assumed = detect_currency(page.text)
+                # A useful listing card can appear later in the crawl (for example
+                # on the homepage after a detail page was already collected).
+                # Revisit prior candidates whenever new scoped card evidence arrives.
+                for existing_project in collected.values():
+                    self._apply_listing_budget(existing_project)
+                log.info(
+                    "[AI-DISCOVERY][LIST-CARDS] source=%s url=%s cards=%s currency=%s assumed=%s sample=%r",
+                    self.source_name,
+                    url,
+                    len(page.cards),
+                    self._currency,
+                    self._currency_assumed,
+                    next(iter(page.cards.values()), "")[:160],
+                )
 
             if (
                 self._project_page_like(url, page)
@@ -642,6 +729,7 @@ class DiscoveryAgent:
                 project = await self._read_project(url, html=html)
                 result.llm_calls += 1
                 if project is not None and project.uid not in collected:
+                    self._apply_listing_budget(project)
                     collected[project.uid] = project
                     history.append(f"پروژه خوانده شد: {truncate(project.title, 60)}")
                 continue
@@ -690,6 +778,8 @@ class DiscoveryAgent:
                 if indexes is None and decision.get("link") is not None:
                     indexes = [decision.get("link")]
                 chosen = _pick_many(page.links, indexes)
+                if chosen and page.cards:
+                    self._listing_url = url
                 if not chosen:
                     result.notes.append("مدل پروژه‌ای برای باز کردن انتخاب نکرد.")
                     continue
@@ -703,6 +793,7 @@ class DiscoveryAgent:
                     project = await self._read_project(link.url)
                     result.llm_calls += 1
                     if project is not None and project.uid not in collected:
+                        self._apply_listing_budget(project)
                         collected[project.uid] = project
                         history.append(f"پروژه خوانده شد: {truncate(project.title, 60)}")
                 if self.page_delay:
@@ -713,6 +804,14 @@ class DiscoveryAgent:
 
         result.pages_read += self._detail_pages
         result.projects = list(collected.values())
+        result.list_url = self._listing_url
+        result.currency, result.currency_assumed = self._currency, self._currency_assumed
+        if self._budget_from_listing:
+            result.budget_where = "listing"
+        else:
+            result.budget_where = (
+                "detail" if any(p.budget and p.budget.is_known for p in result.projects) else "none"
+            )
         if not result.projects and self._login_seen:
             raise DiscoveryError("سایت فرم ورود نشان داد؛ کوکی منقضی شده است — «/market» را بزن.")
         log.info(
@@ -750,9 +849,15 @@ class DiscoveryAgent:
     # ------------------------------------------------------------------ steps
     @staticmethod
     def _project_page_like(url: str, page: PageSnapshot) -> bool:
-        """True for a detail page: a project-ish URL with no list of projects on it."""
+        """Recognize canonical project detail URLs even when they show related projects."""
         if not _looks_like_item(url):
             return False
+        # A canonical /project/<numeric-id> URL is the strongest signal. Detail
+        # pages often render several "related/latest projects" cards below the
+        # actual description; those links must not turn the current detail into
+        # a list page or let the agent collect a neighbouring project instead.
+        if _PROJECT_PATH_RE.search(url):
+            return True
         item_links = sum(1 for link in page.links if _looks_like_item(link.url))
         return item_links < 3
 
@@ -817,15 +922,30 @@ class DiscoveryAgent:
         answer = await self._complete_json(AGENT_SYSTEM, prompt, max_tokens=STEP_MAX_TOKENS)
         raw_answer = getattr(answer, "text", answer)
         data = parse_json_object(raw_answer)
-        log.info(
-            "[AI-DISCOVERY][MODEL-OUTPUT] source=%s url=%s raw_output=%r parsed_json=%r",
+        salvaged = False
+        if not data:
+            # the model ran out of tokens inside a long "why": the action it already
+            # finished is still a valid decision (see salvage_truncated_object)
+            data = salvage_truncated_object(raw_answer)
+            salvaged = bool(data)
+        log.log(
+            logging.WARNING if salvaged else logging.INFO,
+            "[AI-DISCOVERY][MODEL-OUTPUT] source=%s url=%s finish=%s salvaged_truncated=%s "
+            "raw_output=%r parsed_json=%r",
             self.source_name,
             page.url,
+            getattr(answer, "finish_reason", "") or "",
+            salvaged,
             raw_answer,
             data,
         )
         if not data:
-            raise DiscoveryError("مدل JSON معتبر برنگرداند.")
+            truncated = bool(getattr(answer, "truncated", False))
+            raise DiscoveryError(
+                "خروجی مدل قبل از کامل شدن JSON بریده شد (finish=length)."
+                if truncated
+                else "مدل JSON معتبر برنگرداند."
+            )
         return data
 
     async def _read_project(self, url: str, *, html: str | None = None) -> Project | None:
@@ -877,16 +997,71 @@ class DiscoveryAgent:
             log.warning(
                 "[AI-EXTRACT][MODEL-FAILED] source=%s url=%s error=%r", self.source_name, url, str(exc)
             )
+            if _PROJECT_PATH_RE.search(url) and clean_text(page.title):
+                # Transient network (live: DNS blip dropped 765862) must not discard
+                # a canonical project page: keep it with page-derived basics and let
+                # enrichment re-read the scoped details to fill description/skills.
+                log.warning(
+                    "[AI-EXTRACT][MODEL-FAILED-FALLBACK] source=%s url=%s title=%r",
+                    self.source_name,
+                    url,
+                    page.title,
+                )
+                return self._to_project(
+                    url, {"is_project": True}, page, source_description=source_description
+                )
             return None
         raw_answer = getattr(answer, "text", answer)
         data = parse_json_object(raw_answer)
-        log.info(
-            "[AI-EXTRACT][MODEL-OUTPUT] source=%s url=%s raw_output=%r parsed_json=%r",
+        salvaged = False
+        if not data:
+            # finish=length can cut the JSON after the fields that matter; keep the
+            # pairs the model already finished (same rule as the agent-decision path).
+            # Enrichment later re-reads the scoped details, so the recovered fields
+            # are provisional but grounded.
+            data = salvage_truncated_object(raw_answer)
+            salvaged = bool(data)
+        log.log(
+            logging.WARNING if salvaged else logging.INFO,
+            "[AI-EXTRACT][MODEL-OUTPUT] source=%s url=%s salvaged_truncated=%s raw_output=%r parsed_json=%r",
             self.source_name,
             url,
+            salvaged,
             raw_answer,
             data,
         )
+        if data is not None and data.get("is_project") is False and _PROJECT_PATH_RE.search(url):
+            # A /project/<id> URL is the site's own proof that this page is a
+            # project; {"is_project": false} here is a false negative (live:
+            # 765797) and it silently dropped the only skill-matching candidate
+            # of the preview run. One nudged second sample usually corrects it.
+            log.warning("[AI-EXTRACT][RETRY-NOT-PROJECT] source=%s url=%s", self.source_name, url)
+            retry_data = None
+            try:
+                retried = await self._complete_json(
+                    EXTRACT_SYSTEM, prompt + _NOT_PROJECT_NUDGE, max_tokens=EXTRACT_MAX_TOKENS
+                )
+                retry_raw = getattr(retried, "text", retried)
+                retry_data = parse_json_object(retry_raw) or salvage_truncated_object(retry_raw)
+                log.log(
+                    logging.INFO
+                    if retry_data and retry_data.get("is_project") is not False
+                    else logging.WARNING,
+                    "[AI-EXTRACT][RETRY-NOT-PROJECT-RESULT] source=%s url=%s raw=%r parsed=%r",
+                    self.source_name,
+                    url,
+                    retry_raw,
+                    retry_data,
+                )
+            except Exception as exc:
+                log.warning(
+                    "[AI-EXTRACT][RETRY-NOT-PROJECT-FAILED] source=%s url=%s error=%r",
+                    self.source_name,
+                    url,
+                    str(exc),
+                )
+            if retry_data is not None and retry_data.get("is_project") is not False:
+                data = retry_data
         if not data or data.get("is_project") is False:
             log.warning(
                 "[AI-EXTRACT][REJECTED] source=%s url=%s reason=%s",
@@ -903,6 +1078,31 @@ class DiscoveryAgent:
                 url,
             )
         return project
+
+    def _apply_listing_budget(self, project: Project) -> None:
+        """Some sites print the budget only on the list card, never on the project page."""
+        if project.budget is not None and project.budget.is_known:
+            return
+        card = self._cards.get(project.external_id) or self._cards.get(_card_key(project.url))
+        if not card:
+            return
+        budget = listing_budget(card, currency=self._currency)
+        if budget is None or not budget.is_known:
+            return
+        project.budget = budget
+        project.raw = {
+            **(project.raw or {}),
+            "budget_origin": "listing_card",
+            "budget_text": budget.source_text,
+        }
+        self._budget_from_listing += 1
+        log.info(
+            "[AI-DISCOVERY][BUDGET-FROM-LIST] source=%s id=%s budget=%r currency=%s",
+            self.source_name,
+            project.external_id,
+            budget.model_dump(),
+            self._currency,
+        )
 
     def _to_project(
         self,
@@ -941,6 +1141,7 @@ class DiscoveryAgent:
             if page_budget is not None and (page_budget.is_known or page_budget.negotiable)
             else description_budget
         )
+        budget: Budget | None
         if verified_budget is not None and (verified_budget.is_known or verified_budget.negotiable):
             # Prefer deterministic extraction from page evidence to the model's claim.
             budget = verified_budget
@@ -948,13 +1149,18 @@ class DiscoveryAgent:
             budget_source = "page_text" if verified_budget is page_budget else "description_text"
         else:
             candidate = " ".join(budget_text.split()).casefold()
-            if candidate and candidate in evidence_text:
-                budget = parser.parse_budget_text(budget_text)
-                budget_source = "model_value_verified_in_page" if budget else "missing"
-            else:
+            budget = (
+                parser.parse_budget_text(budget_text) if candidate and candidate in evidence_text else None
+            )
+            if budget is not None and not (budget.is_known or budget.negotiable):
+                # The phrase exists on the page but is not a budget — models
+                # sometimes echo a section heading ("محدوده خدمات مورد انتظار").
                 budget = None
+            if budget is None:
                 budget_text = ""
                 budget_source = "missing"
+            else:
+                budget_source = "model_value_verified_in_page"
 
         deadline = clean_text(str(data.get("deadline_text") or ""))[:100]
         deadline_match = _DEADLINE_RE.search(evidence_text)

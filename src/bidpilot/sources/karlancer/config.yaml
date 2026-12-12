@@ -175,6 +175,8 @@ bid:
 
 # --- auth -------------------------------------------------------------------
 auth:
+  # where the AI-guided login (ورود هوشمند) starts; the shape of the form is learned, not configured
+  login_url: "/login"
   mode: "cookie"
   cookie_name: "PHPSESSID"
   # --- checking the saved session (used by /test and after setup) -------------

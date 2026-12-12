@@ -97,6 +97,146 @@ async def test_full_cycle_submits_bids_and_skips_blacklisted(tmp_path):
     await application.close()
 
 
+async def test_budget_filter_runs_after_on_demand_detail_enrichment(tmp_path):
+    from bidpilot.models import Budget
+
+    config = make_config(tmp_path, submit_mode="dry_run")
+    config.filters.require_budget = True
+    config.filters.require_skill_match = True
+    config.profile.stack = ["Python"]
+    config.sources = [
+        SourceConfig(
+            type="mock",
+            settings={
+                "projects": [
+                    {
+                        "external_id": "detail-budget",
+                        "title": "پروژه عمومی",
+                        "description": "",
+                        "skills": [],
+                    }
+                ],
+                "latency": 0,
+            },
+        )
+    ]
+    application, _ = await build_app(config)
+    enriched_ids = []
+
+    async def enrich(project):
+        enriched_ids.append(project.external_id)
+        return project.model_copy(
+            update={
+                "budget": Budget(min=500_000, max=1_000_000),
+                "description": "توسعه سرویس با Python",
+                "skills": ["Python"],
+            }
+        )
+
+    application.sources["mock"].enrich_project = enrich
+    report = (await application.cycle())[0]
+
+    assert enriched_ids == ["detail-budget"]
+    assert report.dry_run == 1
+    assert report.skipped == 0
+    await application.close()
+
+
+async def test_untrusted_ai_page_text_reaches_detail_enrichment_before_exclusion(tmp_path):
+    config = make_config(tmp_path, submit_mode="dry_run")
+    config.sources = [
+        SourceConfig(
+            type="mock",
+            settings={
+                "projects": [
+                    {
+                        "external_id": "ai-page-text",
+                        "title": "هک اکانت در پروژه پیشنهادی کناری",
+                        "description": "شرح کل صفحه شامل پروژه‌های کناری درباره هک است.",
+                        "budget": {"min": 1_000_000, "max": 2_000_000},
+                        "skills": ["هک"],
+                        "category": "هک",
+                        "raw": {
+                            "discovered_by": "ai",
+                            "description_source": "page_text",
+                        },
+                    }
+                ],
+                "latency": 0,
+            },
+        )
+    ]
+    application, _ = await build_app(config)
+    enriched_ids = []
+
+    async def enrich(project):
+        enriched_ids.append(project.external_id)
+        return project.model_copy(
+            update={
+                "title": "ساخت API با FastAPI",
+                "description": "ساخت API با FastAPI و اتصال به پایگاه داده",
+                "skills": ["FastAPI"],
+                "category": "برنامه‌نویسی",
+            }
+        )
+
+    application.sources["mock"].enrich_project = enrich
+    report = (await application.cycle())[0]
+
+    assert enriched_ids == ["ai-page-text"]
+    assert report.dry_run == 1
+    assert report.skipped == 0
+    await application.close()
+
+
+async def test_dry_run_defers_the_budget_rule_so_a_no_budget_site_can_prove_out(tmp_path):
+    """Ponisha-style pages print no budget at all: dry-run must still generate
+    a proposal (pricing falls back to the profile default), otherwise the
+    safety-proof cycle can never complete and /run stays locked forever."""
+    no_budget_project = {
+        "external_id": "no-budget",
+        "title": "پیاده‌سازی API با پایتون",
+        "description": "ساخت API فروشگاه با پایتون و جنگو",
+        "skills": ["Python"],
+    }
+    config = make_config(tmp_path, submit_mode="dry_run")
+    config.filters.require_budget = True
+    config.sources = [SourceConfig(type="mock", settings={"projects": [no_budget_project], "latency": 0})]
+    application, _ = await build_app(config)
+
+    report = (await application.cycle())[0]
+
+    assert report.dry_run == 1
+    assert report.skipped == 0
+    assert report.proposed  # real proposal text was generated for it
+    await application.close()
+
+
+async def test_live_mode_still_requires_a_budget_and_the_digest_says_why(tmp_path):
+    """The deferral is dry-run-only: a guessed price must never be submitted
+    for real, and the report must point at the /filters toggle."""
+    no_budget_project = {
+        "external_id": "no-budget",
+        "title": "پیاده‌سازی API با پایتون",
+        "description": "ساخت API فروشگاه با پایتون و جنگو",
+        "skills": ["Python"],
+    }
+    config = make_config(tmp_path, submit_mode="live")
+    config.filters.require_budget = True
+    config.sources = [SourceConfig(type="mock", settings={"projects": [no_budget_project], "latency": 0})]
+    application, _ = await build_app(config)
+
+    report = (await application.cycle())[0]
+
+    assert report.submitted == 0
+    assert report.dry_run == 0
+    assert report.skipped == 1
+    digest = "\n".join(report.digest_lines())
+    assert "بودجه" in digest
+    assert "«بودجه الزامی»" in digest  # actionable: /filters toggle hint
+    await application.close()
+
+
 async def test_second_cycle_does_not_rebid(tmp_path):
     application, _ = await build_app(make_config(tmp_path))
     first = (await application.cycle())[0]
@@ -128,7 +268,12 @@ async def test_rate_limit_caps_bids(tmp_path):
     report = (await application.cycle())[0]
 
     assert report.submitted == 1
-    assert report.skipped == 2  # second project hits the hourly cap, third is filtered
+    # the second project hits the hourly cap and the run stops there: the rest of
+    # the batch is not even inspected (no wasted requests while nothing can be sent)
+    assert report.skipped == 1
+    assert report.limit_code == "hour"
+    assert "سقف ساعتی" in report.limit_reason
+    assert report.limit_retry_after > 0
     await application.close()
 
 
@@ -467,4 +612,75 @@ async def test_pipeline_revisits_skipped_project_when_new_skills_are_found(tmp_p
     assert second.submitted == 1
     assert second.new == 1  # skipped projects are not remembered in the database
     assert second.duplicates == 0
+    await application.close()
+
+
+@pytest.mark.asyncio
+async def test_bookkeeping_failure_after_live_submit_does_not_break_the_batch(tmp_path, monkeypatch):
+    """A successful marketplace bid must survive a DB error and not poison later projects."""
+    config = make_config(tmp_path)
+    application, _ = await build_app(config)
+    try:
+        real_save = Repository.save_bid
+        calls = {"n": 0}
+
+        async def flaky_save(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                from sqlalchemy.exc import OperationalError
+
+                raise OperationalError("INSERT", {}, Exception("table bids has no column named user_chat_id"))
+            return await real_save(self, *args, **kwargs)
+
+        monkeypatch.setattr(Repository, "save_bid", flaky_save)
+        reports = await application.cycle()
+        report = reports[0]
+        assert report.submitted == 2  # both counted, the first despite the DB error
+        assert report.failed == 0
+        assert any("ذخیره‌ی محلی" in error for error in report.errors)
+        assert calls["n"] == 2  # the second project could still be saved afterwards
+    finally:
+        await application.close()
+
+
+async def test_project_that_keeps_failing_is_put_on_cooldown(tmp_path, monkeypatch):
+    from bidpilot import pipeline as pipeline_module
+    from bidpilot.models import SubmissionResult, SubmissionStatus
+    from bidpilot.sources.mock.adapter import MockSource
+
+    pipeline_module._SUBMIT_FAILURES.clear()
+    attempts = {"n": 0}
+
+    async def always_fail(self, project, proposal, amount, delivery_days=None):
+        attempts["n"] += 1
+        return SubmissionResult(status=SubmissionStatus.FAILED, message="رد شد")
+
+    monkeypatch.setattr(MockSource, "submit_bid", always_fail)
+    application, _ = await build_app(make_config(tmp_path))
+    try:
+        for _ in range(4):
+            await application.cycle()
+        # 2 projects x 2 allowed failures, then the cooldown stops further attempts
+        assert attempts["n"] == 4
+    finally:
+        pipeline_module._SUBMIT_FAILURES.clear()
+        await application.close()
+
+
+async def test_transient_session_probe_error_does_not_park_authentication(tmp_path):
+    application, notifier = await build_app(make_config(tmp_path))
+    source = application.sources["mock"]
+
+    async def unavailable_verification():
+        source.last_verify_report = {"reason_code": "anonymous_probe_unavailable"}
+        return False, "مقایسه ناشناس به‌دلیل ReadTimeout کامل نشد؛ در چرخه بعد تکرار می‌شود."
+
+    source.verify_session = unavailable_verification
+
+    report = (await application.cycle())[0]
+
+    assert report.errors
+    assert report.authentication_failed is False
+    assert report.fetched == 0
+    assert notifier.kinds(EventKind.ERROR)
     await application.close()

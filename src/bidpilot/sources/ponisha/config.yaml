@@ -14,7 +14,8 @@ discovery:
   # ai        = مدل خودش داخل سایت می‌گردد و صفحه‌ی هر پروژه را می‌خواند
   # selectors = فقط سلکتورهای CSS همین فایل (سریع، بدون مصرف کلید AI)
   # auto      = اگر کلید هوش مصنوعی بود ai، وگرنه selectors
-  mode: "auto"
+  # selectors_first = اول سلکتورهای تأییدشده‌ی همین فایل (سریع و دقیق)؛ اگر چیزی نیافت، AI
+  mode: "selectors_first"
   # گزارش تشخیصی: متن صفحات، نتیجه خام AI، بودجه‌ی خام/نرمال‌شده و دلیل رد هر پروژه در CMD
   # این گزینه محتوای صفحات پروژه را در کنسول چاپ می‌کند؛ کوکی/هدرهای احراز هویت چاپ نمی‌شوند.
   log_extraction_details: true
@@ -55,64 +56,40 @@ list:
   page_param: "page"
   max_pages: 1
   min_items_per_page: 1
+  # Selectors verified against a real card (MUI markup, hashed css-* classes are NOT used).
   card_selectors:
-    - "article.project-card"
-    - "div.project-card"
-    - "div.project-item"
-    - "li.project-item"
-    - "div.card.project"
-    - "article.job-card"
-    - "[data-testid='project-card']"
+    - "article:has(a[href*='/project/'])"
+    - "div.breakpoint article"
   fields:
     title:
-      - "h2 a"
-      - "h3 a"
-      - ".project-title a"
-      - "a.project-title"
+      - "a[href*='/project/'] .MuiTypography-h4"
       - "a[href*='/project/']"
     link:
-      - "h2 a"
-      - "h3 a"
-      - ".project-title a"
-      - "a.project-title"
       - "a[href*='/project/']"
     description:
-      - ".project-description"
-      - ".description"
-      - "p.summary"
-      - ".excerpt"
+      - "span.MuiTypography-subtitle1 > div"
+    # «بودجه کارفرما» — stable aria-label; text looks like «بودجه 25,000,000 تومان»
+    # or «از 10,000,000 تا 60,000,000 تومان».
     budget:
-      - ".project-budget"
-      - ".budget"
-      - "[class*='budget']"
-      - "[class*='price']"
-      - "[class*='amount']"
+      - "[aria-label='بودجه کارفرما']"
+      - "[aria-label*='بودجه']"
+    # label «مهارت ها:» is the first span; each skill follows a .separator
     skills:
-      - ".project-skills .tag"
-      - ".skills .tag"
-      - ".tags .tag"
-      - ".skill"
-      - "li.skill"
-    category:
-      - ".project-category"
-      - ".category"
-    employer:
-      - ".project-owner"
-      - ".employer"
-      - ".user-name"
-    published_at:
-      - ".project-date"
-      - "time"
-      - ".date"
+      - ".separator + span.MuiTypography-subtitle2"
   id_regex: "/projects?/(\\d+)"
   # فقط برای پروژه‌هایی که از فیلتر رد شده‌اند صفحه‌ی جزئیات باز می‌شود (ترافیک و ریسک مسدودی کمتر)
   detail_mode: "on_demand"
   detail_concurrency: 2
 
 detail:
+  # قیمت پروژه فقط بعد از اجرای جاوااسکریپت در صفحه ساخته می‌شود؛ HTML سرور آن را ندارد
+  render_on_missing_budget: true
   path: "/project/{external_id}"
-  # برای بودجه، اگر محدوده‌ی همین پروژه از صفحه جدا نشود، از قیمت‌های سایر پروژه‌ها استفاده نکن.
+  # برای بودجه و شرح، اگر محدوده‌ی همین پروژه از صفحه جدا نشود، اطلاعات کل صفحه را به آن نسبت نده.
   require_project_scope_for_budget: true
+  require_project_scope_for_details: true
+  prefer_detail_heading: true
+  prefer_scoped_description_fallback: true
   detail_fields:
     description:
       - "#project-description"
@@ -120,14 +97,15 @@ detail:
       - ".project-detail .description"
       - "div.description"
       - "section.description"
+    # NOTE: on ponisha.ir the header price («60,000,000 تومان») is drawn by the browser only;
+    # the server HTML has no amount. These selectors work on the rendered page.
     budget:
+      - "main[aria-label='جزئیات پروژه'] header ul li:last-child"
       - ".project-budget"
       - ".budget"
-      - "[class*='budget']"
-      - "[class*='price']"
     skills:
+      - "main[aria-label='جزئیات پروژه'] section h3.MuiTypography-subtitle2"
       - ".project-skills .tag"
-      - ".skills .tag"
       - "li.skill"
     category:
       - ".project-category"
@@ -148,6 +126,23 @@ detail:
       - "سرویس‌های مرتبط"
       - "سرویس های مرتبط"
       - "توضیحات بیشتر"
+      - "فریلنسرهایی که در این پروژه پیشنهاد ارسال کرده‌اند"
+      - "آخرین پروژه های"
+      - "آخرین پروژه‌های"
+      - "فرصت انتخاب پیشنهادها"
+  # Ponisha renders skill chips with hashed Chakra classes (css-*), so the
+  # generic selectors above never match. Recover the tags from this project's
+  # scoped text instead — only when selectors came back empty.
+  skills_fallback:
+    start_markers:
+      - "مهارت‌های مورد نیاز"
+      - "مهارت های مورد نیاز"
+      - "مهارت‌های موردنیاز"
+      - "مهارت های موردنیاز"
+    end_markers:
+      - "توضیحات بیشتر"
+      - "سرویس‌های مرتبط"
+      - "سرویس های مرتبط"
       - "فریلنسرهایی که در این پروژه پیشنهاد ارسال کرده‌اند"
       - "آخرین پروژه های"
       - "آخرین پروژه‌های"
@@ -199,6 +194,8 @@ bid:
 
 # --- auth -------------------------------------------------------------------
 auth:
+  # where the AI-guided login (ورود هوشمند) starts; the shape of the form is learned, not configured
+  login_url: "/users/login"
   # "cookie" = کوکی مرورگر (پیشنهادی) | "credentials" = نام کاربری و رمز
   # دستگاه‌ها را در تلگرام با /market وارد کن؛ نیازی به ویرایش این فایل نیست.
   mode: "cookie"
@@ -206,8 +203,11 @@ auth:
   # --- checking the saved session (used by /test and after setup) -------------
   # صفحه‌ای که فقط کاربر لاگین‌شده می‌بیند؛ اگر پیدا نشد، صفحه‌ی اصلی امتحان می‌شود.
   check_path: "/dashboard"
-  logged_in_markers: ['خروج', 'داشبورد', 'پروفایل من', 'پنل کاربری', 'حساب کاربری']
+  logged_in_markers: ['خروج از حساب', 'خروج', 'ویرایش پروفایل', 'پروفایل من']
   login_markers: ['ورود به حساب', 'فراموشی رمز', 'بازیابی رمز']
+  # A public HTTP 200 on /dashboard or /search/projects is not proof of login.
+  # Only accept a session when one of the explicit account markers above appears.
+  require_auth_markers: true
 
   login_path: "/login"
   submit_path: "/login"

@@ -352,6 +352,83 @@ def sources_cmd(config: str = CONFIG_OPTION) -> None:
     console.print(table)
 
 
+@app.command("site-scaffold")
+def site_scaffold_cmd(site_id: str) -> None:
+    """ساخت اسکلت مسیر اختصاصی برای سایتِ پذیرفته‌شده (بعد از تأیید در پنل ادمین)."""
+    from pathlib import Path
+
+    from . import sources as sources_pkg
+    from .site_registry import get_site_registry
+    from .site_requests import scaffold_site_package
+
+    record = get_site_registry().get(site_id)
+    if not record:
+        console.print(f"[red]درخواستی با شناسه {site_id} پیدا نشد.[/red]")
+        raise typer.Exit(1)
+    if record.get("status") not in {"in_integration", "pending_review"}:
+        console.print("[yellow]این درخواست در مرحلهٔ طراحی مسیر نیست.[/yellow]")
+        raise typer.Exit(1)
+    try:
+        created = scaffold_site_package(record, Path(sources_pkg.__file__).parent)
+    except FileExistsError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    for path in created:
+        console.print(f"✅ {path}")
+    console.print("حالا آداپتر/کانفیگ را کامل کن، سپس در پنل ادمین «شروع آزمون» را بزن.")
+
+
+@app.command("probe-page")
+def probe_page_cmd(
+    url: str,
+    cookie: str = typer.Option("", "--cookie", help="اختیاری: هدر Cookie (چاپ نمی‌شود)"),
+) -> None:
+    """بررسی اینکه بودجه/قیمت یک صفحه در HTML سرور هست یا فقط بعد از اجرای جاوااسکریپت ساخته می‌شود."""
+    import json as _json
+    import re as _re
+
+    import httpx
+
+    headers = {"User-Agent": "Mozilla/5.0 BidPilot-probe", "Accept-Language": "fa-IR,fa;q=0.9"}
+    if cookie:
+        headers["Cookie"] = cookie
+    resp = httpx.get(url, headers=headers, follow_redirects=True, timeout=30.0)
+    html = resp.text
+    console.print(f"وضعیت: {resp.status_code} — حجم HTML: {len(html)} نویسه — آدرس نهایی: {resp.url}")
+    amounts = _re.findall(r"\d{1,3}(?:,\d{3})+\s*(?:تومان|ریال)?", html)
+    console.print(f"مبلغ‌های متنی در HTML (مثل 60,000,000): {len(amounts)} → {sorted(set(amounts))[:8]}")
+    m = _re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, _re.S)
+    if not m:
+        console.print("__NEXT_DATA__: ندارد (داده‌ها بعد از بارگذاری با API می‌آیند)")
+        return
+    try:
+        data = _json.loads(m.group(1))
+    except ValueError:
+        console.print("__NEXT_DATA__: هست ولی JSON معتبر نیست")
+        return
+    console.print(f"__NEXT_DATA__: دارد ({len(m.group(1))} نویسه)")
+    hits: list[tuple[str, object]] = []
+
+    def walk(node, path=""):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                where = f"{path}.{key}" if path else str(key)
+                if _re.search(r"budget|price|amount|cost|min|max|bid", str(key), _re.I) and isinstance(
+                    value, (int, float, str)
+                ):
+                    hits.append((where, value))
+                walk(value, where)
+        elif isinstance(node, list):
+            for i, value in enumerate(node[:30]):
+                walk(value, f"{path}[{i}]")
+
+    walk(data)
+    for where, value in hits[:40]:
+        console.print(f"  {where} = {str(value)[:60]}")
+    if not hits:
+        console.print("  هیچ فیلد شبیه بودجه/قیمت در __NEXT_DATA__ نیست.")
+
+
 @app.command()
 def initdb(config: str = CONFIG_OPTION) -> None:
     """ساخت جدول‌های دیتابیس."""
@@ -739,7 +816,9 @@ def selftest(
                     flt = application.filter_preview()
                     pricing = PricingConfig(**cfg.pricing).build()
                     for project in projects[: max(1, limit * 5)]:
-                        if not flt.evaluate(project):
+                        # nothing is submitted here: a missing budget must not
+                        # block the safety-proof proposal (e.g. Ponisha)
+                        if not flt.evaluate(project, defer_budget=True):
                             continue
                         price = pricing.price(project, project.budget)
                         if price is None:
@@ -978,7 +1057,8 @@ def preview(
         generator: ProposalGenerator = application.generator  # type: ignore[assignment]
         console.print(f"[bold]{len(projects)}[/bold] پروژه از منبع [cyan]{name}[/cyan] دریافت شد.\n")
         for project in projects[:limit]:
-            if not application.filter_preview().evaluate(project):
+            # preview never submits — a missing budget must not block it
+            if not application.filter_preview().evaluate(project, defer_budget=True):
                 console.print(f"[yellow]رد شد (فیلتر):[/yellow] {project.title}")
                 continue
             pr = pricing.price(project, project.budget)
@@ -1527,3 +1607,116 @@ def telegram_test(config: str = CONFIG_OPTION) -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     app()
+
+
+@app.command("logs")
+def logs_cmd(
+    mode: str = typer.Argument("digest", help="digest | errors | tail | write"),
+    lines: int = typer.Option(60, "--lines", "-n", help="tail: number of events"),
+    all_runs: bool = typer.Option(False, "--all", help="include earlier runs"),
+) -> None:
+    """Diagnosis report from data/logs/events.jsonl (give this to the developer)."""
+    from .digest import build_digest, read_events, write_digest
+
+    rows = read_events(last_run_only=not all_runs)
+    if mode == "write":
+        path = write_digest()
+        typer.echo(f"written: {path}")
+    elif mode == "errors":
+        bad = [r for r in rows if r.get("level") in ("ERROR", "CRITICAL", "WARNING")]
+        for r in bad[-lines:]:
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or r.get('error') or r.get('reason') or ''} {r.get('ctx') or ''}"
+            )
+    elif mode == "tail":
+        for r in rows[-lines:]:
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or ''} {r.get('ctx') or ''}"
+            )
+    else:
+        typer.echo(build_digest(rows))
+
+
+@app.command("login-probe")
+def login_probe(
+    target: str = typer.Argument(
+        ..., help="site key (ponisha, parscoders, karlancer, ...) or a login-page URL"
+    ),
+    save: str = typer.Option("", "--save", help="also write the report to this JSON file"),
+) -> None:
+    """Describe a site's login page (structure only: no cookies, no values) for diagnosis."""
+    import asyncio
+    import json as _json
+    from urllib.parse import urlsplit
+
+    from .sitepath.login_manager import site_login_target
+
+    if target.startswith(("http://", "https://")):
+        parts = urlsplit(target)
+        base_url, login_url = f"{parts.scheme}://{parts.netloc}", target
+    else:
+        base_url, login_url = site_login_target(target)
+
+    async def probe() -> dict:
+        from playwright.async_api import async_playwright
+
+        from .sitepath import login_learner as ll
+        from .sitepath.login_runner import same_site
+        from .sources import browser_submit as bs
+
+        report: dict = {"login_url": login_url, "external_hosts": [], "forms": []}
+        async with async_playwright() as pw:
+            browser = await bs.launch_browser(pw)
+            if browser is None:
+                report["error"] = "no browser (python -m playwright install chromium)"
+                return report
+            try:
+                context = await browser.new_context(locale="fa-IR")
+                await bs._block_page_noise(context)
+                seen: set[str] = set()
+
+                async def guard(route):
+                    host = urlsplit(route.request.url).hostname or ""
+                    if not same_site(route.request.url, base_url):
+                        seen.add(f"{host} ({route.request.resource_type})")
+                        await route.abort()
+                    else:
+                        await route.continue_()
+
+                await context.route("**/*", guard)
+                page = await context.new_page()
+                nav = await page.goto(login_url, wait_until="commit", timeout=30_000)
+                await bs._settle_page(page)
+                report.update(
+                    status=nav.status if nav else None,
+                    final_url=str(page.url),
+                    same_site=same_site(str(page.url), base_url),
+                    captcha_detected=await ll.has_captcha(page),
+                    title=(await page.title())[:80],
+                )
+                report["forms"] = await page.evaluate(
+                    """() => [...document.querySelectorAll('form')].map(f => ({
+                        action: f.getAttribute('action') || '', method: f.getAttribute('method') || '(none)',
+                        target: f.getAttribute('target') || '',
+                        inputs: [...f.querySelectorAll('input,textarea,select')].filter(e => e.type !== 'hidden').map(e =>
+                          ({type: e.type || e.tagName.toLowerCase(), name: e.name || '', id: e.id || '', ph: (e.placeholder || '').slice(0, 30)})),
+                        buttons: [...f.querySelectorAll('button,input[type=submit]')].map(b => (b.innerText || b.value || '').trim().slice(0, 30))
+                    }))"""
+                )
+                report["formless_inputs"] = await page.evaluate(
+                    "() => [...document.querySelectorAll('input')].filter(e => !e.form && e.type !== 'hidden').map(e => ({type: e.type, name: e.name, id: e.id}))"
+                )
+                report["captcha_iframes"] = await page.evaluate(
+                    "() => [...document.querySelectorAll('iframe')].map(i => (i.src || '').slice(0, 80)).filter(Boolean)"
+                )
+            finally:
+                await browser.close()
+            report["external_hosts"] = sorted(seen)
+        return report
+
+    result = asyncio.run(probe())
+    text = _json.dumps(result, ensure_ascii=False, indent=2)
+    typer.echo(text)
+    if save:
+        Path(save).write_text(text, encoding="utf-8")
+        typer.echo(f"saved: {save}")

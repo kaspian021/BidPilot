@@ -86,6 +86,29 @@ def normalise_keyword(value: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+_WORD_CHAR = r"[^\W_]"
+#: endings a short keyword may carry and still be "the same word" (هکر, هک‌ها, هکی…)
+_SHORT_KEYWORD_ENDINGS = r"(?:ها|های|ی|ای|ان|ر|ران|ی‌ها)?"
+
+
+def has_keyword(text: str, needles: list[str] | tuple[str, ...]) -> bool:
+    """Whole-word keyword test for *exclusion* rules.
+
+    A plain substring test makes «هک» match inside «راه‌کار» and rejects harmless projects. A
+    keyword must start at a word boundary; short ones (≤3 letters) must also end there, apart from
+    common endings. Longer keywords keep matching their inflections (اسکرپ → اسکرپینگ).
+    """
+    haystack = normalise_keyword(text)
+    for needle in needles:
+        word = normalise_keyword(needle)
+        if not word:
+            continue
+        tail = _SHORT_KEYWORD_ENDINGS + f"(?!{_WORD_CHAR})" if len(word.replace(" ", "")) <= 3 else ""
+        if re.search(rf"(?<!{_WORD_CHAR}){re.escape(word)}{tail}", haystack):
+            return True
+    return False
+
+
 def derive_skill_keywords(stack: list[str], role: str = "") -> list[str]:
     """Extract concrete skills from stack items and compound job titles."""
     words: list[str] = []
@@ -145,6 +168,27 @@ def _matches(haystack: str, keyword: str) -> bool:
     return False
 
 
+def without_detail_constraints(config: FiltersConfig) -> FiltersConfig:
+    """Copy filters for a safe listing-card pass before detail enrichment.
+
+    Marketplace cards may omit budgets, skills, category and full descriptions
+    that are available on the project detail page. Defer filters that depend on
+    those fields until enrichment; retain explicit negative/exclusion rules.
+    The full original filter is always applied afterwards.
+    """
+    return config.model_copy(
+        update={
+            "require_budget": False,
+            "min_budget": None,
+            "max_budget": None,
+            "skip_negotiable": False,
+            "require_skill_match": False,
+            "include_keywords": [],
+            "categories_allow": [],
+        }
+    )
+
+
 class ProjectFilter:
     def __init__(
         self,
@@ -158,17 +202,52 @@ class ProjectFilter:
         self.skill_keywords = configured or derive_skill_keywords(profile_skills or [], profile_role)
 
     # ------------------------------------------------------------------ rules
-    def evaluate(self, project: Project) -> FilterDecision:
+    def evaluate(
+        self,
+        project: Project,
+        *,
+        listing_stage: bool = False,
+        defer_budget: bool = False,
+    ) -> FilterDecision:
+        """Apply the rules; ``defer_budget`` relaxes only the unknown-budget rule.
+
+        ``defer_budget=True`` is for flows that never submit anything for real
+        (🧪 preview / dry-run): a project whose page simply never prints a
+        budget still deserves a proposal with the pricing fallback, so the
+        safety-proof cycle can complete on sites like Ponisha. Live bidding
+        always keeps ``require_budget`` — a guessed price must never be sent.
+        """
         cfg = self.config
-        haystack = normalise_keyword(
-            f"{project.title}\n{project.description}\n{' '.join(project.skills)}\n{project.category or ''}"
-        )
+        raw = project.raw or {}
+
+        # AI page-text extraction can assign a neighboring project's title,
+        # description, skills or category to this URL. Do not use any of those
+        # page-wide fields for early exclusion; the site-specific detail parser
+        # will replace them before the unchanged final filter runs.
+        untrusted_ai_page = raw.get("discovered_by") == "ai" and raw.get("description_source") == "page_text"
+        title = project.title
+        description = project.description
+        skills = project.skills
+        category = project.category
+        if listing_stage and untrusted_ai_page:
+            title = ""
+            description = ""
+            skills = []
+            category = ""
+
+        if not listing_stage and raw.get("detail_scope_required") and not raw.get("detail_scope_found"):
+            return FilterDecision(
+                False,
+                "محدودهٔ همین پروژه در صفحهٔ جزئیات تأیید نشد؛ برای جلوگیری از استفاده از اطلاعات پروژه‌های کناری رد شد.",
+            )
+
+        haystack = normalise_keyword(f"{title}\n{description}\n{' '.join(skills)}\n{category or ''}")
 
         if cfg.include_keywords and not has_any(haystack, cfg.include_keywords):
             return FilterDecision(False, "هیچ‌کدام از کلیدواژه‌های مورد علاقه در پروژه نیست.")
 
-        if cfg.exclude_keywords and has_any(haystack, cfg.exclude_keywords):
-            matched = [kw for kw in cfg.exclude_keywords if has_any(haystack, [kw])]
+        if cfg.exclude_keywords and has_keyword(haystack, cfg.exclude_keywords):
+            matched = [kw for kw in cfg.exclude_keywords if has_keyword(haystack, [kw])]
             return FilterDecision(False, f"کلیدواژه‌ی ممنوعه پیدا شد: {'، '.join(matched[:3])}")
 
         if cfg.categories_allow:
@@ -178,7 +257,7 @@ class ProjectFilter:
         budget = project.budget
         known = bool(budget and budget.is_known)
 
-        if cfg.require_budget and not known:
+        if cfg.require_budget and not known and not defer_budget:
             return FilterDecision(False, "بودجه‌ی پروژه اعلام نشده است؛ بدون بودجه قیمت‌گذاری نمی‌کنم.")
 
         if known:

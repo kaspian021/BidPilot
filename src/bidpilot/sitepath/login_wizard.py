@@ -88,9 +88,7 @@ class LoginWizard:
     # ------------------------------------------------------------------ start
     async def start(self) -> WizardResult | None:
         """Open the current login page and inspect its visible form without an LLM."""
-        await self.send(
-            f"🔎 در حال باز کردن صفحهٔ ورود «{escape(self.label)}»…"
-        )
+        await self.send(f"🔎 در حال باز کردن صفحهٔ ورود «{escape(self.label)}»…")
         self.session, self.version = self.manager.new_session(
             site=self.site,
             base_url=self.base_url,

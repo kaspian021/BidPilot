@@ -452,7 +452,9 @@ def site_label(site: str) -> str:
     return site
 
 
-def _marketplace_choices(chat_id: str | int | None = None, store: SettingsStore | None = None) -> list[Choice]:
+def _marketplace_choices(
+    chat_id: str | int | None = None, store: SettingsStore | None = None
+) -> list[Choice]:
     from .user_sites import registered_sites
 
     choices: list[Choice] = []

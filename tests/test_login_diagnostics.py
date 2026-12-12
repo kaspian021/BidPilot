@@ -250,9 +250,15 @@ async def test_previously_verified_session_is_revalidated_without_asking_for_log
     shell = "<html><body><div id='__next'></div></body></html>"
 
     def anonymous(request):
-        return httpx.Response(302, headers={"location": "/users/login"}) if request.url.path == "/dashboard" else httpx.Response(200, text="login")
+        return (
+            httpx.Response(302, headers={"location": "/users/login"})
+            if request.url.path == "/dashboard"
+            else httpx.Response(200, text="login")
+        )
 
-    source = make_source(lambda request: httpx.Response(200, text=shell), allow_differential=False, verified=True)
+    source = make_source(
+        lambda request: httpx.Response(200, text=shell), allow_differential=False, verified=True
+    )
     _anonymous_transport(monkeypatch, anonymous)
 
     ok, _ = await source.verify_session()

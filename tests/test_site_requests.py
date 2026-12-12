@@ -158,3 +158,46 @@ def test_integration_prompt_is_complete(registry):
     ):
         assert needle in prompt
     assert "site-review:guide" in str(sreq.admin_list_keyboard([record]))
+
+
+def test_ai_keys_are_never_shared_between_users(tmp_path):
+    """Each user's work may only use that user's own key; the bot owns none."""
+    from types import SimpleNamespace
+
+    from bidpilot.config import Secrets
+    from bidpilot.per_user import enforce_user_llm
+    from bidpilot.settings_store import SettingsStore
+
+    store = SettingsStore(tmp_path / "s.db") if hasattr(SettingsStore, "__init__") else None
+    cfg = SimpleNamespace(
+        llm=SimpleNamespace(provider="groq", base_url="", model="", fallbacks=["openrouter"])
+    )
+    system = Secrets(llm_api_key="SYSTEM-KEY", llm_keys={"groq": "SYSTEM-KEY", "openrouter": "SYSTEM-2"})
+
+    # a user without a key gets no AI at all (not the system's, not another user's)
+    out = enforce_user_llm(cfg, system, store, "111")
+    assert out.llm_keys == {} and out.llm_api_key is None and cfg.llm.fallbacks == []
+
+
+def test_each_user_gets_only_their_own_key(tmp_path):
+    from types import SimpleNamespace
+
+    from bidpilot.config import Secrets
+    from bidpilot.per_user import enforce_user_llm, update_user
+    from bidpilot.settings_store import SettingsStore
+
+    store = SettingsStore(tmp_path / "s.db")
+    update_user(store, "1", {"llm.provider": "groq", "llm.api_key": "KEY-ONE"})
+    update_user(store, "2", {"llm.provider": "openrouter", "llm.api_key": "KEY-TWO"})
+    system = Secrets(llm_api_key="SYSTEM", llm_keys={"groq": "SYSTEM", "openrouter": "SYSTEM"})
+
+    def cfg():
+        return SimpleNamespace(
+            llm=SimpleNamespace(provider="groq", base_url="", model="", fallbacks=["openrouter"])
+        )
+
+    one = enforce_user_llm(cfg(), system, store, "1")
+    two = enforce_user_llm(cfg(), system, store, "2")
+    assert one.llm_keys == {"groq": "KEY-ONE"} and one.llm_api_key == "KEY-ONE"
+    assert two.llm_keys == {"openrouter": "KEY-TWO"} and two.llm_api_key == "KEY-TWO"
+    assert "SYSTEM" not in str(one.llm_keys) + str(two.llm_keys)

@@ -57,6 +57,13 @@ class Application:
     @classmethod
     def build(cls, config: AppConfig, secrets: Secrets | None = None) -> Application:
         secrets = secrets or get_secrets()
+        from .per_user import current_chat_id, enforce_user_llm
+        from .settings_store import get_store
+
+        chat = current_chat_id.get()
+        if chat:
+            # Work done for a user may only ever use that user's own AI key.
+            secrets = enforce_user_llm(config, secrets, get_store(), chat)
         app = cls(config=config, secrets=secrets, db=Database(config.database_url))
         app.generator = ProposalGenerator(
             config,

@@ -641,11 +641,9 @@ async def _provider_from_settings(store: SettingsStore) -> tuple[LLMProvider | N
 async def _provider_for_user(
     store: SettingsStore, chat_id: str | int | None = None
 ) -> tuple[LLMProvider | None, Any]:
-    """Per-user provider — uses that user's own API key/model, never global.
+    """The user's OWN provider. The bot has no AI key of its own, so with a ``chat_id`` there is no fallback.
 
-    If chat_id is given and that user has a verified LLM config, it is used
-    exclusively. Otherwise falls back to the legacy global provider so old
-    single-user installs keep working.
+    Only the local CLI (no chat) may use the machine's configured key.
     """
     if chat_id is not None:
         try:
@@ -659,7 +657,7 @@ async def _provider_for_user(
                 return provider, cfg.llm
         except Exception as exc:
             log.debug("Per-user provider lookup failed: %s", exc)
-    # fallback to global
+        return None, None
     return await _provider_from_settings(store)
 
 

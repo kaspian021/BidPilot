@@ -96,6 +96,10 @@ async def check_site(
     from .per_user import user_scope
 
     cfg, secrets = _site_env(store, config_path)
+    if chat_id is not None:
+        from .per_user import enforce_user_llm
+
+        secrets = enforce_user_llm(cfg, secrets, store, chat_id)
     chosen = site
     if not chosen and chat_id is not None:
         try:

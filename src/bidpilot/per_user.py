@@ -267,6 +267,38 @@ __all__ = [
 ]
 
 
+def enforce_user_llm(config, secrets, store: SettingsStore, chat_id: str | int):
+    """Make ``chat_id``'s own key the ONLY AI credential available for their work.
+
+    The bot owns no AI key. Whatever the machine/env/other users stored is dropped, fallback
+    chains are cleared, and a user without a key simply gets no AI (templates are used).
+    """
+    import copy
+
+    from .config import Secrets
+
+    def _with(obj, **updates):
+        if hasattr(obj, "model_copy"):
+            return obj.model_copy(update=updates)
+        clone = copy.copy(obj)
+        for key, value in updates.items():
+            setattr(clone, key, value)
+        return clone
+
+    provider = build_user_llm_provider(store, chat_id)
+    secrets = secrets if secrets is not None else Secrets()
+    try:
+        config.llm.fallbacks = []
+    except Exception:  # noqa: BLE001
+        pass
+    if provider is None or not provider.api_key:
+        return _with(secrets, llm_keys={}, llm_api_key=None)
+    config.llm.provider = provider.id
+    config.llm.base_url = provider.base_url
+    config.llm.model = provider.model
+    return _with(secrets, llm_keys={provider.id: provider.api_key}, llm_api_key=provider.api_key)
+
+
 def apply_per_user_config(
     store: SettingsStore, chat_id: str | int, cfg, secrets=None, *, sites: list[str] | None = None
 ):

@@ -15,6 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 
+# The optional `browser` extra; CI installs only `.[dev]`, so skip instead of failing.
+pytest.importorskip("playwright.async_api")
+
 from bidpilot.models import Project, Proposal, SubmissionStatus
 from bidpilot.sitepath.manager import legacy_failure_is_structural
 from bidpilot.sources import browser_submit as bs

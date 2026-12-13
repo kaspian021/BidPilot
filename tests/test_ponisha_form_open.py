@@ -13,6 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+# The optional `browser` extra; CI installs only `.[dev]`, so skip instead of failing.
+pytest.importorskip("playwright.async_api")
 import yaml
 
 from bidpilot.config import AppConfig

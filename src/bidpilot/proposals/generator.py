@@ -452,6 +452,21 @@ class ProposalGenerator:
         site_min = int((rules or {}).get("min_answer_chars") or 0)
         return max(120, int(self.settings.min_chars or 0), site_min)
 
+    @staticmethod
+    def _strip_banned(text: str, rules: dict | None) -> str:
+        """Remove the site's banned fragments (URLs, phones…) and tidy the gaps."""
+        value = text
+        for pattern in (rules or {}).get("strip") or []:
+            try:
+                value = re.sub(str(pattern), " ", value, flags=re.IGNORECASE)
+            except re.error:
+                continue
+        if value == text:
+            return text
+        value = re.sub(r"[ \t]{2,}", " ", value)
+        value = re.sub(r" ?\n ?", "\n", value)
+        return re.sub(r"\n{3,}", "\n\n", value).strip()
+
     def _clean_output(self, text: str, rules: dict | None = None) -> str:
         """Sanitize, lock the identity, then remove the site's banned fragments."""
         value = enforce_identity(sanitize_llm_text(text), self.profile)
@@ -556,8 +571,15 @@ class ProposalGenerator:
         }
 
         limit = int(self.settings.max_chars)
-        full_text = self._tidy(self._env.get_template("default_fa.j2").render(**context))
-        compact_text = self._tidy(self._env.get_template("compact_fa.j2").render(**context))
+        # The signature carries the profile's portfolio URL; sites that ban contact
+        # details (Ponisha) must not receive it in the template fallback either.
+        rules = self._project_rules(project)
+        full_text = self._strip_banned(
+            self._tidy(self._env.get_template("default_fa.j2").render(**context)), rules
+        )
+        compact_text = self._strip_banned(
+            self._tidy(self._env.get_template("compact_fa.j2").render(**context)), rules
+        )
 
         # 1) the full text, 2) the same text with extra bullets removed (the
         # price paragraph and the signature always stay), 3) the compact text.
@@ -566,14 +588,17 @@ class ProposalGenerator:
         short_title = (project.title or "").strip()
         if len(short_title) > 40:
             short_title = short_title[:39].rstrip() + "…"
-        tight_text = self._tidy(
-            self._env.get_template("compact_fa.j2").render(
-                **{
-                    **context,
-                    "project": project.model_copy(update={"title": short_title}),
-                    "first_solution": "تحویل مرحله‌ای با بازبینی در هر مرحله",
-                }
-            )
+        tight_text = self._strip_banned(
+            self._tidy(
+                self._env.get_template("compact_fa.j2").render(
+                    **{
+                        **context,
+                        "project": project.model_copy(update={"title": short_title}),
+                        "first_solution": "تحویل مرحله‌ای با بازبینی در هر مرحله",
+                    }
+                )
+            ),
+            rules,
         )
         for candidate in (full_text, *self._bullet_trimmed(full_text, limit), compact_text, tight_text):
             if not candidate or len(candidate) > limit:

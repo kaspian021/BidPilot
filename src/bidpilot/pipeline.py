@@ -706,6 +706,24 @@ class BidPipeline:
             obs.event("proposal_reused", uid=project.uid, age_s=int(time.monotonic() - cached[3]))
         else:
             cached = None
+        if cached is None and self.live:
+            # Do not pay for a proposal text that a logged-out session can never send.
+            source = self.sources.get(project.source)
+            preflight = getattr(source, "bid_preflight", None)
+            if callable(preflight):
+                ready, why = await preflight()
+                if not ready:
+                    report.skipped += 1
+                    log.warning(
+                        "[BID][PREFLIGHT-BLOCKED] source=%s id=%s reason=%r",
+                        project.source,
+                        project.external_id,
+                        why,
+                    )
+                    plan = BidPlan(project=project, amount=amount, rationale=pricing.rationale)
+                    plan.result = SubmissionResult(status=SubmissionStatus.SKIPPED, message=why)
+                    await self._emit_skip(project, why, report)
+                    return plan
         try:
             if cached is None:
                 with obs.span("generate_proposal", slow=60):

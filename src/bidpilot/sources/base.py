@@ -128,6 +128,13 @@ class Source(abc.ABC):
     async def healthcheck(self) -> tuple[bool, str]:
         return True, "ok"
 
+    async def bid_preflight(self) -> tuple[bool, str]:
+        """Cheap check run BEFORE the proposal text is paid for (live mode only).
+
+        ``(False, reason)`` makes the pipeline skip the project without calling the LLM.
+        """
+        return True, ""
+
     async def verify_session(self) -> tuple[bool, str]:
         """Is the stored account usable right now? Sources override this."""
         return True, "این منبع ورود لازم ندارد."

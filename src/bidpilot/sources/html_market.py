@@ -168,6 +168,11 @@ _NO_USER_ID = (
     "و شناسه هم از نشست ذخیره‌شده خوانده نشد. یک‌بار در «/market» با حساب پونیشا وارد شو، "
     "یا نشانی جست‌وجوی خودت را (که شناسه‌ات در آن هست) در list.search_url بگذار."
 )
+_GUEST_SESSION_MESSAGE = (
+    "صفحه پروژه در حالت مهمان (بدون نشست) باز شد؛ فرم پیشنهاد فقط برای "
+    "کاربر واردشده باز می‌شود. یک‌بار در «/market» نشست این سایت را تازه کن "
+    "و با /test بررسی کن."
+)
 _TOKEN_EXPIRED = (
     "توکن ورود این سایت منقضی شده است و دیگر نمی‌توان با آن به حساب وصل شد. "
     "یک‌بار در «/market» دوباره وارد حساب شو تا توکن و نشست تازه ذخیره شود."
@@ -710,6 +715,31 @@ class HtmlMarketSource(Source):
             )
         except Exception as exc:  # noqa: BLE001 - never mask the authentication result
             log.debug("%s: could not invalidate expired session mark (%s)", self.name, type(exc).__name__)
+
+    #: how long a "guest page" answer from a bid blocks further bids (no LLM spend meanwhile)
+    AUTH_FAILURE_TTL = 900.0
+    #: how long a proven session is trusted before it is probed again
+    PREFLIGHT_OK_TTL = 300.0
+
+    async def bid_preflight(self) -> tuple[bool, str]:
+        """Is this user's session usable for a bid? Answered before any LLM call.
+
+        Two signals: a previous bid in the last minutes saw the guest page (the site
+        dropped the browser session even though the API token still works), and a
+        cached probe of the saved session (``verify_session``).
+        """
+        now = time.monotonic()
+        failed_at = getattr(self, "_auth_failed_at", 0.0)
+        if failed_at and now - failed_at < self.AUTH_FAILURE_TTL:
+            return False, _GUEST_SESSION_MESSAGE
+        ok_at = getattr(self, "_preflight_ok_at", 0.0)
+        if ok_at and now - ok_at < self.PREFLIGHT_OK_TTL:
+            return True, ""
+        ok, message = await self.verify_session()
+        if ok:
+            self._preflight_ok_at = now
+            return True, ""
+        return False, message
 
     async def verify_session(self) -> tuple[bool, str]:
         """Check the stored account by opening a page only a logged-in user sees.
@@ -2309,13 +2339,11 @@ class HtmlMarketSource(Source):
                 project.external_id,
                 auth.get("evidence"),
             )
+            self._auth_failed_at = time.monotonic()
+            self._preflight_ok_at = 0.0
             return SubmissionResult(
                 status=SubmissionStatus.FAILED,
-                message=(
-                    "صفحه پروژه در حالت مهمان (بدون نشست) باز شد؛ فرم پیشنهاد فقط برای "
-                    "کاربر واردشده باز می‌شود. یک‌بار در «/market» نشست این سایت را تازه کن "
-                    "و با /test بررسی کن."
-                ),
+                message=_GUEST_SESSION_MESSAGE,
                 payload_debug={
                     "reason_code": "not_logged_in",
                     "auth_state": "logged_out",

@@ -49,6 +49,10 @@ discovery:
 
 # --- listing page -----------------------------------------------------------
 list:
+  # فیلتر مهارت: این سایت لیست «فیلترشده با مهارت‌های پروفایل» ندارد، پس
+  # همیشه فیلتر مهارت محلی (نام مهارت‌های پروژه با پروفایل) اجرا می‌شود و در
+  # لاگ با [MARKET][SKILL-FILTER] ... mode=local دیده می‌شود. پونیشا برعکس
+  # با search_url_template لیست خودِ سایت را می‌خواند (mode=site).
   path: "/project"
   # query string appended to the list URL, e.g. {page: 2} -> ?page=2
   page_param: "page"
@@ -141,6 +145,38 @@ detail:
     employer:
       - ".project-owner"
       - ".employer"
+
+# --- proposal rules ----------------------------------------------------------
+# همان بلوکی که پونیشا دارد؛ همه‌ی مقدارها قبل از هر کلیک بررسی می‌شوند.
+# اگر شرطی رد شود فرم باز نمی‌شود. واحد پول این سایت هنوز با سایت زنده
+# سنجیده نشده، پس کف و سقف مطلق (min/max) صفر است (= بی‌اثر) و فقط بازه‌ی
+# خودِ پروژه رعایت می‌شود. بعد از سنجش واقعی، همین‌جا عدد بگذار.
+proposal:
+  amount:
+    mode: "clamp_to_budget"
+    fixed: 0
+    percent_of_budget: 0.8
+    min: 0
+    max: 0
+    respect_project_range: true
+  days:
+    default: 14
+    max: 60
+  description:
+    template: ""
+    max_chars: 1200
+  featured: false
+  featured_allowed: false
+  milestones: false
+  limits:
+    # 0 = بدون سقف
+    max_per_run: 3
+    max_per_day: 10
+    max_bids_on_project: 50
+    min_budget: 0
+  validation:
+    min_description_chars: 40
+    refuse_contact_details: true
 
 # --- bidding ----------------------------------------------------------------
 bid:

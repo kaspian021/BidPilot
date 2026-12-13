@@ -23,9 +23,7 @@ from bidpilot.sources.ponisha.next_data import next_data_budget
 from bidpilot.sources.ponisha.profile import PROFILE
 
 ROOT = Path(__file__).resolve().parents[1]
-PONISHA = yaml.safe_load(
-    (ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8")
-)
+PONISHA = yaml.safe_load((ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8"))
 DETAIL = PONISHA["detail"]
 HTML = (ROOT / "tests/fixtures/ponisha_next_data.html").read_text(encoding="utf-8")
 TITLE = "تبدیل سایت موجود به اپلیکیشن تبدیل صدا و ویدیو به متن"
@@ -53,7 +51,9 @@ def test_next_data_budget_is_read_from_the_real_project_record():
 def test_query_order_does_not_matter_and_other_projects_are_ignored():
     # The fixture keeps the project query at index 1 and a recommendation list
     # with its own amounts behind it; only this project's numbers may be used.
-    (first_query,) = [q for q in json.loads(_next_data_json())["props"]["pageProps"]["dehydratedState"]["queries"]][1:2]
+    (first_query,) = [
+        q for q in json.loads(_next_data_json())["props"]["pageProps"]["dehydratedState"]["queries"]
+    ][1:2]
     assert first_query["queryKey"] == ["project-detail", "765964"]
 
     other_project = next_data_budget(HTML, "111111")

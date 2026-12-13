@@ -774,9 +774,7 @@ def find_budget(text: str | None, patterns: list[str] | tuple[str, ...] | None =
 _USER_ID_KEYS = ("user_id", "userId", "id")
 _USER_ID_CONTAINERS = ("data", "result", "user", "me", "profile", "account", "user_info")
 #: a query key that says "this object is the logged-in account"
-_USER_QUERY_NAMES = frozenset(
-    {"me", "user", "profile", "my-profile", "account", "current-user", "user-info"}
-)
+_USER_QUERY_NAMES = frozenset({"me", "user", "profile", "my-profile", "account", "current-user", "user-info"})
 _USER_MARKERS = frozenset({"username", "resume", "account_type", "mobile", "email"})
 
 

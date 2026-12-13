@@ -22,6 +22,9 @@ from types import SimpleNamespace
 
 import pytest
 
+# The optional `browser` extra; CI installs only `.[dev]`, so skip instead of failing.
+pytest.importorskip("playwright.async_api")
+
 from bidpilot.models import SubmissionResult, SubmissionStatus
 from bidpilot.sitepath.manager import SitePathManager, legacy_failure_is_structural
 from bidpilot.sitepath.store import PlaybookStore
@@ -70,9 +73,7 @@ def test_a_logout_control_in_the_header_is_login_evidence():
 
 
 def test_a_logout_link_in_the_header_is_login_evidence():
-    page = MEMBER.replace(
-        '<button type="button">خروج از حساب</button>', '<a href="/users/logout">حساب</a>'
-    )
+    page = MEMBER.replace('<button type="button">خروج از حساب</button>', '<a href="/users/logout">حساب</a>')
 
     state = session_state(page, {"logged_in_markers": ["امکان ورود نیست"]})
 

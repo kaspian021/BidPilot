@@ -13,6 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+# The optional `browser` extra; CI installs only `.[dev]`, so skip instead of failing.
+pytest.importorskip("playwright.async_api")
 import yaml
 
 from bidpilot.config import AppConfig
@@ -32,21 +35,15 @@ from bidpilot.sources.ponisha.proposal_page import FORM_SPEC
 from bidpilot.sources.ponisha.text_rules import clean_project_title, strip_contact_details
 
 ROOT = Path(__file__).resolve().parents[1]
-PONISHA = yaml.safe_load(
-    (ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8")
-)
+PONISHA = yaml.safe_load((ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8"))
 DETAIL = PONISHA["detail"]
 BID = PONISHA["bid"]
 MODAL_PAGE = (ROOT / "tests/fixtures/ponisha_proposal_modal.html").read_text(encoding="utf-8")
-RELATED_PAGE = (ROOT / "tests/fixtures/ponisha_project_related_block.html").read_text(
-    encoding="utf-8"
-)
+RELATED_PAGE = (ROOT / "tests/fixtures/ponisha_project_related_block.html").read_text(encoding="utf-8")
 
 PROJECT_URL = "https://ponisha.ir/project/765797/fixture"
 TITLE = "پیاده‌سازی راهکار خودکار مدیریت محصولات و قیمت سایت .NET"
-BREADCRUMB_TITLE = (
-    f"پروژه {TITLE} ثبت شده در دسته بندی استخدام توسعه نرم‌افزار و آی‌تی پونیشا"
-)
+BREADCRUMB_TITLE = f"پروژه {TITLE} ثبت شده در دسته بندی استخدام توسعه نرم‌افزار و آی‌تی پونیشا"
 DESCRIPTION = "سلام، این پروژه را با تجربه‌ی کافی انجام می‌دهم و زمان‌بندی روشنی دارم."
 
 
@@ -322,7 +319,9 @@ def test_a_text_that_still_has_a_contact_is_refused_by_the_gate():
         description="سلام. برای هماهنگی به تلگرام من پیام بده. قیمت ۹,۰۰۰,۰۰۰ تومان است.",
     )
 
-    errors = validate_plan(plan, settings, _project(), extra_issues=PROFILE.proposal_text_issues(plan.description))
+    errors = validate_plan(
+        plan, settings, _project(), extra_issues=PROFILE.proposal_text_issues(plan.description)
+    )
 
     assert any("اطلاعات تماس" in error for error in errors)
 
@@ -336,9 +335,7 @@ class _ContactClient:
 
     async def complete(self, _system, _user, *, max_tokens=None):
         self.calls += 1
-        return SimpleNamespace(
-            text=self.text, model="fixture", latency_ms=1, usage={}, truncated=False
-        )
+        return SimpleNamespace(text=self.text, model="fixture", latency_ms=1, usage={}, truncated=False)
 
 
 class _NoSanitizeGenerator(ProposalGenerator):

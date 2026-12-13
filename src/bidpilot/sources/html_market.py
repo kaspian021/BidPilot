@@ -156,7 +156,9 @@ def with_page_param(target: str, page_param: str, page: int) -> str:
     page 2 would silently read the site-wide list.
     """
     parsed = urlsplit(target)
-    query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != page_param]
+    query = [
+        (key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != page_param
+    ]
     query.append((page_param, str(page)))
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
 
@@ -958,7 +960,9 @@ class HtmlMarketSource(Source):
                 headers={"accept": "application/json", "referer": self.base_url + "/"},
             )
         except httpx.HTTPError as exc:
-            log.debug("[USER-ID][API] source=%s outcome=network_error error_type=%s", self.name, type(exc).__name__)
+            log.debug(
+                "[USER-ID][API] source=%s outcome=network_error error_type=%s", self.name, type(exc).__name__
+            )
             return None
         if response.status_code != 200:
             log.debug("[USER-ID][API] source=%s outcome=http_%s", self.name, response.status_code)
@@ -979,7 +983,9 @@ class HtmlMarketSource(Source):
         try:
             html = await self.get_html(path)
         except Exception as exc:  # noqa: BLE001 - a missing session must not break the run here
-            log.debug("[USER-ID][PAGE] source=%s outcome=unavailable error_type=%s", self.name, type(exc).__name__)
+            log.debug(
+                "[USER-ID][PAGE] source=%s outcome=unavailable error_type=%s", self.name, type(exc).__name__
+            )
             return None
         user_id = self.site_profile.account_id_from_page(html)
         log.debug("[USER-ID][PAGE] source=%s outcome=%s", self.name, "found" if user_id else "no_account_id")
@@ -1038,8 +1044,7 @@ class HtmlMarketSource(Source):
             )
         if settings.max_per_day > 0 and self._sent_today() >= settings.max_per_day:
             return (
-                f"سقف پیشنهاد امروز ({settings.max_per_day}) پر شده است؛ "
-                "پیشنهاد بیشتری امروز فرستاده نمی‌شود."
+                f"سقف پیشنهاد امروز ({settings.max_per_day}) پر شده است؛ پیشنهاد بیشتری امروز فرستاده نمی‌شود."
             )
         return ""
 
@@ -1573,8 +1578,7 @@ class HtmlMarketSource(Source):
         # One line per cycle, always at INFO: which list is read (the general
         # listing or a search page the site already filtered for this profile).
         log.info(
-            "[MARKET][SEARCH] source=%s url=%s page_param=%s max_pages=%s "
-            "user_id=%s user_id_source=%s",
+            "[MARKET][SEARCH] source=%s url=%s page_param=%s max_pages=%s user_id=%s user_id_source=%s",
             self.name,
             list_url,
             page_param,
@@ -1589,6 +1593,12 @@ class HtmlMarketSource(Source):
             search.user_id or "-",
             "site" if site_skill_filter else "local",
         )
+        if not site_skill_filter:
+            log.info(
+                "[MARKET][SKILL-FILTER] source=%s mode=local reason=no_site_skill_filter "
+                "fallback=profile_skill_name_match",
+                self.name,
+            )
         for page in range(1, max_pages + 1):
             page_target = path if page == 1 else with_page_param(path, page_param, page)
             try:
@@ -1612,9 +1622,7 @@ class HtmlMarketSource(Source):
             )
             pages_read = page
             page_projects = parser.parse_list_page(html, list_cfg, self.name, self.base_url)
-            page_projects = self.site_profile.apply_list_rows(
-                html, page_projects, self.name, self.base_url
-            )
+            page_projects = self.site_profile.apply_list_rows(html, page_projects, self.name, self.base_url)
             log.debug(
                 "[SELECTORS][LIST-PARSED] source=%s page=%s projects=%s",
                 self.name,
@@ -1840,9 +1848,7 @@ class HtmlMarketSource(Source):
 
             # The site's embedded data may already hold the amount, so a headless
             # render is only needed when neither source has it.
-            has_embedded_budget = (
-                self.site_profile.embedded_budget(html, project.external_id) is not None
-            )
+            has_embedded_budget = self.site_profile.embedded_budget(html, project.external_id) is not None
             if not html_has_amount(html) and not has_embedded_budget:
                 rendered = await render_public_html(urljoin(self.base_url + "/", path.lstrip("/")))
                 if rendered and html_has_amount(rendered):
@@ -2117,8 +2123,7 @@ class HtmlMarketSource(Source):
             amount, delivery_days = plan.amount, plan.days
             proposal = proposal.model_copy(update={"text": plan.description})
             log.info(
-                "[BID][PLAN] source=%s id=%s amount=%s days=%s text_chars=%s "
-                "featured=%s milestones=%s",
+                "[BID][PLAN] source=%s id=%s amount=%s days=%s text_chars=%s featured=%s milestones=%s",
                 self.name,
                 project.external_id,
                 plan.amount,
@@ -2179,9 +2184,7 @@ class HtmlMarketSource(Source):
                 log.warning("[ROUTE] source=%s could not mark the route verified", self.name, exc_info=True)
         return outcome
 
-    async def _auth_state(
-        self, client: Any, page: Any, page_path: str, project: Project
-    ) -> dict[str, Any]:
+    async def _auth_state(self, client: Any, page: Any, page_path: str, project: Project) -> dict[str, Any]:
         """Signed-in evidence for the project page; one reload before giving up.
 
         The saved cookies are already on this client, so a reload proves whether
@@ -2326,9 +2329,7 @@ class HtmlMarketSource(Source):
         # If the real bid form is right there, the page is usable — only a
         # missing form + JS notice means the flow truly needs a browser.
         form_page_url = str(page.url)
-        form, payload = parser.find_bid_form(
-            page.text, bid_cfg, title_cleaner=self.site_profile.clean_title
-        )
+        form, payload = parser.find_bid_form(page.text, bid_cfg, title_cleaner=self.site_profile.clean_title)
         if form is None:
             # The form often lives behind the «ارسال پیشنهاد» button (its own
             # page or an AJAX modal). Follow that URL once before diagnosing.

@@ -36,9 +36,7 @@ from bidpilot.sources.ponisha.proposal_page import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-PONISHA = yaml.safe_load(
-    (ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8")
-)
+PONISHA = yaml.safe_load((ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8"))
 DETAIL = PONISHA["detail"]
 BID = PONISHA["bid"]
 TRIGGER_HTML = (ROOT / "tests/fixtures/ponisha_proposal_trigger.html").read_text(encoding="utf-8")
@@ -227,7 +225,9 @@ def test_click_that_leaves_the_project_page_counts_as_leaving():
     assert learner._still_on_project(
         "https://ponisha.ir/project/765964/app?tab=1", "https://ponisha.ir/project/765964/app"
     )
-    assert not learner._still_on_project("https://ponisha.ir/new-project", "https://ponisha.ir/project/765964")
+    assert not learner._still_on_project(
+        "https://ponisha.ir/new-project", "https://ponisha.ir/project/765964"
+    )
 
 
 def test_create_project_control_is_never_the_proposal_trigger():

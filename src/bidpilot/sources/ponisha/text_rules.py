@@ -54,9 +54,7 @@ TEXT_RULES = ProposalTextRules(
 )
 
 #: Ponisha puts a whole breadcrumb sentence in the same <h1> as the project name
-_TITLE_BREADCRUMB = re.compile(
-    r"\s*(?:ثبت\s*شده\s*در|ثبت‌شده\s*در)\s*دسته\s*بندی.*$", re.DOTALL
-)
+_TITLE_BREADCRUMB = re.compile(r"\s*(?:ثبت\s*شده\s*در|ثبت‌شده\s*در)\s*دسته\s*بندی.*$", re.DOTALL)
 _TITLE_PREFIX = re.compile(r"^\s*پروژه\s*[:\-–—]?\s*")
 #: the related-projects block at the bottom of a project page
 _RELATED_BLOCK_MARKERS = ("آخرین پروژه های", "آخرین پروژه‌های")

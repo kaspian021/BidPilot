@@ -312,9 +312,7 @@ class Automation:
                 # say so, otherwise the spans only show an unexplained
                 # cancelled=True with no reason line anywhere.
                 obs.set_stop_reason("stop_timeout_30s")
-                log.warning(
-                    "[AUTOMATION][STOP-TIMEOUT] reason=stop_timeout_30s cancelling the running cycle"
-                )
+                log.warning("[AUTOMATION][STOP-TIMEOUT] reason=stop_timeout_30s cancelling the running cycle")
                 task.cancel()
                 try:
                     await task

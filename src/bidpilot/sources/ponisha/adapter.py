@@ -25,6 +25,7 @@ class PonishaSource(HtmlMarketSource):
     name = "ponisha"
     config_file = _CONFIG_PATH
     default_base_url = "https://ponisha.ir"
+
     @property
     def site_profile(self):
         """Everything Ponisha-specific, with the form labels from config.yaml."""

@@ -127,9 +127,7 @@ class SiteProfile:
         return set()
 
     # -- session hooks ---------------------------------------------------
-    def session_state(
-        self, html: str, settings: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    def session_state(self, html: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Is this page the signed-in view?
 
         Returns ``{"state": "logged_in" | "logged_out" | "unknown",
@@ -163,10 +161,7 @@ class SiteProfile:
             except re.error:
                 continue
             if found:
-                return [
-                    f"متن پیشنهاد اطلاعات تماس دارد ({name})؛ "
-                    "سایت این را ممنوع کرده و ریسک بن دارد."
-                ]
+                return [f"متن پیشنهاد اطلاعات تماس دارد ({name})؛ سایت این را ممنوع کرده و ریسک بن دارد."]
         return []
 
     def proposal_rules(self) -> dict[str, Any]:

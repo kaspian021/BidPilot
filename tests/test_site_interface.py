@@ -189,9 +189,7 @@ async def test_the_core_passes_this_site_form_spec_and_refuses_its_banned_text(m
     assert calls == []  # a refused plan never opens the form
 
     clean = "سلام و وقت بخیر. این پروژه را با یک برنامه‌ی روشن انجام می‌دهم و تحویل مرحله‌ای است."
-    result = await source.submit_bid(
-        project, Proposal(text=clean, generated_by="test"), 900_000, 10
-    )
+    result = await source.submit_bid(project, Proposal(text=clean, generated_by="test"), 900_000, 10)
 
     assert result.status is SubmissionStatus.DRY_RUN
     assert len(calls) == 1

@@ -234,7 +234,13 @@ async def test_help_and_unknown_command(tmp_path, monkeypatch):
     store.set("telegram.chat_ids", ["777"])
 
     await service.handle_command("777", "/help")
-    assert "/style" in api.last_text
+    # /help is now a menu of inline-button sections; the full list sits behind «همه‌ی دستورها».
+    markup = api.sent[-1][2]
+    data = [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
+    assert "help:proposals" in data and "help:all" in data
+    from bidpilot.telegram_ux import HELP_SECTIONS
+
+    assert "/style" in HELP_SECTIONS["proposals"][1]
 
     await service.handle_command("777", "/nope")
     assert "نمی‌شناسم" in api.last_text

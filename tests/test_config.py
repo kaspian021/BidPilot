@@ -98,6 +98,11 @@ def test_go_live_writes_local_override(tmp_path, monkeypatch):
         (ROOT / "config" / "profile.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )
     monkeypatch.chdir(tmp_path)
+    # This test checks the default relative location, so undo the shared isolation override.
+    monkeypatch.delenv("BIDPILOT_SETTINGS_FILE", raising=False)
+    from bidpilot.settings_store import reset_store_cache
+
+    reset_store_cache()
 
     runner = CliRunner()
     result = runner.invoke(app, ["go-live", "-c", str(config_dir / "config.yaml"), "--off"])

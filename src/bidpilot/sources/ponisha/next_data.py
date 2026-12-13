@@ -29,9 +29,7 @@ _MAX_AMOUNT = 100 * 10**9
 #: account id keys inside the site's own JSON
 _USER_ID_KEYS = ("user_id", "userId", "id")
 _USER_ID_CONTAINERS = ("data", "result", "user", "me", "profile", "account", "user_info")
-_USER_QUERY_NAMES = frozenset(
-    {"me", "user", "profile", "my-profile", "account", "current-user", "user-info"}
-)
+_USER_QUERY_NAMES = frozenset({"me", "user", "profile", "my-profile", "account", "current-user", "user-info"})
 _USER_MARKERS = frozenset({"username", "resume", "account_type", "mobile", "email"})
 
 
@@ -70,9 +68,7 @@ def _amount(value: Any) -> int | None:
     return amount
 
 
-def _project_entry(
-    queries: list[dict[str, Any]], external_id: str | None
-) -> dict[str, Any] | None:
+def _project_entry(queries: list[dict[str, Any]], external_id: str | None) -> dict[str, Any] | None:
     wanted = str(external_id or "").strip()
     matched_by_key: list[dict[str, Any]] = []
     with_amounts: list[dict[str, Any]] = []
@@ -108,9 +104,7 @@ def next_data_budget(html: str, external_id: str | None = None) -> Budget | None
         return None
     if low is not None and high is not None and low > high:
         low, high = high, low
-    evidence = (
-        f"next_data amount_min={entry.get('amount_min')!r} amount_max={entry.get('amount_max')!r}"
-    )
+    evidence = f"next_data amount_min={entry.get('amount_min')!r} amount_max={entry.get('amount_max')!r}"
     return Budget(min=low, max=high, currency="IRT", source_text=evidence[:200])
 
 
@@ -147,10 +141,7 @@ def list_item_budget(item: dict[str, Any]) -> Budget | None:
         return None
     if low is not None and high is not None and low > high:
         low, high = high, low
-    evidence = (
-        f"next_data_list amount_min={item.get('amount_min')!r} "
-        f"amount_max={item.get('amount_max')!r}"
-    )
+    evidence = f"next_data_list amount_min={item.get('amount_min')!r} amount_max={item.get('amount_max')!r}"
     return Budget(min=low, max=high, currency="IRT", source_text=evidence[:200])
 
 
@@ -232,9 +223,7 @@ def apply_list_item(project: Project, item: dict[str, Any], source_name: str) ->
     )
 
 
-def project_from_list_item(
-    item: dict[str, Any], source_name: str, base_url: str
-) -> Project | None:
+def project_from_list_item(item: dict[str, Any], source_name: str, base_url: str) -> Project | None:
     """Build a project from one embedded search row (used when no card parsed)."""
     external_id = str(item.get("id") or "").strip()
     title = clean_text(str(item.get("title") or ""))

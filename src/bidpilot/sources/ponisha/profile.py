@@ -96,15 +96,11 @@ class PonishaProfile(SiteProfile):
         )
 
     # -- session ---------------------------------------------------------
-    def session_state(
-        self, html: str, settings: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    def session_state(self, html: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         return session.session_state(html, settings)
 
     # -- proposal --------------------------------------------------------
-    def proposal_state(
-        self, html: str, settings: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    def proposal_state(self, html: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         return proposal_page.proposal_availability(html, settings)
 
     def proposal_trigger_label(self, html: str) -> str:
@@ -130,6 +126,7 @@ def profile_for(settings: dict | None = None) -> PonishaProfile:
     profile = PonishaProfile()
     profile.form = proposal_page.form_spec(dict(bid_cfg.get("proposal_form") or {}))
     return profile
+
 
 #: kept as a name for the config-driven default rules (tests and docs)
 DEFAULT_TEXT_RULES: ProposalTextRules = text_rules.TEXT_RULES

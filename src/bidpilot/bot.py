@@ -77,6 +77,7 @@ from .per_user import (
 )
 from .settings_store import SettingsStore, get_store
 from .sitecheck import check_site
+from .telegram_ux import TelegramUX, help_menu, help_section, job_keyboard, user_error
 
 # Admin helpers alias - bot.py historically used esc/hr as short names
 esc = escape
@@ -90,7 +91,12 @@ log = logging.getLogger(__name__)
 
 
 class BotAPIError(RuntimeError):
-    pass
+    """A failed Bot API call. ``retry_after`` is set for HTTP 429 (flood control)."""
+
+    def __init__(self, message: str = "", *, status: int = 0, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
 
 
 class TelegramAPI:
@@ -134,7 +140,33 @@ class TelegramAPI:
         """The token is part of the request URL — never let it reach a log."""
         return message.replace(self.token, "***") if self.token else message
 
+    #: how many times a flood-controlled (429) or 5xx call is retried before giving up
+    MAX_RETRIES = 2
+    #: never sleep longer than this for one ``retry_after`` (a stuck bot is worse)
+    MAX_RETRY_SLEEP = 30.0
+
     async def call(self, method: str, **params: Any) -> Any:
+        attempt = 0
+        while True:
+            try:
+                return await self._call_once(method, **params)
+            except BotAPIError as exc:
+                transient = exc.status == 429 or 500 <= exc.status < 600
+                if not transient or attempt >= self.MAX_RETRIES:
+                    raise
+                delay = min(exc.retry_after or (1.0 + attempt), self.MAX_RETRY_SLEEP)
+                attempt += 1
+                log.warning(
+                    "Telegram %s answered HTTP %s; retry %s/%s in %.1fs",
+                    method,
+                    exc.status,
+                    attempt,
+                    self.MAX_RETRIES,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
+    async def _call_once(self, method: str, **params: Any) -> Any:
         client = await self._get_client()
         try:
             response = await client.post(f"{self.base_url}/bot{self.token}/{method}", json=params)
@@ -143,10 +175,17 @@ class TelegramAPI:
         try:
             payload = response.json()
         except ValueError as exc:  # pragma: no cover
-            raise BotAPIError(f"پاسخ نامعتبر تلگرام (HTTP {response.status_code})") from exc
+            raise BotAPIError(
+                f"پاسخ نامعتبر تلگرام (HTTP {response.status_code})", status=response.status_code
+            ) from exc
         if response.status_code >= 400 or not payload.get("ok", False):
             description = payload.get("description") or f"HTTP {response.status_code}"
-            raise BotAPIError(str(description))
+            retry_after = 0.0
+            try:
+                retry_after = float((payload.get("parameters") or {}).get("retry_after") or 0)
+            except (TypeError, ValueError):
+                retry_after = 0.0
+            raise BotAPIError(str(description), status=response.status_code, retry_after=retry_after)
         return payload.get("result")
 
     # ------------------------------------------------------------- helpers
@@ -286,6 +325,7 @@ class TelegramAPI:
 
     async def set_commands(self) -> None:
         commands = [
+            {"command": "start", "description": "منوی اصلی"},
             {"command": "status", "description": "وضعیت و تنظیمات فعلی"},
             {"command": "setup", "description": "راه‌اندازی گام‌به‌گام"},
             {"command": "style", "description": "تغییر لحن و سبک پیشنهاد"},
@@ -294,6 +334,9 @@ class TelegramAPI:
             {"command": "preview", "description": "دیدن یک پیشنهاد نمونه"},
             {"command": "proxy", "description": "پروکسی هوش مصنوعی (برای خطای ۴۰۳)"},
             {"command": "mode", "description": "آزمایشی / ارسال واقعی"},
+            {"command": "run", "description": "شروع رصد خودکار"},
+            {"command": "stop", "description": "توقف رصد"},
+            {"command": "cancel", "description": "لغو کار جاری"},
             {"command": "help", "description": "راهنما"},
         ]
         try:
@@ -400,6 +443,14 @@ class BotService:
         except Exception:
             pass
 
+    @property
+    def ux(self) -> TelegramUX:
+        """Reactions, chat actions, status messages, send spacing (created on first use)."""
+        ux = self.__dict__.get("_ux")
+        if ux is None:
+            ux = self.__dict__["_ux"] = TelegramUX(self.api)
+        return ux
+
     # ------------------------------------------------------------- transport
     async def send(self, chat_id: str | int, text: str, reply_markup: dict | None = None) -> bool:
         """Send one message; a network hiccup must never kill the command.
@@ -409,7 +460,12 @@ class BotService:
         The message is logged instead, and the caller keeps working.
         """
         try:
-            await self.api.send_message(chat_id, text, reply_markup=reply_markup)
+            if self.ux.enabled:
+                await self.ux.queue.run(
+                    chat_id, lambda: self.api.send_message(chat_id, text, reply_markup=reply_markup)
+                )
+            else:
+                await self.api.send_message(chat_id, text, reply_markup=reply_markup)
             return True
         except BotAPIError as exc:
             self._last_send_error = str(exc)
@@ -499,10 +555,10 @@ class BotService:
             try:
                 async with gate:
                     if lock is None:
-                        await self.handle_update(update)
+                        await self._handle_with_ux(update)
                     else:
                         async with lock:
-                            await self.handle_update(update)
+                            await self._handle_with_ux(update)
             except Exception:  # pragma: no cover - never kill the bot
                 log.exception("Failed to handle update")
             finally:
@@ -512,6 +568,18 @@ class BotService:
         task = asyncio.create_task(_run())
         self._update_tasks.add(task)
         task.add_done_callback(self._update_tasks.discard)
+
+    async def _handle_with_ux(self, update: dict[str, Any]) -> None:
+        """``handle_update`` wrapped in ⏳ → ✅/❌ and a live chat action (messages only)."""
+        message = update.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        message_id = message.get("message_id")
+        if chat_id is None or not message_id or not self.ux.enabled:
+            await self.handle_update(update)
+            return
+        action = "upload_document" if message.get("document") else "typing"
+        async with self.ux.working(chat_id, message_id, action=action):
+            await self.handle_update(update)
 
     async def _wait_for_telegram(self, *, attempts: int = 0) -> dict[str, Any]:
         """Retry ``getMe`` with backoff — a VPN that is still connecting is not fatal.
@@ -764,6 +832,45 @@ class BotService:
             return
         await self.handle_text(str(chat_id), text, message_id=message.get("message_id"))
 
+    async def _help_callback(self, callback: dict[str, Any], data: str) -> None:
+        """Open a /help section in place (edit the menu message; send if it can't be edited)."""
+        message = callback.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        shown = help_section(data.split(":", 1)[1], HELP_TEXT)
+        if shown is None or chat_id is None:
+            return
+        text, markup = shown
+        message_id = message.get("message_id")
+        if message_id and self.ux.enabled:
+            result = await self.ux._call(
+                "editMessageText",
+                chat_id=str(chat_id),
+                message_id=message_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=markup,
+            )
+            if result is not None:
+                return
+        await self.send(chat_id, text, markup)
+
+    #: long jobs the «توقف / وضعیت / تلاش دوباره» buttons may re-run (job id -> command)
+    JOB_COMMANDS = {"preview": "/preview", "run": "/run"}
+
+    async def _job_callback(self, chat: str, data: str) -> None:
+        """``job:<stop|status|retry>:<job>`` — answered first by the caller, then routed to the command."""
+        parts = (data.split(":") + ["", "", ""])[:3]
+        verb, job = parts[1], parts[2]
+        command = {"stop": "/stop", "status": "/status"}.get(verb)
+        if verb == "retry":
+            command = self.JOB_COMMANDS.get(job)
+        if not command:
+            return
+        await self.handle_update(
+            {"message": {"chat": {"id": int(chat) if chat.lstrip("-").isdigit() else chat}, "text": command}}
+        )
+
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data") or "")
         message = callback.get("message") or {}
@@ -785,6 +892,13 @@ class BotService:
             except Exception:
                 return
         chat = str(chat_id)
+
+        if data.startswith("help:"):
+            await self._help_callback(callback, data)
+            return
+        if data.startswith("job:"):
+            await self._job_callback(chat, data)
+            return
 
         # Admin panel — exclusive to owner, intercepted before other handlers
         if data.startswith("site-review:"):
@@ -1035,7 +1149,8 @@ class BotService:
         if command in {"/start", "/menu"}:
             await self._cmd_start(chat_id, rest)
         elif command == "/help":
-            await self.send(chat_id, HELP_TEXT)
+            text, markup = help_menu()
+            await self.send(chat_id, text, markup)
         elif command == "/setup":
             await self._start_flow(chat_id, "setup", all_questions(self.store), mark_complete=True)
         elif command in {"/style", "/tone"}:
@@ -3529,20 +3644,35 @@ class BotService:
             )
             await self._enforce_onboarding(chat_id)
             return
-        await self.send(
-            chat_id,
-            "🔎 دارم داخل سایت می‌گردم؛ فهرست پروژه‌ها را می‌خوانم و پروژه‌های مرتبط با تخصصت را باز می‌کنم…",
+        searching = (
+            "🔎 دارم داخل سایت می‌گردم؛ فهرست پروژه‌ها را می‌خوانم و پروژه‌های مرتبط با تخصصت را باز می‌کنم…"
         )
+        status = None
+        if self.ux.enabled:
+            status = self.ux.status(chat_id, "پیش‌نمایش پیشنهاد", ["خواندن فهرست پروژه‌ها", "ساخت متن پیشنهاد"])
+            status.note = "ممکن است چند دقیقه طول بکشد"
+            await status.start(job_keyboard("preview"))
+        else:
+            await self.send(chat_id, searching)
         try:
-            messages = await self._generate_preview(limit=1, chat_id=chat_id)
+            async with self.ux.action(chat_id, "typing"):
+                messages = await self._generate_preview(limit=1, chat_id=chat_id)
         except Exception:
             log.exception("[PREVIEW] generation failed chat_id=%s", chat_id)
             invalidate_preview_proof(self.store, chat_id=chat_id)
-            await self.send(
-                chat_id,
-                "❌ پیش‌نمایش ساخته نشد؛ جزئیات خطا فقط در لاگ ترمینال ثبت شد. /test و /llm را بررسی کن.",
+            failure = user_error(
+                "پیش‌نمایش ساخته نشد", "کلید هوش مصنوعی را با /llm و اتصال را با /test بررسی کن."
             )
+            if status is not None:
+                await status.finish(failure, markup=job_keyboard("preview", retry=True))
+            else:
+                await self.send(
+                    chat_id,
+                    "❌ پیش‌نمایش ساخته نشد؛ جزئیات خطا فقط در لاگ ترمینال ثبت شد. /test و /llm را بررسی کن.",
+                )
             return
+        if status is not None:
+            await status.delete()
         if not messages:
             invalidate_preview_proof(self.store, chat_id=chat_id)
             await self.send(

@@ -23,8 +23,8 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from typing import Any, NamedTuple
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 import yaml
@@ -32,8 +32,12 @@ from bs4 import BeautifulSoup
 
 from ..config import AppConfig, Secrets
 from ..credentials import SiteCredentials, site_credentials
+from ..jwt_token import TokenClaims, decode_jwt, token_is_expired
 from ..llm_providers import build_client, resolve_chain
 from ..models import Project, Proposal, SubmissionResult, SubmissionStatus
+from ..proposals.plan import ProposalPlan, ProposalSettings
+from ..proposals.plan import build_plan as build_proposal_plan
+from ..proposals.plan import should_skip as proposal_should_skip
 from . import html_parser as parser
 from .base import AuthenticationRequiredError, JavaScriptRequiredError, Source, SourceError
 from .browser_submit import submit_js_managed_form
@@ -45,6 +49,8 @@ from .discovery import (
     DiscoveryError,
     DiscoveryResult,
 )
+from .site_api import SiteProfile
+from .trigger_submit import submit_proposal_modal
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +70,12 @@ def load_yaml_settings(path: Path) -> dict[str, Any]:
         return {}
     with path.open("r", encoding="utf-8") as fh:
         return yaml.safe_load(fh) or {}
+
+
+def _trigger_label(profile: SiteProfile, html: str) -> str:
+    """The visible trigger label, when the site profile can read one."""
+    reader = getattr(profile, "proposal_trigger_label", None)
+    return str(reader(html) or "") if callable(reader) else ""
 
 
 def _javascript_required_message(site_notice: str = "") -> str:
@@ -91,6 +103,121 @@ def _retry_delay(attempt: int, *, retry_after: str | None = None) -> float:
         except (TypeError, ValueError):
             pass  # HTTP-date form: rare here; fall through to backoff
     return min(16.0, (2.0 ** max(0, attempt - 1)) + random.uniform(0.0, 0.5))
+
+
+_OWN_BIDS_CACHE_SECONDS = 300.0
+_USER_ID_CACHE_SECONDS = 1800.0
+
+
+class ListSourceConfigError(SourceError):
+    """The list URL or the account id is missing/broken; the user must fix it.
+
+    A distinct type because the ``selectors_first`` retry must not turn this
+    into an AI-discovery attempt or an empty run.
+    """
+
+
+_BAD_LIST_URL = (
+    "نشانی صفحه‌ی پروژه‌ها معتبر نیست: {value!r}. "
+    "در config.yaml همین منبع، مقدار «list.search_url» را با یک نشانی کامل "
+    "(مثل https://example.com/search/projects?q=123) پر کن."
+)
+
+
+def list_request_target(list_cfg: dict[str, Any], base_url: str) -> tuple[str, str]:
+    """Where the project list comes from: ``(request target, absolute url)``.
+
+    ``list.search_url`` wins when it is set: a site can then serve a search page
+    it already filtered itself (for example by the logged-in profile's skills),
+    instead of the whole open-project list. ``list.path`` stays the fallback for
+    every source that does not set a search URL, so their behaviour is unchanged.
+    """
+    raw = list_cfg.get("search_url")
+    if raw is None:
+        raw = list_cfg.get("path") or "/"
+    if not isinstance(raw, str) or not raw.strip():
+        raise SourceError(_BAD_LIST_URL.format(value=raw))
+    target = raw.strip()
+    parsed = urlsplit(target)
+    if parsed.scheme or parsed.netloc:
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.path:
+            raise SourceError(_BAD_LIST_URL.format(value=raw))
+        return target, target
+    if not target.startswith("/") or target.startswith("//"):
+        raise SourceError(_BAD_LIST_URL.format(value=raw))
+    return target, urljoin(base_url + "/", target.lstrip("/"))
+
+
+def with_page_param(target: str, page_param: str, page: int) -> str:
+    """Add ``page`` to a list URL without losing its own query.
+
+    A profile-filter parameter lives in the search URL itself; passing ``page`` as
+    an httpx ``params`` argument replaces that query instead of extending it, so
+    page 2 would silently read the site-wide list.
+    """
+    parsed = urlsplit(target)
+    query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != page_param]
+    query.append((page_param, str(page)))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
+
+
+_NO_USER_ID = (
+    "شناسه‌ی کاربری این سایت در دسترس نیست: در config.yaml مقدار «list.search_url» خالی است "
+    "و شناسه هم از نشست ذخیره‌شده خوانده نشد. یک‌بار در «/market» با حساب پونیشا وارد شو، "
+    "یا نشانی جست‌وجوی خودت را (که شناسه‌ات در آن هست) در list.search_url بگذار."
+)
+_TOKEN_EXPIRED = (
+    "توکن ورود این سایت منقضی شده است و دیگر نمی‌توان با آن به حساب وصل شد. "
+    "یک‌بار در «/market» دوباره وارد حساب شو تا توکن و نشست تازه ذخیره شود."
+)
+_NO_USER_ID_IN_CONFIGURED_URL = (
+    "نشانی «list.search_url» در config.yaml شناسه‌ی کاربری ندارد و شناسه هم از "
+    "نشست ذخیره‌شده خوانده نشد. یا پارامتر {param}=<شناسه‌ی خودت> را به همان نشانی اضافه کن، "
+    "یا یک‌بار در «/market» با حساب همین سایت وارد شو."
+)
+
+
+class SearchTarget(NamedTuple):
+    """The list URL plus where its account id came from."""
+
+    target: str
+    url: str
+    user_id: int | None
+    user_id_source: str  # "config" | "session" | ""
+
+
+class ListingCheck(NamedTuple):
+    """Whether the project list itself can be read, and how that was decided.
+
+    Judged only from the source's own list URL — never from the account page:
+    a Next.js dashboard shell is expected to contain no project cards.
+    """
+
+    ok: bool
+    detail: str
+    projects: int = 0
+    url: str = ""
+    status: int = 0
+    user_id: int | None = None
+    user_id_source: str = ""
+    reason_code: str = ""
+
+
+def search_url_user_id(url: str, param: str) -> int | None:
+    """The account id already written in a configured search URL, if any."""
+    for key, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+        if key == param and str(value).strip().isdigit():
+            number = int(str(value).strip())
+            return number if number > 0 else None
+    return None
+
+
+def with_user_id_param(url: str, user_id: int, param: str) -> str:
+    """Same URL, with ``param=<user_id>`` set and any other value replaced."""
+    parsed = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != param]
+    query.append((param, str(user_id)))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
 
 
 def merge_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
@@ -167,6 +294,8 @@ class HtmlMarketSource(Source):
     config_file: Path = Path("config.yaml")
     #: settings fallback when nothing else is configured
     default_base_url: str = ""
+    #: every site-specific answer comes from here; a new site overrides it
+    site_profile: SiteProfile = SiteProfile()
 
     def __init__(
         self,
@@ -214,6 +343,17 @@ class HtmlMarketSource(Source):
         #: Cache successful detail HTML across poll cycles to avoid hammering
         #: the same 25 detail pages every two minutes.
         self._detail_html_cache: dict[str, tuple[float, str]] = {}
+        #: the logged-in account's own site id (never a secret) and when it was read
+        self._user_id_cache: int | None = None
+        self._user_id_at: float = 0.0
+        #: status/final URL of the last get_html() response (diagnostics only)
+        self._last_get_status = 0
+        self._last_get_final_url = ""
+        #: project ids this account already bid on (from the site's API)
+        self._own_bids_cache: set[str] = set()
+        self._own_bids_at: float = 0.0
+        #: confirmed proposals sent by this process (per-run limit)
+        self._sent_this_run = 0
         #: set only when verify_session() saw the site's own logged-in markers
         self._session_proven = False
         #: set by check_site() only right after the browser itself proved the login
@@ -242,6 +382,21 @@ class HtmlMarketSource(Source):
         )
 
     # ------------------------------------------------------------- settings
+    def _stamp_rules(self, projects: list[Project]) -> list[Project]:
+        """Give every project the text rules of its site, for the generator.
+
+        The proposal generator is shared by all sites, so it reads the rules as
+        plain data from the project instead of importing a site module.
+        """
+        rules = self.site_profile.proposal_rules()
+        if not rules:
+            return projects
+        for project in projects:
+            raw = dict(project.raw or {})
+            raw["proposal_rules"] = rules
+            project.raw = raw
+        return projects
+
     def site_config(self) -> dict[str, Any]:
         return self.settings
 
@@ -255,7 +410,68 @@ class HtmlMarketSource(Source):
     def headers(self) -> dict[str, str]:
         headers = super().headers()
         headers.update(self.credentials.headers or {})
+        # A stored Bearer token is the real login on sites whose cookie is only
+        # an encrypted blob for their own JavaScript. Never send an expired one:
+        # a stale token would mix a valid cookie with a dead login.
+        token = self.bearer_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         return headers
+
+    # -------------------------------------------------------- token / api
+    def api_settings(self) -> dict[str, Any]:
+        cfg = self.settings.get("api")
+        return dict(cfg) if isinstance(cfg, dict) else {}
+
+    def bearer_token(self) -> str:
+        """The stored Bearer token, or "" when missing/expired."""
+        token = str(getattr(self.credentials, "token", None) or "").strip()
+        if not token:
+            return ""
+        if token_is_expired(getattr(self.credentials, "token_expires_at", None)):
+            return ""
+        return token
+
+    def token_claims(self) -> TokenClaims | None:
+        """Claims of the stored token (``None`` when there is no usable token)."""
+        token = self.bearer_token()
+        return decode_jwt(token) if token else None
+
+    def api_url(self, path: str) -> str:
+        base = str(self.api_settings().get("base_url") or "").strip().rstrip("/")
+        if not base:
+            return ""
+        if not path:
+            return base
+        return urljoin(base + "/", path.lstrip("/"))
+
+    async def api_get_json(self, path: str) -> Any | None:
+        """GET a JSON endpoint with the Bearer token (never the login cookie alone)."""
+        url = self.api_url(path)
+        token = self.bearer_token()
+        if not url or not token:
+            return None
+        try:
+            client = await self.client()
+            response = await client.get(
+                url,
+                headers={"accept": "application/json", "Authorization": f"Bearer {token}"},
+            )
+        except httpx.HTTPError as exc:
+            log.warning(
+                "[API][GET] source=%s path=%s outcome=network_error error_type=%s",
+                self.name,
+                path,
+                type(exc).__name__,
+            )
+            return None
+        log.info("[API][GET] source=%s path=%s status=%s", self.name, path, response.status_code)
+        if response.status_code != 200:
+            return None
+        try:
+            return response.json()
+        except ValueError:
+            return None
 
     @staticmethod
     def _safe_diagnostic_url(url: str) -> str:
@@ -332,6 +548,8 @@ class HtmlMarketSource(Source):
             break
 
         assert response is not None
+        self._last_get_status = int(response.status_code)
+        self._last_get_final_url = self._safe_diagnostic_url(str(response.url))
         if diagnostics:
             redirects = [
                 (item.status_code, self._safe_diagnostic_url(str(item.url))) for item in response.history
@@ -514,6 +732,30 @@ class HtmlMarketSource(Source):
             _record_verify(self, False, "login_route_gate_blocked", gate_message=route_message[:200])
             return False, route_message
 
+        # A captured Bearer token is the login itself on sites whose cookie is
+        # only readable by their JavaScript. Ask the site's own API and stop:
+        # a redirect to the login page for the cookie alone is not a dead session.
+        stored_token = str(getattr(self.credentials, "token", None) or "").strip()
+        api_cfg = self.api_settings() if callable(getattr(self, "api_settings", None)) else {}
+        me_path = str(api_cfg.get("me_path") or "").strip()
+        if stored_token and me_path:
+            if not self.bearer_token():
+                self._invalidate_expired_session()
+                _record_verify(self, False, "token_expired")
+                return False, _TOKEN_EXPIRED
+            payload = await self.api_get_json(me_path)
+            user_id = parser.user_id_from_json(payload) if payload is not None else None
+            if payload is not None and user_id is not None:
+                self._session_proven = True
+                _record_verify(self, True, "token_accepted_by_api", user_id=user_id)
+                return True, "ورود با توکن حساب تأیید شد ✅"
+            self._invalidate_expired_session()
+            _record_verify(self, False, "token_rejected_by_api")
+            return (
+                False,
+                f"سایت «{self.name}» این توکن را نپذیرفت؛ یک‌بار در «/market» دوباره وارد حساب شو تا توکن تازه ذخیره شود.",
+            )
+
         if auth.get("mode") == "credentials":
             ok, detail = await self.login()
             if not ok:
@@ -665,21 +907,355 @@ class HtmlMarketSource(Source):
         _record_verify(self, True, "inconclusive_accepted", **evidence)
         return True, "صفحه باز شد و نشانه‌ی «ورود لازم است» نداشت (وضعیت قطعی نیست)."
 
-    # -------------------------------------------------------------- health
-    async def healthcheck(self) -> tuple[bool, str]:
+    # --------------------------------------------------- account id / list url
+    async def _session_user_id(self) -> int | None:
+        """The id of the account the saved session belongs to.
+
+        The Bearer token's own ``sub`` answers this: it is the site's account
+        id and needs no page to be rendered. Only when no token was captured
+        (or on a site without the ``api`` block) does the older JSON endpoint
+        still answer. An expired token is a hard error, never an empty run.
+        """
+        now = time.monotonic()
+        if self._user_id_at and now - self._user_id_at < _USER_ID_CACHE_SECONDS:
+            return self._user_id_cache
+        stored_token = str(getattr(self.credentials, "token", None) or "").strip()
+        if stored_token and not self.bearer_token():
+            raise ListSourceConfigError(_TOKEN_EXPIRED)
+        claims = self.token_claims()
+        user_id = claims.user_id if claims else None
+        if user_id is None:
+            user_id = await self._user_id_from_profile_api()
+        if user_id is None and not self.api_settings():
+            # Sites without a JSON API ask their own profile for a page fallback.
+            user_id = await self._user_id_from_logged_in_page()
+        if user_id is None and stored_token:
+            raise ListSourceConfigError(_TOKEN_EXPIRED)
+        self._user_id_cache = user_id
+        self._user_id_at = now
+        log.debug(
+            "[USER-ID][SESSION] source=%s outcome=%s",
+            self.name,
+            "found" if user_id is not None else "not_found",
+        )
+        return user_id
+
+    async def _user_id_from_profile_api(self) -> int | None:
+        """Ask the site's own ``users/me`` reply who this session belongs to."""
         list_cfg = self.settings.get("list") or {}
+        endpoint = str(list_cfg.get("user_id_endpoint") or "").strip()
+        if not endpoint:
+            return None
+        cookies = self.cookies()
+        if not cookies:
+            log.debug("[USER-ID][API] source=%s outcome=no_saved_session", self.name)
+            return None
         try:
-            html = await self.get_html(list_cfg.get("path", "/"))
-        except Exception as exc:
-            return False, f"دسترسی به لیست پروژه‌ها ناموفق بود: {exc}"
-        projects = parser.parse_list_page(html, list_cfg, self.name, self.base_url)
-        if not projects:
+            client = await self.client()
+            response = await client.get(
+                endpoint,
+                cookies=cookies,
+                headers={"accept": "application/json", "referer": self.base_url + "/"},
+            )
+        except httpx.HTTPError as exc:
+            log.debug("[USER-ID][API] source=%s outcome=network_error error_type=%s", self.name, type(exc).__name__)
+            return None
+        if response.status_code != 200:
+            log.debug("[USER-ID][API] source=%s outcome=http_%s", self.name, response.status_code)
+            return None
+        try:
+            payload = response.json()
+        except ValueError:
+            log.debug("[USER-ID][API] source=%s outcome=not_json", self.name)
+            return None
+        user_id = parser.user_id_from_json(payload)
+        log.debug("[USER-ID][API] source=%s outcome=%s", self.name, "found" if user_id else "no_id_in_reply")
+        return user_id
+
+    async def _user_id_from_logged_in_page(self) -> int | None:
+        """Fallback: the account id from a logged-in page, as the site profile reads it."""
+        auth = self.settings.get("auth") or {}
+        path = str(auth.get("check_path") or "/dashboard")
+        try:
+            html = await self.get_html(path)
+        except Exception as exc:  # noqa: BLE001 - a missing session must not break the run here
+            log.debug("[USER-ID][PAGE] source=%s outcome=unavailable error_type=%s", self.name, type(exc).__name__)
+            return None
+        user_id = self.site_profile.account_id_from_page(html)
+        log.debug("[USER-ID][PAGE] source=%s outcome=%s", self.name, "found" if user_id else "no_account_id")
+        return user_id
+
+    # ------------------------------------------------- proposals / own bids
+    def proposal_settings(self) -> ProposalSettings | None:
+        """The `proposal:` block, or None when the site does not configure it."""
+        cfg = self.settings.get("proposal")
+        if not isinstance(cfg, dict) or not cfg:
+            return None
+        return ProposalSettings.from_settings(cfg)
+
+    def proposal_plan(
+        self, project: Project, amount: int, days: int | None, text: str
+    ) -> ProposalPlan | None:
+        """Every value the form will get, already checked (None = not configured)."""
+        settings = self.proposal_settings()
+        if settings is None:
+            return None
+        raw = project.raw or {}
+        return build_proposal_plan(
+            settings,
+            project,
+            base_amount=amount,
+            base_days=days,
+            base_description=text,
+            name=str(getattr(self.config.profile, "first_name", "") or ""),
+            already_bid=bool(raw.get("already_bid")),
+            text_issues=self.site_profile.proposal_text_issues,
+        )
+
+    # --------------------------------------------------------- proposal quota
+    def _sent_key(self) -> str:
+        from datetime import date
+
+        return f"proposal.sent.{self.name}.{date.today().isoformat()}"
+
+    def _sent_today(self) -> int:
+        try:
+            from ..settings_store import get_store
+
+            return int(get_store().get(self._sent_key()) or 0)
+        except Exception:  # noqa: BLE001 - a missing counter must not block
+            return 0
+
+    def _proposal_quota_refusal(self) -> str:
+        """Persian reason when this run/day already sent the maximum (empty = allowed)."""
+        settings = self.proposal_settings()
+        if settings is None:
+            return ""
+        if settings.max_per_run > 0 and self._sent_this_run >= settings.max_per_run:
             return (
+                f"سقف پیشنهاد این اجرا ({settings.max_per_run}) پر شده است؛ "
+                "پیشنهاد بیشتری در این دور فرستاده نمی‌شود."
+            )
+        if settings.max_per_day > 0 and self._sent_today() >= settings.max_per_day:
+            return (
+                f"سقف پیشنهاد امروز ({settings.max_per_day}) پر شده است؛ "
+                "پیشنهاد بیشتری امروز فرستاده نمی‌شود."
+            )
+        return ""
+
+    def note_proposal_sent(self) -> None:
+        """Count a confirmed submission against the run and day limits."""
+        self._sent_this_run += 1
+        try:
+            from ..settings_store import get_store
+
+            store = get_store()
+            store.set(self._sent_key(), self._sent_today() + 1)
+        except Exception:  # noqa: BLE001 - counting must never fail a real send
+            pass
+
+    async def own_bid_project_ids(self) -> set[str]:
+        """Ids this account already bid on, from the site's own bids endpoint."""
+        cfg = self.api_settings()
+        path = str(cfg.get("my_bids_path") or "").strip()
+        if not path or not self.bearer_token():
+            return set()
+        now = time.monotonic()
+        if self._own_bids_at and now - self._own_bids_at < _OWN_BIDS_CACHE_SECONDS:
+            return set(self._own_bids_cache)
+        payload = await self.api_get_json(path)
+        ids = self.site_profile.own_bid_ids(payload) if payload is not None else set()
+        self._own_bids_cache = set(ids)
+        if payload is not None:
+            self._own_bids_at = now
+        log.info(
+            "[MARKET][OWN-BIDS] source=%s bids=%s outcome=%s",
+            self.name,
+            len(ids),
+            "ok" if payload is not None else "unavailable",
+        )
+        return ids
+
+    async def _drop_own_bids(self, projects: list[Project]) -> list[Project]:
+        """Never bid twice on the same project: drop ids found in ``my bids``."""
+        list_cfg = self.settings.get("list") or {}
+        if list_cfg.get("skip_own_bids", True) is False:
+            return projects
+        own = await self.own_bid_project_ids()
+        if not own:
+            return projects
+        kept: list[Project] = []
+        skipped = 0
+        for project in projects:
+            if str(project.external_id) in own:
+                skipped += 1
+                log.info(
+                    "[MARKET][SKIP-OWN-BID] source=%s id=%s reason=already_bid",
+                    self.name,
+                    project.external_id,
+                )
+                continue
+            kept.append(project)
+        if skipped:
+            log.info(
+                "[MARKET][SKIP-OWN-BID] source=%s skipped=%s remaining=%s",
+                self.name,
+                skipped,
+                len(kept),
+            )
+        return kept
+
+    def _stamp_site_skill_filter(self, projects: list[Project], user_id: int) -> list[Project]:
+        """Mark a site-filtered list and log why each project is kept.
+
+        Every card here came from the site's own filter for this profile. The
+        local skill check is still computed, but only as a soft flag in the log:
+        it must never drop a project the site already picked.
+        """
+        from ..filters import ProjectFilter
+
+        local = ProjectFilter(
+            self.config.filters,
+            profile_skills=list(getattr(self.config.profile, "stack", []) or []),
+            profile_role=str(getattr(self.config.profile, "role", "") or ""),
+        )
+        for project in projects:
+            raw = dict(project.raw or {})
+            raw["list_skill_filter"] = "site"
+            raw["list_skill_filter_user_id"] = user_id
+            project.raw = raw
+            matched, profile_skill, project_skill = local.match_skill(project)
+            log.info(
+                "[MARKET][SKILL-FILTER] source=%s id=%s decision=keep mode=site "
+                "local_match=%s profile_skill=%r project_skill=%r",
+                self.name,
+                project.external_id,
+                "yes" if matched else "no",
+                profile_skill,
+                project_skill,
+            )
+        return projects
+
+    async def _search_target(self) -> SearchTarget:
+        """The list URL for this run and where its account id came from.
+
+        Order of preference:
+
+        1. ``list.search_url`` with an id in it — used exactly as written, and
+           no session is needed at all (the id in the URL is the filter).
+        2. ``list.search_url`` without an id — the session id is appended.
+        3. No ``search_url`` — the session id is filled into
+           ``list.search_url_template`` (``{user_id}``).
+        4. Nothing works — a clear Persian error, never an empty run.
+
+        A source with neither a ``search_url`` nor a template (every site but
+        Ponisha today) simply reads ``list.path`` as before and never looks at
+        the session.
+        """
+        list_cfg = dict(self.settings.get("list") or {})
+        param = str(list_cfg.get("user_id_param") or "")
+        configured = list_cfg.get("search_url")
+        if isinstance(configured, str) and configured.strip():
+            target, url = list_request_target({"search_url": configured}, self.base_url)
+            user_id = search_url_user_id(url, param)
+            if user_id is not None:
+                return SearchTarget(target, url, user_id, "config")
+            session_id = await self._session_user_id()
+            if session_id is None:
+                raise ListSourceConfigError(_NO_USER_ID_IN_CONFIGURED_URL.format(param=param))
+            built = with_user_id_param(url, session_id, param)
+            return SearchTarget(built, built, session_id, "session")
+        template = str(list_cfg.get("search_url_template") or "").strip()
+        if not template:
+            # Plain listing (no profile-filtered search page configured).
+            target, url = list_request_target(list_cfg, self.base_url)
+            return SearchTarget(target, url, None, "-")
+        session_id = await self._session_user_id()
+        if session_id is None:
+            raise ListSourceConfigError(_NO_USER_ID)
+        built = (
+            template.replace("{user_id}", str(session_id))
+            if "{user_id}" in template
+            else with_user_id_param(template, session_id, param)
+        )
+        target, url = list_request_target({"search_url": built}, self.base_url)
+        return SearchTarget(target, url, session_id, "session")
+
+    # -------------------------------------------------------------- health
+    async def check_listing(self) -> ListingCheck:
+        """Read the list URL `fetch_projects()` reads and report what happened.
+
+        This answers "can I read the project list?" and never looks at the
+        dashboard. The result carries the URL, HTTP status, project count and
+        where the account id came from, so a failed check can be diagnosed from
+        the log alone.
+        """
+        list_cfg = dict(self.settings.get("list") or {})
+        try:
+            search = await self._search_target()
+        except ListSourceConfigError as exc:
+            return ListingCheck(False, str(exc), reason_code="listing_no_user_id")
+        except Exception as exc:  # noqa: BLE001 - a broken URL must be reported, not raised
+            return ListingCheck(
+                False,
+                f"نشانی لیست پروژه‌ها ساخته نشد: {exc}",
+                reason_code="listing_url_error",
+            )
+        self._last_get_status = 0
+        self._last_get_final_url = ""
+        try:
+            html = await self.get_html(search.target)
+        except Exception as exc:  # noqa: BLE001 - health must return a verdict
+            status = int(getattr(self, "_last_get_status", 0) or 0)
+            return ListingCheck(
+                False,
+                f"دسترسی به لیست پروژه‌ها ناموفق بود: {exc}",
+                url=search.url,
+                status=status,
+                user_id=search.user_id,
+                user_id_source=search.user_id_source,
+                reason_code="listing_login_redirect" if status in (401, 403) else "listing_unreachable",
+            )
+        status = int(getattr(self, "_last_get_status", 0) or 0)
+        final_path = urlsplit(str(getattr(self, "_last_get_final_url", "") or "")).path.casefold()
+        if status in (401, 403) or re.search(r"/(?:login|signin|sign-in)(?:/|$)", final_path):
+            return ListingCheck(
+                False,
+                "نشانی لیست پروژه‌ها به صفحه‌ی ورود رفت؛ نشست همین سایت را از /market دوباره وصل کن.",
+                url=search.url,
+                status=status,
+                user_id=search.user_id,
+                user_id_source=search.user_id_source,
+                reason_code="listing_login_redirect",
+            )
+        projects = parser.parse_list_page(html, list_cfg, self.name, self.base_url)
+        projects = self.site_profile.apply_list_rows(html, projects, self.name, self.base_url)
+        if not projects:
+            return ListingCheck(
                 False,
                 "صفحه لیست باز شد اما هیچ پروژه‌ای تشخیص داده نشد "
                 "(سلکتورها را با «bidpilot inspect» بررسی کنید).",
+                url=search.url,
+                status=status,
+                user_id=search.user_id,
+                user_id_source=search.user_id_source,
+                reason_code="listing_empty",
             )
-        return True, f"{len(projects)} پروژه در صفحه اول پیدا شد."
+        return ListingCheck(
+            True,
+            f"{len(projects)} پروژه در صفحه اول پیدا شد.",
+            len(projects),
+            url=search.url,
+            status=status,
+            user_id=search.user_id,
+            user_id_source=search.user_id_source,
+            reason_code="listing_ok",
+        )
+
+    async def healthcheck(self) -> tuple[bool, str]:
+        """The list URL decides this; the account page is never consulted."""
+        check = await self.check_listing()
+        return check.ok, check.detail
 
     # -------------------------------------------------------- AI discovery
     def discovery_settings(self) -> dict[str, Any]:
@@ -892,12 +1468,20 @@ class HtmlMarketSource(Source):
 
     # ------------------------------------------------------------- fetching
     async def fetch_projects(self) -> list[Project]:
+        # A broken list URL must be reported as a configuration error, not as
+        # "no projects today" (and not as a reason to spend AI tokens).
+        list_cfg = dict(self.settings.get("list") or {})
+        configured = list_cfg.get("search_url")
+        if isinstance(configured, str) and configured.strip():
+            list_request_target({"search_url": configured}, self.base_url)
         if str(
             self.discovery_settings().get("mode") or ""
         ).strip().lower() == "selectors_first" and not getattr(self, "_selectors_pass", False):
             self._selectors_pass = True
             try:
                 found = await self.fetch_projects()
+            except ListSourceConfigError:
+                raise  # a missing/broken list URL needs the user, not the model
             except Exception as exc:  # noqa: BLE001 - fall back to AI below
                 log.info("[FETCH][SELECTORS-FIRST] source=%s failed: %s", self.name, exc)
                 found = []
@@ -964,12 +1548,17 @@ class HtmlMarketSource(Source):
 
         list_cfg = dict(self.settings.get("list") or {})
         list_cfg["_diagnostics"] = bool(cfg.get("log_extraction_details"))
-        path = list_cfg.get("path", "/")
+        search = await self._search_target()
+        path, list_url = search.target, search.url
+        # The site already filtered this list by the profile's skills (the
+        # configured user_id_param is in the URL). Its pick is authoritative.
+        site_skill_filter = bool(search.user_id)
         page_param = list_cfg.get("page_param", "page")
         max_pages = int(list_cfg.get("max_pages", 1))
 
         projects: list[Project] = []
         seen: set[str] = set()
+        pages_read = 0
         log.debug(
             "[SELECTORS][START] source=%s base_url=%s list_path=%s max_pages=%s "
             "card_selectors=%r detail_mode=%s detail_path=%s",
@@ -981,16 +1570,34 @@ class HtmlMarketSource(Source):
             self.detail_mode(),
             (self.settings.get("detail") or {}).get("path", "{external_id}"),
         )
+        # One line per cycle, always at INFO: which list is read (the general
+        # listing or a search page the site already filtered for this profile).
+        log.info(
+            "[MARKET][SEARCH] source=%s url=%s page_param=%s max_pages=%s "
+            "user_id=%s user_id_source=%s",
+            self.name,
+            list_url,
+            page_param,
+            max_pages,
+            search.user_id,
+            search.user_id_source,
+        )
+        log.info(
+            "[MARKET][SKILL-FILTER] source=%s url=%s user_id=%s mode=%s",
+            self.name,
+            list_url,
+            search.user_id or "-",
+            "site" if site_skill_filter else "local",
+        )
         for page in range(1, max_pages + 1):
-            params = {page_param: page} if page > 1 else None
+            page_target = path if page == 1 else with_page_param(path, page_param, page)
             try:
                 log.debug(
-                    "[SELECTORS][GET-LIST] source=%s requested=%s params=%r",
+                    "[SELECTORS][GET-LIST] source=%s requested=%s",
                     self.name,
-                    urljoin(self.base_url + "/", str(path).lstrip("/")),
-                    params,
+                    urljoin(self.base_url + "/", str(page_target).lstrip("/")),
                 )
-                html = await self.get_html(path, params=params)
+                html = await self.get_html(page_target)
             except Exception as exc:
                 if page == 1:
                     detail = str(exc).strip() or type(exc).__name__
@@ -1003,7 +1610,11 @@ class HtmlMarketSource(Source):
                 path,
                 len(html or ""),
             )
+            pages_read = page
             page_projects = parser.parse_list_page(html, list_cfg, self.name, self.base_url)
+            page_projects = self.site_profile.apply_list_rows(
+                html, page_projects, self.name, self.base_url
+            )
             log.debug(
                 "[SELECTORS][LIST-PARSED] source=%s page=%s projects=%s",
                 self.name,
@@ -1017,15 +1628,44 @@ class HtmlMarketSource(Source):
             if len(page_projects) < int(list_cfg.get("min_items_per_page", 1)):
                 break
 
+        if site_skill_filter:
+            projects = self._stamp_site_skill_filter(projects, int(search.user_id or 0))
+
         # "eager" keeps the historical behaviour (detail page for every card).
         # "on_demand" (preferred) defers detail pages to the pipeline, which
         # only enriches projects that already passed the filters — in the
         # production log that turned 25 detail requests per poll into ~2 and
         # stopped the marketplace from disconnecting us.
+        # Skip what this account already bid on, then what the proposal rules
+        # refuse before any request: a project with too many bids or a budget
+        # under the floor must not cost a detail page or a proposal.
+        projects = await self._drop_own_bids(projects)
+        plan_settings = self.proposal_settings()
+        if plan_settings is not None:
+            kept: list[Project] = []
+            for project in projects:
+                reason = proposal_should_skip(plan_settings, project)
+                if reason:
+                    log.info(
+                        "[MARKET][SKIP-PROPOSAL-RULE] source=%s id=%s reason=%r",
+                        self.name,
+                        project.external_id,
+                        reason,
+                    )
+                    continue
+                kept.append(project)
+            projects = kept
         if self.detail_mode() == "eager" and projects:
             projects = await self._attach_details(projects, int(list_cfg.get("detail_concurrency", 3)))
 
         projects.sort(key=lambda p: (p.published_at is not None, p.published_at), reverse=True)
+        log.info(
+            "[MARKET][SEARCH-RESULT] source=%s url=%s pages=%s projects=%s",
+            self.name,
+            list_url,
+            pages_read,
+            len(projects),
+        )
         # Single concise summary for the cycle; per-card details stay at DEBUG
         log.info("📥 %s: %s پروژه دریافت شد", self.name, len(projects))
         for project in projects:
@@ -1041,7 +1681,7 @@ class HtmlMarketSource(Source):
                 project.skills,
                 len(project.description or ""),
             )
-        return projects
+        return self._stamp_rules(projects)
 
     requires_bid_status_check = True
 
@@ -1198,7 +1838,12 @@ class HtmlMarketSource(Source):
         if (self._detail_settings() or {}).get("render_on_missing_budget"):
             from .rendered_fetch import html_has_amount, render_public_html
 
-            if not html_has_amount(html):
+            # The site's embedded data may already hold the amount, so a headless
+            # render is only needed when neither source has it.
+            has_embedded_budget = (
+                self.site_profile.embedded_budget(html, project.external_id) is not None
+            )
+            if not html_has_amount(html) and not has_embedded_budget:
                 rendered = await render_public_html(urljoin(self.base_url + "/", path.lstrip("/")))
                 if rendered and html_has_amount(rendered):
                     log.info(
@@ -1227,7 +1872,15 @@ class HtmlMarketSource(Source):
         if html is None:
             return project
         try:
-            enriched = parser.enrich_from_detail(html, project, detail_cfg)
+            enriched = parser.enrich_from_detail(
+                html,
+                project,
+                detail_cfg,
+                embedded_budget=self.site_profile.embedded_budget,
+                title_cleaner=self.site_profile.clean_title,
+                description_cleaner=self.site_profile.clean_description,
+                proposal_state=self.site_profile.proposal_state,
+            )
         except Exception:
             log.exception(
                 "[SELECTORS][DETAIL-PARSE-FAILED] source=%s id=%s path=%s",
@@ -1271,13 +1924,13 @@ class HtmlMarketSource(Source):
                     "employer_deadline": "",
                     "raw": raw,
                 }
-                # A budget parsed from this exact project's listing card is
-                # independently scoped evidence; failed detail extraction must
-                # not erase it along with untrusted page-wide AI fields.
-                if (enriched.raw or {}).get("budget_origin") != "listing_card":
+                # A budget from this project's listing card or from its embedded
+                # Embedded page data is independently scoped evidence; failed detail
+                # extraction must not erase it with the untrusted page fields.
+                if not parser.budget_survives_missing_scope(enriched.raw):
                     update["budget"] = None
                 return enriched.model_copy(update=update)
-        return enriched
+        return self._stamp_rules([enriched])[0]
 
     async def _attach_details(self, projects: list[Project], concurrency: int) -> list[Project]:
         """Eager mode: detail page for every card (legacy; prefer on_demand)."""
@@ -1318,7 +1971,7 @@ class HtmlMarketSource(Source):
         bid_cfg: dict[str, Any],
         project: Project,
     ) -> tuple[Any, dict[str, Any], str] | None:
-        """GET the «ارسال پیشنهاد» target once and look for the real form there."""
+        """GET the proposal call-to-action target once and look for the real form there."""
         cta_url = parser.find_proposal_cta_url(html, page_url)
         if not cta_url or urlsplit(cta_url).path == urlsplit(page_url).path:
             return None
@@ -1428,8 +2081,57 @@ class HtmlMarketSource(Source):
         gate_ok, gate_message = self._verified_login_gate()
         if not gate_ok:
             return self.fail(gate_message)
+        # Every value is decided and checked in plain code before a browser
+        # opens: an amount outside the project range, a bad delivery time or a
+        # proposal text with contact details is refused here, not on the site.
+        plan = self.proposal_plan(
+            project, amount, delivery_days, getattr(proposal, "text", "") if proposal is not None else ""
+        )
+        if plan is not None:
+            quota_reason = self._proposal_quota_refusal()
+            if quota_reason:
+                log.info(
+                    "[BID][QUOTA] source=%s id=%s reason=%r",
+                    self.name,
+                    project.external_id,
+                    quota_reason,
+                )
+                return SubmissionResult(
+                    status=SubmissionStatus.SKIPPED,
+                    message=quota_reason,
+                    payload_debug={"quota_refused": True},
+                )
+            if plan.errors:
+                message = "پیشنهاد فرستاده نشد: " + " ".join(dict.fromkeys(plan.errors))
+                log.warning(
+                    "[BID][PLAN-REFUSED] source=%s id=%s errors=%s",
+                    self.name,
+                    project.external_id,
+                    len(plan.errors),
+                )
+                return SubmissionResult(
+                    status=SubmissionStatus.SKIPPED,
+                    message=message,
+                    payload_debug={"plan_refused": True, "errors": plan.errors[:6]},
+                )
+            amount, delivery_days = plan.amount, plan.days
+            proposal = proposal.model_copy(update={"text": plan.description})
+            log.info(
+                "[BID][PLAN] source=%s id=%s amount=%s days=%s text_chars=%s "
+                "featured=%s milestones=%s",
+                self.name,
+                project.external_id,
+                plan.amount,
+                plan.days,
+                len(plan.description),
+                plan.featured,
+                plan.milestones,
+            )
         if self._playbook_mode() == "off":
-            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            builtin = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
+            if getattr(builtin, "status", None) is SubmissionStatus.SUBMITTED:
+                self.note_proposal_sent()
+            return builtin
         from ..sitepath import get_manager
 
         detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
@@ -1469,12 +2171,53 @@ class HtmlMarketSource(Source):
             learn_kwargs=common,
         )
         if outcome.status is SubmissionStatus.SUBMITTED:
+            self.note_proposal_sent()
             try:
                 if self._route_store().mark_verified(self.name, owner_id=self._playbook_owner_id):
                     log.info("[ROUTE] source=%s verified by a confirmed proposal", self.name)
             except Exception:  # noqa: BLE001
                 log.warning("[ROUTE] source=%s could not mark the route verified", self.name, exc_info=True)
         return outcome
+
+    async def _auth_state(
+        self, client: Any, page: Any, page_path: str, project: Project
+    ) -> dict[str, Any]:
+        """Signed-in evidence for the project page; one reload before giving up.
+
+        The saved cookies are already on this client, so a reload proves whether
+        the guest view is a stale redirect or the real state of the session.
+        """
+        auth_cfg = self.settings.get("auth") or {}
+        state = self.site_profile.session_state(page.text, auth_cfg)
+        log.info(
+            "[BID][AUTH] source=%s id=%s state=%s evidence=%r where=load",
+            self.name,
+            project.external_id,
+            state.get("state"),
+            state.get("evidence"),
+        )
+        if state.get("state") != "logged_out":
+            return state
+        try:
+            page = await client.get(page_path)
+            self._apply_js_cookies(client, page.text, str(page.url))
+        except httpx.HTTPError as exc:
+            log.warning(
+                "[BID][AUTH] source=%s id=%s reload_failed=%s",
+                self.name,
+                project.external_id,
+                type(exc).__name__,
+            )
+            return state
+        reloaded = self.site_profile.session_state(page.text, auth_cfg)
+        log.info(
+            "[BID][AUTH] source=%s id=%s state=%s evidence=%r where=reload",
+            self.name,
+            project.external_id,
+            reloaded.get("state"),
+            reloaded.get("evidence"),
+        )
+        return reloaded
 
     async def _submit_bid_builtin(
         self,
@@ -1492,6 +2235,9 @@ class HtmlMarketSource(Source):
             )
 
         bid_cfg = self.settings.get("bid") or {}
+        plan = self.proposal_plan(
+            project, amount, delivery_days, getattr(proposal, "text", "") if proposal is not None else ""
+        )
         detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
         page_path = detail_path.format(external_id=project.external_id, url=project.url)
 
@@ -1526,12 +2272,63 @@ class HtmlMarketSource(Source):
         # assignments is faithful browser behaviour, no JS engine needed.
         self._apply_js_cookies(client, page.text, str(page.url))
 
+        # An awarded/closed project takes no new proposal. Stop here with the
+        # site's own reason: a proposal for it would cost a full LLM call and a
+        # browser attempt and could never be sent.
+        availability = self.site_profile.proposal_state(
+            page.text, {**(self.settings.get("detail") or {}), **bid_cfg}
+        )
+        if availability.get("available") is False:
+            log.info(
+                "[BID][PROJECT-CLOSED] source=%s id=%s state=%s evidence=%r",
+                self.name,
+                project.external_id,
+                availability.get("state"),
+                availability.get("evidence"),
+            )
+            return SubmissionResult(
+                status=SubmissionStatus.SKIPPED,
+                message=availability.get("reason") or "این پروژه پیشنهاد تازه نمی‌پذیرد.",
+                payload_debug={
+                    "project_closed": True,
+                    "state": availability.get("state"),
+                },
+            )
+
+        # A page can show the proposal trigger and still be the guest view: the
+        # trigger exists logged out, the form never does. Ask the site for
+        # signed-in evidence before hunting for a form that cannot be there.
+        auth = await self._auth_state(client, page, page_path, project)
+        if auth.get("state") == "logged_out":
+            log.warning(
+                "[BID][AUTH-FAILED] source=%s id=%s reason=not_logged_in evidence=%r",
+                self.name,
+                project.external_id,
+                auth.get("evidence"),
+            )
+            return SubmissionResult(
+                status=SubmissionStatus.FAILED,
+                message=(
+                    "صفحه پروژه در حالت مهمان (بدون نشست) باز شد؛ فرم پیشنهاد فقط برای "
+                    "کاربر واردشده باز می‌شود. یک‌بار در «/market» نشست این سایت را تازه کن "
+                    "و با /test بررسی کن."
+                ),
+                payload_debug={
+                    "reason_code": "not_logged_in",
+                    "auth_state": "logged_out",
+                    "auth_evidence": auth.get("evidence"),
+                    "path_problem": False,
+                },
+            )
+
         # Functional evidence beats textual banners: many pages render a
         # "JavaScript را فعال کنید" notice server-side and hide it with JS.
         # If the real bid form is right there, the page is usable — only a
         # missing form + JS notice means the flow truly needs a browser.
         form_page_url = str(page.url)
-        form, payload = parser.find_bid_form(page.text, bid_cfg)
+        form, payload = parser.find_bid_form(
+            page.text, bid_cfg, title_cleaner=self.site_profile.clean_title
+        )
         if form is None:
             # The form often lives behind the «ارسال پیشنهاد» button (its own
             # page or an AJAX modal). Follow that URL once before diagnosing.
@@ -1568,6 +2365,43 @@ class HtmlMarketSource(Source):
                     message=message,
                     http_status=page.status_code,
                     javascript_required=True,
+                )
+            # Next.js/React pages render the form only after the «ارسال پیشنهاد»
+            # control opens a modal, so a static <form> search can never work.
+            # Run the real click-and-fill flow in a browser instead.
+            # A site whose proposal rules live in a ``proposal:`` block opens the
+            # form only through the «ارسال پیشنهاد» click, even when an old saved
+            # settings copy lost the ``modal_submit`` flag. Other sites keep the
+            # old behaviour unless they opt in explicitly.
+            needs_modal = bid_cfg.get("modal_submit") is not False and (
+                bool(bid_cfg.get("modal_submit")) or bool(self.site_profile.modal_submit)
+            )
+            if needs_modal:
+                log.info(
+                    "[BID][MODAL-FLOW] source=%s id=%s reason=no_static_form trigger=%r",
+                    self.name,
+                    project.external_id,
+                    _trigger_label(self.site_profile, page.text),
+                )
+                return await submit_proposal_modal(
+                    source_name=self.name,
+                    page_url=form_page_url,
+                    base_url=self.base_url,
+                    cookies=client.cookies,
+                    project_id=str(project.external_id),
+                    amount=amount,
+                    days=delivery_days,
+                    description=proposal.text,
+                    user_agent=self.config.runtime.user_agent,
+                    bid_cfg={**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
+                    auth_cfg=self.settings.get("auth") or {},
+                    dry_run=bool(bid_cfg.get("dry_run")),
+                    featured=bool(plan.featured) if plan is not None else False,
+                    milestones=bool(plan.milestones) if plan is not None else False,
+                    form_spec=self.site_profile.form_dict(),
+                    proposal_state=self.site_profile.proposal_state,
+                    session_state=self.site_profile.session_state,
+                    title_cleaner=self.site_profile.clean_title,
                 )
             return self.fail(
                 "صفحهٔ پروژه دریافت شد، اما فرم HTML ارسال پیشنهاد شناسایی نشد؛ "

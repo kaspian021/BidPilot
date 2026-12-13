@@ -325,7 +325,9 @@ def bot(
             )
             raise typer.Exit(code=1) from exc
         except (KeyboardInterrupt, asyncio.CancelledError):
-            pass
+            from . import obs
+
+            obs.set_stop_reason("keyboard_interrupt")
         finally:
             if automation.running:
                 await automation.stop()

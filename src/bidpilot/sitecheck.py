@@ -9,8 +9,10 @@ before offering the start button.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .config import AppConfig, Secrets, load_config, secrets_from_store
 from .credentials import mark_credentials_verified, site_credentials
@@ -33,10 +35,21 @@ class SiteCheck:
     session_ok: bool = False
     #: machine-readable cause of a failure, also written to the log (never a secret)
     reason_code: str = ""
+    #: the project list actually read for this check (never the dashboard)
+    list_url: str = ""
+    list_status: int = 0
+    list_user_id: int | None = None
+    list_user_id_source: str = ""
+    #: why the list check passed or failed (machine-readable, secret-free)
+    list_reason_code: str = ""
 
     @property
     def title(self) -> str:
-        if self.ok:
+        if self.ok and not self.session_ok and self.list_url:
+            # The list is readable but the account page stayed a shell: never
+            # claim a confirmed login that was not seen.
+            head = "✅ لیست پروژه‌ها خوانده شد"
+        elif self.ok:
             head = "✅ وارد حساب شما شدیم"
         elif self.session_ok:
             head = "⚠️ ورود تأیید شد، اما لیست پروژه‌ها خوانده نشد"
@@ -157,19 +170,38 @@ async def check_site(
         verify_report = dict(getattr(source, "last_verify_report", {}) or {})
         reason_code = str(verify_report.get("reason_code") or ("session_ok" if ok else "session_rejected"))
         projects = 0
-        if ok and fetch_projects:
-            try:
-                health_ok, health_detail = await source.healthcheck()
-                if health_ok:
-                    # only the count line below is shown — appending the raw
-                    # healthcheck text used to print the same sentence twice
-                    projects = _project_count_from_detail(health_detail)
+        listing_url = ""
+        listing_status = 0
+        listing_user_id: int | None = None
+        listing_user_id_source = ""
+        listing_reason = ""
+        if fetch_projects:
+            # Readability is decided only by the source's own list URL. The
+            # account page (`/dashboard`) answers the login question alone: on
+            # a client-rendered site it is an empty shell with no project cards.
+            listing = await _listing_report(source)
+            if listing is not None:
+                listing_url = str(getattr(listing, "url", "") or "")
+                listing_status = int(getattr(listing, "status", 0) or 0)
+                listing_user_id = getattr(listing, "user_id", None)
+                listing_user_id_source = str(getattr(listing, "user_id_source", "") or "")
+                listing_reason = str(getattr(listing, "reason_code", "") or "")
+                if listing.ok:
+                    projects = int(getattr(listing, "projects", 0) or 0)
+                    if not session_ok:
+                        # A readable project list is enough to run; the empty
+                        # account shell is not a reason to send the user back.
+                        ok = True
+                        detail = (
+                            f"{detail}\n✅ صفحه‌ی لیست پروژه‌ها خوانده شد "
+                            "(صفحه‌ی حساب پوسته‌ی خالی بود، ولی لیست سالم است)."
+                        )
                 else:
-                    ok, detail = False, f"{detail}\n⚠️ {health_detail}"
-                    reason_code = "session_ok_listing_unreadable"
-            except Exception as exc:  # network hiccup on the listing page
-                ok, detail = False, f"{detail}\n⚠️ لیست پروژه‌ها خوانده نشد: {exc}"
-                reason_code = f"session_ok_listing_error_{type(exc).__name__}"
+                    ok = False
+                    detail = f"{detail}\n⚠️ {listing.detail}"
+                    reason_code = (
+                        "session_ok_listing_unreadable" if session_ok else (listing_reason or reason_code)
+                    )
         result = SiteCheck(
             name,
             label,
@@ -179,6 +211,11 @@ async def check_site(
             projects=projects,
             session_ok=session_ok,
             reason_code="" if ok else reason_code,
+            list_url=listing_url,
+            list_status=listing_status,
+            list_user_id=listing_user_id,
+            list_user_id_source=listing_user_id_source,
+            list_reason_code=listing_reason,
         )
         _check_event(
             "site_check_completed",
@@ -189,8 +226,13 @@ async def check_site(
             reason_code=reason_code,
             method=creds.method,
             projects=projects,
+            list_url=_public_list_url(listing_url),
+            list_status=listing_status,
+            list_reason_code=listing_reason,
+            user_id=listing_user_id,
+            user_id_source=listing_user_id_source,
         )
-        if result.ok and name != "mock" and creds.method != "none":
+        if result.ok and session_ok and name != "mock" and creds.method != "none":
             # a proven login is remembered (credential stays encrypted at
             # rest): starting the bot again never asks for it a second time
             try:
@@ -213,6 +255,64 @@ def _check_event(event: str, level: int, site: str, **fields: Any) -> None:
         obs.event(event, level, site=site, **fields)
     except Exception:  # noqa: BLE001 - diagnostics must never change the result
         pass
+
+
+async def _listing_report(source: Any) -> Any:
+    """The source's own listing verdict, with a healthcheck fallback for old sources."""
+    checker = getattr(source, "check_listing", None)
+    if callable(checker):
+        try:
+            return await checker()
+        except Exception as exc:  # noqa: BLE001 - a crash is a failed check, not a traceback
+            return _SimpleListing(False, f"لیست پروژه‌ها خوانده نشد: {exc}", reason="listing_error")
+    try:
+        ok, detail = await source.healthcheck()
+    except Exception as exc:  # noqa: BLE001
+        return _SimpleListing(False, f"لیست پروژه‌ها خوانده نشد: {exc}", reason="listing_error")
+    return _SimpleListing(
+        bool(ok),
+        detail,
+        projects=_project_count_from_detail(detail),
+        reason="listing_ok" if ok else "listing_unreadable",
+    )
+
+
+class _SimpleListing:
+    """Minimal listing result for sources that only expose ``healthcheck``,"""
+
+    def __init__(
+        self,
+        ok: bool,
+        detail: str,
+        *,
+        projects: int = 0,
+        reason: str = "",
+    ) -> None:
+        self.ok = ok
+        self.detail = detail
+        self.projects = projects
+        self.url = ""
+        self.status = 0
+        self.user_id = None
+        self.user_id_source = ""
+        self.reason_code = reason
+
+
+_SECRET_PARAM = re.compile(r"(token|key|auth|session|secret|password|signature|cookie)", re.IGNORECASE)
+
+
+def _public_list_url(url: str) -> str:
+    """The list URL for logs: keeps the profile id, drops secret-like parameters."""
+    try:
+        parsed = urlsplit(str(url or ""))
+    except ValueError:
+        return ""
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if not _SECRET_PARAM.search(key)
+    ]
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), ""))
 
 
 def _project_count_from_detail(detail: str) -> int:

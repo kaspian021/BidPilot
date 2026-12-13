@@ -267,7 +267,7 @@ class TruncatingClient(LLMClient):
         return LLMResponse(text=VALID_BID, finish_reason="stop")
 
 
-async def test_a_truncated_answer_is_retried_with_more_room():
+async def test_a_truncated_answer_is_retried_once_with_the_same_budget():
     client = TruncatingClient()
     generator = ProposalGenerator(make_config(), llm=client)
 
@@ -275,7 +275,8 @@ async def test_a_truncated_answer_is_retried_with_more_room():
 
     assert proposal.generated_by.startswith("llm")
     assert len(client.budgets) == 2
-    assert client.budgets[0] is not None and client.budgets[1] > client.budgets[0]
+    # The retry uses a firmer prompt, not a bigger token ceiling.
+    assert client.budgets[0] == client.budgets[1]
 
 
 def test_project_instructions_are_untrusted_and_prompt_length_uses_config():

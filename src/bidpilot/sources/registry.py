@@ -59,8 +59,6 @@ def _load_builtin() -> None:
     import pkgutil
     from pathlib import Path
 
-    from . import karlancer, mock, parscoders, ponisha  # noqa: F401
-
     for module in pkgutil.iter_modules([str(Path(__file__).parent)]):
         if module.ispkg and not module.name.startswith("_"):
             try:

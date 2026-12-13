@@ -65,6 +65,42 @@ class PlaybookStore:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
+    # ------------------------------------------------------- bad selectors
+    #: Selectors that failed a live learning round for this site (they left the
+    #: project page, or matched several elements). Keeping them stops the next
+    #: run from repeating the same costly mistake.
+    def bad_selectors(self, site: str) -> list[str]:
+        with _lock:
+            items = self._load(site).get("bad_selectors")
+            if not isinstance(items, list):
+                return []
+            return [
+                str(item.get("selector"))
+                for item in items
+                if isinstance(item, dict) and str(item.get("selector") or "").strip()
+            ][-20:]
+
+    def add_bad_selector(self, site: str, selector: str, reason: str = "") -> None:
+        value = str(selector or "").strip()
+        if not value:
+            return
+        with _lock:
+            data = self._load(site)
+            items = data.get("bad_selectors")
+            if not isinstance(items, list):
+                items = []
+            if any(isinstance(item, dict) and item.get("selector") == value for item in items):
+                return
+            items.append(
+                {
+                    "selector": value[:200],
+                    "reason": str(reason)[:160],
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+            )
+            data["bad_selectors"] = items[-20:]
+            self._save(site, data)
+
     def metadata(self, site: str) -> dict[str, Any]:
         """Return site-level operational metadata (never credentials or user state)."""
         with _lock:

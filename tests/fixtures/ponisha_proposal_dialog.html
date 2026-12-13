@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <title>تبدیل سایت موجود به اپلیکیشن | پونیشا</title>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <a href="/dashboard">داشبورد</a>
+        <a href="/profile">پروفایل من</a>
+        <button type="button">خروج از حساب</button>
+      </nav>
+    </header>
+    <div id="__next">
+      <main aria-label="جزئیات پروژه">
+        <h1>تبدیل سایت موجود به اپلیکیشن</h1>
+        <div>زمان باقی‌مانده برای ارسال پیشنهاد: ۶ روز</div>
+        <aside>
+          <button type="button" aria-label="ارسال پیشنهاد">ارسال پیشنهاد</button>
+        </aside>
+      </main>
+      <div role="dialog" aria-label="ارسال پیشنهاد">
+        <h2>ارسال پیشنهاد</h2>
+        <form id="proposal-form">
+          <label>مبلغ پیشنهادی<input name="amount" /></label>
+          <label>مدت تحویل<input name="days" /></label>
+          <label>توضیحات<textarea name="description"></textarea></label>
+          <input name="payments[0][amount]" type="hidden" />
+          <label><input type="checkbox" name="featured" aria-label="پیشنهاد ویژه" /> پیشنهاد ویژه</label>
+          <button type="button">ثبت پیشنهاد</button>
+          <button type="button">لغو</button>
+        </form>
+      </div>
+    </div>
+  </body>
+</html>

@@ -76,6 +76,8 @@ class EmptyCompletionError(LLMError):
         super().__init__(message, retryable=True)
         self.finish_reason = finish_reason
         self.truncated = truncated
+        #: the answer was lost to the output budget, not to a content problem
+        self.output_budget = truncated
 
 
 class RateLimitError(LLMError):
@@ -86,6 +88,11 @@ class RateLimitError(LLMError):
         self.retry_after = retry_after
 
 
+#: A reasoning model spends output tokens on hidden thinking. Escalate once the
+#: answer is cut off/empty, and give the retry a real ceiling (the old 900 ->
+#: 1800 -> 2400 ladder starved the visible answer on free models).
+_ESCALATE_BELOW = 6_000
+_MAX_ESCALATION = 8_000
 _QUOTA_COOLDOWN = 3600.0
 #: (base_url, model) -> monotonic time until which a daily quota is considered exhausted
 _QUOTA_BLOCKED: dict[tuple[str, str], float] = {}
@@ -405,12 +412,12 @@ class LLMClient:
                             truncated=finish == "length" or bool(thoughts),
                         )
                     raise EmptyCompletionError("پاسخ مدل خالی بود", finish_reason=finish)
-                if finish == "length" and not escalated and wants < 3_200:
+                if finish == "length" and not escalated and wants < _ESCALATE_BELOW:
                     # Non-empty but cut mid-answer (truncated JSON/prose): the same
                     # output-budget trap as the empty case — give it room once. Callers
                     # would otherwise receive a half-written payload they must discard.
                     escalated = True
-                    wants = min(wants * 2, 4_000)
+                    wants = min(max(wants * 2, wants + 1_500), _MAX_ESCALATION)
                     payload["max_tokens"] = wants
                     if "openrouter.ai" in self.base_url and "reasoning" in payload:
                         payload["reasoning"] = {"enabled": False}
@@ -434,13 +441,13 @@ class LLMClient:
                 if (
                     isinstance(exc, EmptyCompletionError)
                     and exc.truncated
-                    and wants < 3_200
+                    and wants < _ESCALATE_BELOW
                     and not escalated
                 ):
                     escalated = True
                     # a reasoning model ate the output budget: give it room and go
                     # again — this is not a network retry, so it has its own counter
-                    wants = min(wants * 2, 4_000)
+                    wants = min(max(wants * 2, wants + 1_500), _MAX_ESCALATION)
                     payload["max_tokens"] = wants
                     if "openrouter.ai" in self.base_url and "reasoning" in payload:
                         # second attempt: switch thinking off entirely (a model that insists on
@@ -478,7 +485,13 @@ class LLMClient:
         detail = (str(last_error).strip() if last_error else "") or (
             type(last_error).__name__ if last_error else "unknown"
         )
-        raise LLMError(f"LLM call failed: {detail}")
+        error = LLMError(f"LLM call failed: {detail}")
+        # Keep the cause visible: an answer lost to the output budget must be
+        # reported as such, never replaced silently by a template proposal.
+        error.output_budget = bool(  # type: ignore[attr-defined]
+            isinstance(last_error, EmptyCompletionError) and last_error.truncated
+        )
+        raise error
 
 
 __all__ = [

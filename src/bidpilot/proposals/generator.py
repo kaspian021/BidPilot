@@ -26,6 +26,25 @@ log = logging.getLogger(__name__)
 _TEMPLATE_DIR = Path(__file__).with_name("templates")
 _MARKDOWN_MARKERS = ("**", "##", "```", "<b>", "<br>")
 _SALAM = ("سلام", "وقت بخیر", "درود")
+#: Output budget for one proposal. Reasoning models (openrouter/free and other
+#: ``gpt-oss``/``qwen3``-style models) spend the budget on hidden thinking, so
+#: the old 900 -> 1800 ladder came back empty with ``finish_reason=length``.
+_MIN_OUTPUT_TOKENS = 2_400
+_MAX_OUTPUT_TOKENS = 6_000
+#: One refusal phrase shared by every provider, so a failed repair is not looped.
+_BANNED_ISSUE = "متن پیشنهاد اطلاعات تماس دارد"
+#: A short/truncated answer is retried once with this firm, short system prompt
+#: and the SAME output budget — a bigger ceiling only wastes a call.
+_FIRM_SYSTEM = """فقط متن پیشنهاد فارسی را بنویس؛ بدون مقدمه، بدون تیتر و بدون توضیح.
+- با «سلام و وقت بخیر» شروع کن و با امضای دقیق پروفایل تمام کن.
+- متن باید بین {min_chars} و {max_chars} نویسه باشد.
+- قیمت و زمان تحویل را دقیقاً همان‌طور که داده شده بنویس.
+- همه‌ی قواعد سخت سایت را رعایت کن.
+- نام برنامه‌نویس را دقیقاً همان‌طور که در پروفایل آمده بنویس."""
+_EMPTY_OUTPUT_MESSAGE = (
+    "مدل زبانی بعد از بالا بردن سقف خروجی هم پاسخ خالی داد (finish_reason=length). "
+    "پیشنهاد قالبی ساخته نشد؛ مدل یا کلید دیگری انتخاب کن یا مدل را عوض کن."
+)
 
 
 class ProposalError(RuntimeError):
@@ -188,6 +207,8 @@ class ProposalGenerator:
         self._llm_gate = asyncio.Semaphore(max(1, int(getattr(config.llm, "max_concurrency", 2) or 2)))
         #: why the last LLM attempt failed (empty when it worked or was not used)
         self.last_llm_error: str = ""
+        #: True when a provider ran out of output budget and answered empty
+        self.output_budget_exhausted: bool = False
         self._env = Environment(
             loader=FileSystemLoader(str(_TEMPLATE_DIR)),
             autoescape=select_autoescape(enabled_extensions=()),
@@ -202,6 +223,7 @@ class ProposalGenerator:
         each other's diagnostics."""
         clone = copy.copy(self)
         clone.last_llm_error = ""
+        clone.output_budget_exhausted = False
         return clone
 
     # ------------------------------------------------------------------ llm
@@ -252,6 +274,7 @@ class ProposalGenerator:
         hide_price: bool | None = None,
     ) -> Proposal:
         self.last_llm_error = ""
+        self.output_budget_exhausted = False
         # hide_price_in_text per-user flag — if not passed, read from app pricing
         if hide_price is None:
             try:
@@ -268,8 +291,15 @@ class ProposalGenerator:
                         project, amount, delivery_days, hide_price=hide_price
                     )
                 except LLMError as exc:
-                    log.warning("LLM generation failed (%s); falling back", exc)
                     self.last_llm_error = str(exc)
+                    if getattr(exc, "output_budget", False):
+                        # An empty answer caused by the output limit is not a
+                        # content problem: say so instead of quietly writing a
+                        # template proposal that looks like the model's work.
+                        log.error("LLM ran out of output budget: %s", exc)
+                        self.output_budget_exhausted = True
+                        raise ProposalError(_EMPTY_OUTPUT_MESSAGE) from exc
+                    log.warning("LLM generation failed (%s); falling back", exc)
                     if self.settings.on_generation_failure == "skip":
                         raise ProposalError(f"تولید پیشنهاد با LLM ناموفق بود: {exc}") from exc
         return self.generate_from_template(project, amount, delivery_days, hide_price=hide_price)
@@ -278,6 +308,7 @@ class ProposalGenerator:
         self, project: Project, amount: int, delivery_days: int | None, hide_price: bool = False
     ) -> Proposal:
         """Try the free providers in order; the first valid text wins."""
+        rules = self._project_rules(project)
         system, user = build_prompts(
             project,
             self.profile,
@@ -285,6 +316,7 @@ class ProposalGenerator:
             amount,
             delivery_days,
             hide_price=hide_price,
+            extra_rules=str(rules.get("prompt_rules") or ""),
         )
         failures: list[str] = []
         for provider, client in self._clients_ready():
@@ -293,17 +325,13 @@ class ProposalGenerator:
             except LLMError as exc:
                 log.warning("Provider %s failed: %s", provider.id, exc)
                 failures.append(f"{provider.id}: {exc}")
+                if getattr(exc, "output_budget", False):
+                    self.output_budget_exhausted = True
                 continue
 
-            text = sanitize_llm_text(response.text)
-            # The name is never the model's to write: force the introduction
-            # and signature to the exact stored name before judging the text.
-            text = enforce_identity(text, self.profile)
-            if looks_like_refusal(text):
-                # A refusal means the model refused the *project* itself
-                # (e.g. game cheats). Never repair it — a repaired refusal
-                # with a greeting on top is what nearly got submitted — and
-                # never template-fallback it: the project is skipped outright.
+            raw = sanitize_llm_text(response.text)
+            if looks_like_refusal(raw):
+                # A refusal must never cost a retry or become a template bid.
                 log.error(
                     "[PROPOSAL][REFUSAL] provider=%s project=%r skipped",
                     provider.id,
@@ -312,6 +340,28 @@ class ProposalGenerator:
                 raise ProposalError(
                     "مدل زبانی از همکاری روی این پروژه خودداری کرد (refusal)؛ پروژه رد می‌شود."
                 )
+            if getattr(response, "truncated", False) or len(raw.strip()) < self._min_useful_chars(rules):
+                # An answer cut by the output limit, or far too short, is
+                # unusable. Retry exactly once with a shorter, firmer prompt and
+                # the SAME token budget: a bigger ceiling only wastes a call.
+                log.info(
+                    "[PROPOSAL][RETRY] provider=%s reason=%s chars=%s truncated=%s retries=1",
+                    provider.id,
+                    "truncated" if getattr(response, "truncated", False) else "too_short",
+                    len(raw.strip()),
+                    bool(getattr(response, "truncated", False)),
+                )
+                response = await self._retry_with_firm_prompt(client, user, rules)
+                raw = sanitize_llm_text(response.text)
+                if getattr(response, "truncated", False) or len(raw.strip()) < self._min_useful_chars(rules):
+                    raise ProposalError(
+                        f"پاسخ مدل ({len(raw.strip())} نویسه) از حداقل "
+                        f"{self._min_useful_chars(rules)} نویسه کوتاه‌تر یا ناقص است؛ پروژه رد می‌شود."
+                    )
+            # The name is never the model's to write: force the introduction
+            # and signature to the exact stored name. The site's own banned
+            # fragments are removed before validation.
+            text = self._clean_output(raw, rules)
             # Auto-trim if only problem is length (saves a repair-pass roundtrip and TPM)
             if len(text.strip()) > self.settings.max_chars:
                 trimmed = text.strip()
@@ -327,12 +377,7 @@ class ProposalGenerator:
                         trimmed = cut.rstrip()
                     if len(trimmed) >= self.settings.min_chars:
                         text = trimmed
-                        report_trimmed = validate_proposal(text, self.settings, amount)
-                        if not any("خیلی بلند" in i for i in report_trimmed.issues):
-                            pass
-            report = validate_proposal(
-                text, self.settings, amount, hide_price=hide_price, profile=self.profile
-            )
+            report = self._validate(text, amount, hide_price, rules)
             if not report.ok and len(text) < 60:
                 # Garbage (a stray word, leaked reasoning): a repair call on a slow free model
                 # costs a minute and rarely works. Go straight to the next provider.
@@ -352,18 +397,14 @@ class ProposalGenerator:
                 try:
                     repair = REPAIR_PROMPT.format(issues="؛ ".join(report.issues), text=text)
                     fixed = await self._complete_proposal(client, system, repair)
-                    fixed_text = enforce_identity(sanitize_llm_text(fixed.text), self.profile)
-                    if validate_proposal(
-                        fixed_text, self.settings, amount, hide_price=hide_price, profile=self.profile
-                    ).ok:
+                    fixed_text = self._clean_output(fixed.text, rules)
+                    if self._validate(fixed_text, amount, hide_price, rules).ok:
                         text = fixed_text
                         response = fixed
                 except LLMError as exc:
                     log.warning("Repair pass failed (%s): %s", provider.id, exc)
 
-            final_report = validate_proposal(
-                text, self.settings, amount, hide_price=hide_price, profile=self.profile
-            )
+            final_report = self._validate(text, amount, hide_price, rules)
             if final_report.ok:
                 return Proposal(
                     text=text,
@@ -371,25 +412,94 @@ class ProposalGenerator:
                     latency_ms=response.latency_ms,
                     usage=response.usage,
                 )
+            if any(issue.startswith(_BANNED_ISSUE) for issue in final_report.issues):
+                # The single repair pass failed: skip this project with the
+                # reason instead of looping or sending a banned text.
+                raise ProposalError(
+                    "متن پیشنهاد بعد از یک بار اصلاح همچنان مورد ممنوع دارد؛ "
+                    "پروژه با همین دلیل رد می‌شود."
+                )
             failures.append(f"{provider.id}: " + "؛ ".join(final_report.issues))
 
         detail = "؛ ".join(failures) if failures else "هیچ ارائه‌دهنده‌ای تنظیم نشده است."
-        raise LLMError(f"تولید متن با مدل زبانی ناموفق بود — {detail}")
+        error = LLMError(f"تولید متن با مدل زبانی ناموفق بود — {detail}")
+        # Keep the reason visible to generate(), so an empty truncated answer is
+        # reported instead of being replaced by a template proposal.
+        error.output_budget = self.output_budget_exhausted  # type: ignore[attr-defined]
+        raise error
+
+    @staticmethod
+    def _project_rules(project: Project) -> dict:
+        """Site-supplied text rules, stamped on the project by the source."""
+        raw = getattr(project, "raw", None) or {}
+        rules = raw.get("proposal_rules") if isinstance(raw, dict) else None
+        return dict(rules) if isinstance(rules, dict) else {}
 
     async def _complete_proposal(self, client: LLMClient, system: str, user: str) -> LLMResponse:
-        """One proposal call — with more room when the answer was cut off.
+        """One proposal call — with a real output budget for reasoning models.
 
-        A truncated bid loses its closing paragraph (price + «تومان»), which
-        validation then rejects as if the model had ignored the price. So a
-        ``finish_reason == "length"`` answer is retried with twice the budget.
+        A short or truncated answer is retried by the caller with a firmer,
+        shorter prompt and the same budget, so this method never doubles the
+        token ceiling on its own.
         """
-        budget = max(int(self.llm_config.max_tokens or 900), 900)
-        budget = min(budget, 1100)
-        response = await self._call(client, system, user, budget)
-        if getattr(response, "truncated", False):
-            log.info("Proposal hit the %s-token limit; retrying with more room", budget)
-            response = await self._call(client, system, user, min(budget * 2, 2_200))
-        return response
+        return await self._call(client, system, user, self._output_budget())
+
+    def _output_budget(self) -> int:
+        configured = int(self.llm_config.max_tokens or 0)
+        return min(max(configured, _MIN_OUTPUT_TOKENS), _MAX_OUTPUT_TOKENS)
+
+    def _min_useful_chars(self, rules: dict | None = None) -> int:
+        """A proposal shorter than this cannot be a real proposal."""
+        site_min = int((rules or {}).get("min_answer_chars") or 0)
+        return max(120, int(self.settings.min_chars or 0), site_min)
+
+    def _clean_output(self, text: str, rules: dict | None = None) -> str:
+        """Sanitize, lock the identity, then remove the site's banned fragments."""
+        value = enforce_identity(sanitize_llm_text(text), self.profile)
+        for pattern in (rules or {}).get("strip") or []:
+            try:
+                value = re.sub(str(pattern), " ", value, flags=re.IGNORECASE)
+            except re.error:
+                continue
+        value = re.sub(r"[ \t]{2,}", " ", value)
+        value = re.sub(r" ?\n ?", "\n", value)
+        return value.strip()
+
+    def _validate(
+        self, text: str, amount: int, hide_price: bool, rules: dict | None = None
+    ) -> ValidationReport:
+        """Normal validation plus the site's own banned patterns."""
+        report = validate_proposal(
+            text, self.settings, amount, hide_price=hide_price, profile=self.profile
+        )
+        for entry in (rules or {}).get("banned") or []:
+            try:
+                name, pattern = str(entry[0]), str(entry[1])
+            except (TypeError, IndexError):
+                continue
+            try:
+                found = re.search(pattern, text, re.IGNORECASE)
+            except re.error:
+                found = None
+            if found:
+                report.issues.insert(
+                    0,
+                    f"{_BANNED_ISSUE} ({name})؛ سایت این را ممنوع کرده و ریسک بن دارد.",
+                )
+                break
+        return report
+
+    async def _retry_with_firm_prompt(
+        self, client: LLMClient, user: str, rules: dict | None = None
+    ) -> LLMResponse:
+        """The single retry for an empty/short answer: firmer prompt, same budget."""
+        firm = _FIRM_SYSTEM.format(
+            min_chars=self._min_useful_chars(rules), max_chars=int(self.settings.max_chars or 0)
+        )
+        extra = str((rules or {}).get("prompt_rules") or "").strip()
+        if extra:
+            firm += "\n" + extra
+        return await self._call(client, firm, user, self._output_budget())
 
     async def _call(self, client: LLMClient, system: str, user: str, budget: int) -> LLMResponse:
         async with self._llm_gate:

@@ -124,7 +124,7 @@ def same_site(url_a: str, url_b: str) -> bool:
         b_port = b.port or (443 if b.scheme == "https" else 80 if b.scheme == "http" else None)
         a_host, b_host = _bare(a.hostname or ""), _bare(b.hostname or "")
         # A marketplace may submit credentials to its own API subdomain (for example,
-        # api.ponisha.ir). Trust only the configured host and dot-delimited children;
+        # api.example.com). Trust only the configured host and dot-delimited children;
         # unrelated domains and lookalike suffixes remain outside the boundary.
         same_site_host = bool(a_host and b_host) and (a_host == b_host or a_host.endswith("." + b_host))
         if a.scheme == b.scheme == "https":
@@ -248,6 +248,10 @@ class LoginOutcome:
     message: str = ""
     inputs: list[LoginInput] = field(default_factory=list)
     cookie_header: str = ""
+    #: Bearer token the site's own browser used (empty when the site has none)
+    api_token: str = ""
+    #: the token's own `exp`, epoch seconds (0 = unknown)
+    api_token_expires_at: int = 0
     #: The (possibly completed) path — save it only after status == "ok".
     path: LoginPath | None = None
     user_note: str = ""
@@ -273,6 +277,9 @@ class LoginSession:
     ) -> None:
         self.site, self.base_url, self.path, self.llm = site, base_url, path, llm
         self.trace_id = obs.new_id("lg-")
+        #: Bearer token seen on the site's own API requests (never logged)
+        self._api_token = ""
+        self._api_token_claims: Any | None = None
         self._session_started_monotonic = time.monotonic()
         self._submit_id = ""
         self._submit_started_monotonic: float | None = None
@@ -909,6 +916,13 @@ class LoginSession:
             # Same-origin-only routing is defence in depth; form destinations are also
             # checked explicitly before any password or OTP is requested.
             await context.route("**/*", self._guard_external_request)
+            # Ponisha authenticates API calls with a Bearer JWT while the cookie
+            # is an encrypted blob only its JavaScript reads. Capture the token
+            # from the site's own request so plain HTTP can use the same login.
+            try:
+                context.on("request", self._capture_api_token_request)
+            except Exception:  # noqa: BLE001 - a listener is an extra, never a blocker
+                pass
             self._page = await context.new_page()
             self._page.set_default_timeout(12_000)
             self._attach_browser_diagnostics()
@@ -2190,4 +2204,53 @@ class LoginSession:
                 for option in self.path.methods
             ]
             self.path = self.path.model_copy(update={"methods": completed, "expects_more": False})
-        return LoginOutcome("ok", "ورود انجام شد.", cookie_header="; ".join(jar), path=self.path)
+        claims = getattr(self, "_api_token_claims", None)
+        return LoginOutcome(
+            "ok",
+            "ورود انجام شد.",
+            cookie_header="; ".join(jar),
+            api_token=str(getattr(self, "_api_token", "") or ""),
+            api_token_expires_at=int(getattr(claims, "expires_at", 0) or 0),
+            path=self.path,
+        )
+
+    def _capture_api_token_request(self, request: Any) -> None:
+        """Remember the Bearer JWT of the first request to the site's JSON API.
+
+        Runs synchronously on every browser request, so it only reads headers
+        Playwright already has. The token itself is never logged; only the
+        account id and expiry from its payload are reported.
+        """
+        if getattr(self, "_api_token", ""):
+            return
+        try:
+            from ..jwt_token import bearer_token, decode_jwt, is_api_host
+
+            url = str(getattr(request, "url", "") or "")
+            host = urlsplit(url).hostname or ""
+            if not is_api_host(host, None):
+                return
+            headers = getattr(request, "headers", None) or {}
+            raw = headers.get("authorization") or headers.get("Authorization") or ""
+            token = bearer_token(raw)
+            claims = decode_jwt(token)
+            if not token or claims is None:
+                return
+            self._api_token = token
+            self._api_token_claims = claims
+            self._event(
+                "login_api_token_captured",
+                logging.INFO,
+                site=self.site,
+                host=host,
+                user_id=claims.user_id,
+                expires_at=claims.expires_at,
+                token_chars=len(token),
+            )
+        except Exception as exc:  # noqa: BLE001 - capture must never break a login
+            self._event(
+                "login_api_token_capture_failed",
+                logging.DEBUG,
+                site=self.site,
+                error_type=type(exc).__name__,
+            )

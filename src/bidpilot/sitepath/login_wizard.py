@@ -59,6 +59,9 @@ class WizardResult:
     status: str
     cookie_header: str = ""
     reason: str = ""
+    #: Bearer JWT captured from the site's own API request (empty when none)
+    api_token: str = ""
+    api_token_expires_at: int = 0
 
 
 @dataclass
@@ -489,7 +492,14 @@ class LoginWizard:
                 f"✅ مرورگر مرحلهٔ فرم ورود «{escape(self.label)}» را تکمیل‌شده تشخیص داد.\n"
                 "<i>این هنوز تأیید نهایی حساب نیست؛ اعتبار نشست شخصی با آداپتور همین سایت بررسی می‌شود و هیچ نشست مشترکی برای کاربران ذخیره نمی‌شود.</i>"
             )
-            return await self._finish(WizardResult("ok", cookie_header=outcome.cookie_header))
+            return await self._finish(
+                WizardResult(
+                    "ok",
+                    cookie_header=outcome.cookie_header,
+                    api_token=outcome.api_token,
+                    api_token_expires_at=outcome.api_token_expires_at,
+                )
+            )
         if outcome.status == "bad_login":
             self.bad_attempts += 1
             if self.bad_attempts >= MAX_BAD_ATTEMPTS:

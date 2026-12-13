@@ -62,6 +62,19 @@ _state_lock = threading.Lock()
 COUNTERS: Counter[str] = Counter()
 RECENT_ERRORS: deque[dict[str, Any]] = deque(maxlen=50)
 
+#: why running work was cancelled (set by the stop path, read by the cancelled span)
+_STOP_REASON = ""
+
+
+def set_stop_reason(reason: str) -> None:
+    """Record why the current work is about to be cancelled (best-effort)."""
+    global _STOP_REASON
+    _STOP_REASON = str(reason or "")[:200]
+
+
+def stop_reason() -> str:
+    return _STOP_REASON
+
 
 def new_id(prefix: str = "") -> str:
     return f"{prefix}{uuid.uuid4().hex[:6]}"
@@ -211,7 +224,15 @@ def span(name: str, *, slow: float = SLOW_SPAN_SECONDS, **fields: Any) -> Iterat
     except BaseException as exc:
         if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit)):
             event(
-                "span", logging.WARNING, span=name, ms=_ms(started), ok=False, cancelled=True, **fields, **out
+                "span",
+                logging.WARNING,
+                span=name,
+                ms=_ms(started),
+                ok=False,
+                cancelled=True,
+                reason=stop_reason() or "unspecified",
+                **fields,
+                **out,
             )
         else:
             event(

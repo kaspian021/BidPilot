@@ -85,14 +85,17 @@ class Scheduler:
         # Telegram bot: report the first cycle result back to the owner.
         self._on_report = on_report
 
-    def request_stop(self) -> None:
+    def request_stop(self, reason: str = "scheduler_stop") -> None:
+        from . import obs
+
+        obs.set_stop_reason(reason)
         self._stop.set()
 
     def _install_signal_handlers(self) -> None:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, self.request_stop)
+                loop.add_signal_handler(sig, lambda: self.request_stop("signal"))
             except NotImplementedError:  # pragma: no cover - Windows
                 pass
 
@@ -327,7 +330,7 @@ class Scheduler:
                         reason,
                         self._blocked,
                     )
-                    self.request_stop()
+                    self.request_stop("no_usable_marketplace")
                     obs.event(
                         "cycle_end",
                         n=cycle_no,

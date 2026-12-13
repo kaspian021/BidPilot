@@ -4815,6 +4815,15 @@ class BotService:
                 set_user(self.store, chat_id, f"credentials.{site}.{cred_field}", None)
             set_user(self.store, chat_id, f"credentials.{site}.cookie", result.cookie_header)
             set_user(self.store, chat_id, f"credentials.{site}.method", "cookie")
+            # The Bearer token captured from the site's own browser is the real
+            # login on sites like Ponisha; it is stored encrypted with the rest.
+            set_user(self.store, chat_id, f"credentials.{site}.token", result.api_token or None)
+            set_user(
+                self.store,
+                chat_id,
+                f"credentials.{site}.token_expires_at",
+                result.api_token_expires_at or None,
+            )
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id, site=site, login_wizard=wizard)
             return

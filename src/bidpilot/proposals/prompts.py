@@ -77,6 +77,7 @@ def build_prompts(
     delivery_days: int | None,
     *,
     hide_price: bool = False,
+    extra_rules: str = "",
 ) -> tuple[str, str]:
     """Return (system_prompt, user_prompt)."""
     delivery = f"{delivery_days} روز" if delivery_days else "توافقی"
@@ -95,6 +96,10 @@ def build_prompts(
         min_chars=config.min_chars,
         max_chars=config.max_chars,
     )
+    extra = str(extra_rules or "").strip()
+    if extra:
+        # Site-supplied rules: the core never hard-codes a marketplace policy.
+        system += "\n" + extra
     if hide_price:
         system += (
             "\n- قیمت را در متن ذکر نکن — فقط روی توانایی و راه‌حل تمرکز کن. قیمت جداگانه در فرم وارد می‌شود."

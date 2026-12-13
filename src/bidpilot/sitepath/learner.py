@@ -10,6 +10,7 @@ final proof, and until then the stored path is simply "unverified".
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,9 +24,21 @@ from .schema import Playbook, PlaybookError, Step, check_selector, parse_playboo
 
 log = logging.getLogger(__name__)
 
-MAX_ROUNDS = 6
+#: each round costs an LLM call and ~40 s of browser time; a page that has not
+#: given up its form in three rounds is not going to (real run: 6 rounds = 272 s)
+MAX_ROUNDS = 3
 _SNAPSHOT_CHARS = 8000
 _LLM_TOKENS = 1200
+#: A control that posts a NEW project is never the proposal trigger. In the real
+#: run the learner clicked ``button[name=create-project]`` and left the project
+#: page for /new-project, which blocked the whole playbook learning.
+_NEVER_TRIGGER_RE = re.compile(
+    r"create-project|new-project|post-project|post-project-btn|"
+    r"ثبت[-\s]?پروژه|ایجاد[-\s]?پروژه|پروژه[-\s]?جدید",
+    re.I,
+)
+#: /project/123/app -> /project/123 (the page family a learning click must stay in)
+_PROJECT_PATH_RE = re.compile(r"^(/projects?/[^/?#]+)", re.I)
 _SAMPLE = {
     "amount": "1000000",
     "days": "7",
@@ -110,6 +123,8 @@ class LearnOutcome:
     transient: bool = False
     rounds: int = 0
     log: list[str] = field(default_factory=list)
+    #: selectors proven bad this round (left the project page, matched many elements)
+    bad_selectors: list[str] = field(default_factory=list)
 
 
 async def _snapshot(page: Any) -> str:
@@ -163,6 +178,7 @@ async def learn_site_path(
     origin: str = "learned",
     max_rounds: int = MAX_ROUNDS,
     hint: str = "",
+    known_bad_selectors: list[str] | None = None,
 ) -> LearnOutcome:
     bid_cfg = bid_cfg or {}
     out = LearnOutcome()
@@ -199,7 +215,17 @@ async def learn_site_path(
                         out.reason, out.transient = f"http_{nav.status}", True
                         return out
                     return await _explore(
-                        page, out, site, base_url, llm_client, origin, max_rounds, hint, auth_cfg or {}
+                        page,
+                        out,
+                        site,
+                        base_url,
+                        llm_client,
+                        origin,
+                        max_rounds,
+                        hint,
+                        auth_cfg or {},
+                        page_url=page_url,
+                        known_bad_selectors=known_bad_selectors or [],
                     )
                 finally:
                     await browser.close()
@@ -216,9 +242,57 @@ def _note(out: LearnOutcome, site: str, round_no: int, level: int, message: str,
     log.log(level, "[PLAYBOOK][LEARN] site=%s round=%s %s %s", site, round_no, message, detail)
 
 
-async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, auth_cfg) -> LearnOutcome:
+def _project_family(path: str) -> str:
+    """``/project/765964/app?x=1`` -> ``/project/765964`` ("" when not a project page)."""
+    match = _PROJECT_PATH_RE.match(urlsplit(path or "").path if "://" in (path or "") else (path or ""))
+    return match.group(1).casefold() if match else ""
+
+
+def _still_on_project(current_url: str, page_url: str) -> bool:
+    """True while the browser is still inside the project page it started on."""
+    expected = _project_family(page_url)
+    if not expected:
+        return True
+    current = urlsplit(current_url or "").path.casefold()
+    return current == expected or current.startswith(expected + "/")
+
+
+def _forbidden_control(text: str) -> str:
+    """The matched control text when it posts a new project, else ""."""
+    match = _NEVER_TRIGGER_RE.search(text or "")
+    return match.group(0) if match else ""
+
+
+async def _control_text(target: Any) -> str:
+    try:
+        return str(
+            await target.evaluate(
+                "(el) => [el.tagName, el.getAttribute('name'), el.getAttribute('id'), "
+                "el.getAttribute('value'), (el.innerText || '')].join(' ')"
+            )
+        )
+    except Exception:  # noqa: BLE001 - a detached node is handled by the caller
+        return ""
+
+
+async def _explore(
+    page,
+    out,
+    site,
+    base_url,
+    llm,
+    origin,
+    max_rounds,
+    hint,
+    auth_cfg,
+    *,
+    page_url: str = "",
+    known_bad_selectors: list[str] | None = None,
+) -> LearnOutcome:
     steps: list[Step] = []
     feedback = ""
+    start_url = page_url or str(page.url)
+    banned: list[str] = [sel for sel in (known_bad_selectors or []) if sel]
     for round_no in range(1, max_rounds + 1):
         out.rounds = round_no
         snippet, daily = await bs._site_limit(page)
@@ -228,6 +302,8 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
             _note(out, site, round_no, logging.INFO, "site says the bid quota is used up", snippet=snippet)
             return out
         snap = await _snapshot(page)
+        has_form = '"t":"form"' in snap
+        has_control = any(f'"t":"{tag}"' in snap for tag in ("input", "textarea", "select"))
         _note(
             out,
             site,
@@ -236,11 +312,30 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
             "snapshot taken",
             path=urlsplit(page.url).path,
             chars=len(snap),
-            has_form='"t":"form"' in snap,
-            has_textarea='"t":"textarea"' in snap,
+            has_form=has_form,
+            has_control=has_control,
+        )
+        if round_no == 1 and not has_form and not has_control:
+            # The form is drawn by JavaScript: the snapshot the model sees never
+            # contains it, so every selector it invents matches nothing. Stop
+            # here instead of burning the rounds and the user's key.
+            out.reason = "static_page_without_form"
+            _note(
+                out,
+                site,
+                round_no,
+                logging.INFO,
+                "learning skipped: no form and no input in the static page",
+            )
+            return out
+        banned_line = (
+            "Never answer with these selectors, they already failed here: " + ", ".join(banned[:8]) + "\n"
+            if banned
+            else ""
         )
         prompt = (
-            f"{_INSTRUCTIONS}\n{('Site note: ' + hint) if hint else ''}\n{feedback}\nPage snapshot:\n{snap}"
+            f"{_INSTRUCTIONS}\n{('Site note: ' + hint) if hint else ''}\n{banned_line}{feedback}"
+            f"\nPage snapshot:\n{snap}"
         )
         started = time.monotonic()
         try:
@@ -279,18 +374,83 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
             continue
         action = str(answer.get("action", "")).lower()
         if action == "blocked":
+            # "blocked" is only a verdict about THIS project page. If a previous
+            # click moved us elsewhere (e.g. /new-project), being "blocked" there
+            # says nothing about the project and must not end the whole learning.
+            if not _still_on_project(str(page.url), start_url):
+                _note(
+                    out,
+                    site,
+                    round_no,
+                    logging.WARNING,
+                    "blocked answer ignored: browser is not on the project page",
+                    now_at=urlsplit(page.url).path,
+                )
+                await page.goto(start_url, wait_until="commit", timeout=30_000)
+                await bs._settle_page(page)
+                feedback = (
+                    "The browser was on another page, so the answer was ignored. "
+                    "You are back on the project page: find the control that opens the proposal form."
+                )
+                continue
             out.blocked, out.reason = True, str(answer.get("reason", "blocked"))[:160]
             _note(out, site, round_no, logging.WARNING, "page says bidding is blocked", reason=out.reason)
             return out
         try:
             if action == "click":
                 selector = check_selector(str(answer.get("selector", "")))
-                target = page.locator(selector).first
-                if not await page.locator(selector).count():
+                banned_hit = _forbidden_control(selector)
+                if banned_hit:
+                    if selector not in out.bad_selectors:
+                        out.bad_selectors.append(selector)
+                    raise ValueError(
+                        f"{banned_hit!r} posts a NEW project; it is never the proposal trigger"
+                    )
+                locator = page.locator(selector)
+                count = await locator.count()
+                if not count:
                     raise ValueError("selector matches nothing on the page")
+                if count > 1:
+                    raise ValueError(
+                        f"selector matches {count} elements; use one that matches exactly one"
+                    )
+                target = locator.first
+                label = await _control_text(target)
+                banned_hit = _forbidden_control(label)
+                if banned_hit:
+                    out.bad_selectors.append(selector)
+                    banned.append(selector)
+                    raise ValueError(
+                        f"{banned_hit!r} posts a NEW project; it is never the proposal trigger"
+                    )
                 await target.wait_for(state="visible", timeout=5_000)
                 await target.click(timeout=bs._STEP_TIMEOUT_MS)
                 await bs._settle_page(page)
+                landed = urlsplit(page.url).path
+                # A click that leaves the project page (e.g. /new-project) proves
+                # nothing about the proposal path and must never be replayed.
+                if not _still_on_project(str(page.url), start_url):
+                    if selector not in out.bad_selectors:
+                        out.bad_selectors.append(selector)
+                    if selector not in banned:
+                        banned.append(selector)
+                    _note(
+                        out,
+                        site,
+                        round_no,
+                        logging.WARNING,
+                        "click left the project page",
+                        selector=selector,
+                        landed=landed,
+                    )
+                    await page.goto(start_url, wait_until="commit", timeout=30_000)
+                    await bs._settle_page(page)
+                    feedback = (
+                        f"Your previous selector took the browser away from this project page "
+                        f"to {landed or 'another page'} and was undone. Answer with a control that "
+                        "opens the proposal form on THIS page."
+                    )
+                    continue
                 steps.append(Step(op="click", selector=selector, note=str(answer.get("why", ""))[:100]))
                 _note(
                     out,
@@ -299,7 +459,7 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
                     logging.INFO,
                     "clicked",
                     selector=selector,
-                    now_at=urlsplit(page.url).path,
+                    now_at=landed,
                 )
                 feedback = ""
                 continue
@@ -337,6 +497,7 @@ async def _explore(page, out, site, base_url, llm, origin, max_rounds, hint, aut
                 error=type(exc).__name__,
             )
     out.reason = "not_found_in_rounds"
+    _note(out, site, max_rounds, logging.INFO, "stopped at the round cap", cap=max_rounds)
     return out
 
 

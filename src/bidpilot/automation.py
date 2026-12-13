@@ -298,12 +298,23 @@ class Automation:
         if not self.running:
             return False, "الان چیزی در حال اجرا نیست."
         assert self._scheduler is not None
-        self._scheduler.request_stop()
+        from . import obs
+
+        obs.set_stop_reason("stop_requested")
+        self._scheduler.request_stop("stop_requested")
+        log.info("[AUTOMATION][STOP] reason=stop_requested wait_s=30")
         task = self._task
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=30)  # type: ignore[arg-type]
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if task is not None:
+                # The running cycle ignored the stop flag for 30 s; cancel it and
+                # say so, otherwise the spans only show an unexplained
+                # cancelled=True with no reason line anywhere.
+                obs.set_stop_reason("stop_timeout_30s")
+                log.warning(
+                    "[AUTOMATION][STOP-TIMEOUT] reason=stop_timeout_30s cancelling the running cycle"
+                )
                 task.cancel()
                 try:
                     await task

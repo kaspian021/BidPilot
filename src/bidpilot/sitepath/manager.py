@@ -47,12 +47,31 @@ def is_success(result: SubmissionResult) -> bool:
     return result.status is SubmissionStatus.SUBMITTED
 
 
+def _learning_skip_reason(result: SubmissionResult) -> str:
+    """Why a failed bid must not start a learning round ("" = it may)."""
+    debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
+    code = str(debug.get("reason_code") or "")
+    if code == "not_logged_in":
+        return "not_logged_in (the page is the guest view, not a broken path)"
+    if code == "form_not_opened":
+        return "form_not_opened (the form is client-rendered; a static snapshot has no fields)"
+    return ""
+
+
 def legacy_failure_is_structural(result: SubmissionResult) -> bool:
     """Did the built-in flow fail because it no longer understands the page?"""
     if is_success(result) or result.subscription_required:
         return False
     debug = result.payload_debug or {}
     if debug.get("limit") or debug.get("transient"):
+        return False
+    # A guest page has no form by design. That is a session problem, not a
+    # broken path: never spend a learning round on it.
+    if debug.get("reason_code") == "not_logged_in":
+        return False
+    # A client-rendered form never appears in a static page snapshot, so the
+    # learner would invent selectors against the same HTML for six rounds.
+    if debug.get("reason_code") == "form_not_opened":
         return False
     if debug.get("path_problem"):
         return True
@@ -166,6 +185,10 @@ class SitePathManager:
 
                 result = await legacy()
                 if not legacy_failure_is_structural(result):
+                    reason = _learning_skip_reason(result)
+                    if reason:
+                        self.last_learn_reason[site] = reason
+                        log.info("[PLAYBOOK] learning skipped site=%s reason=%s", site, reason)
                     return result
                 candidate = await self._learn_and_store_locked(
                     site, llm_factory, learn_kwargs, origin="learned", hint="", owner_id=owner
@@ -310,8 +333,14 @@ class SitePathManager:
         if origin == "relearned":
             self.store.mark_relearn(site)
         started = time.monotonic()
+        # The built-in learner remembers selectors that failed here before, so a
+        # later run does not repeat the same mistake (e.g. clicking a
+        # "create-project" control that leaves the project page).
+        kwargs = dict(learn_kwargs)
+        if self._learner is None and "known_bad_selectors" not in kwargs:
+            kwargs["known_bad_selectors"] = self.store.bad_selectors(site)
         try:
-            outcome = await self._learn()(site=site, llm_client=llm, origin=origin, hint=hint, **learn_kwargs)
+            outcome = await self._learn()(site=site, llm_client=llm, origin=origin, hint=hint, **kwargs)
         except Exception as exc:  # noqa: BLE001 - learning must never break a bid
             log.warning(
                 "[PLAYBOOK] learn crashed site=%s error_type=%s", site, type(exc).__name__, exc_info=True
@@ -319,6 +348,8 @@ class SitePathManager:
             self.last_learn_reason[site] = f"crashed:{type(exc).__name__}"
             self._cooldown[site] = time.monotonic() + _LEARN_COOLDOWN_TRANSIENT
             return None
+        for bad in getattr(outcome, "bad_selectors", None) or []:
+            self.store.add_bad_selector(site, bad, f"failed in {origin} learning round")
         obs.event(
             "playbook_learn",
             site=site,

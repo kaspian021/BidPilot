@@ -342,7 +342,7 @@ def _budget_node_summaries(
     return summaries
 
 
-def _project_scope(soup: BeautifulSoup, title: str) -> Tag | None:
+def _project_scope(soup: BeautifulSoup, title: str, title_cleaner=None) -> Tag | None:
     """Return the largest ancestor around the matching project heading before related cards begin."""
     normalized_title = clean_text(title).replace("\u200c", "").casefold()
     if not normalized_title:
@@ -350,7 +350,10 @@ def _project_scope(soup: BeautifulSoup, title: str) -> Tag | None:
 
     heading: Tag | None = None
     for candidate in soup.find_all(["h1", "h2", "h3", "h4"]):
-        text = clean_text(candidate.get_text(" ", strip=True)).replace("\u200c", "").casefold()
+        heading_text = clean_text(candidate.get_text(" ", strip=True))
+        if callable(title_cleaner):
+            heading_text = title_cleaner(heading_text) or heading_text
+        text = heading_text.replace("‌", "").casefold()
         if text == normalized_title or (normalized_title in text and len(text) <= len(normalized_title) + 30):
             heading = candidate
             break
@@ -435,6 +438,7 @@ def _find_project_header_budget(
     *,
     end_markers: list[str] | tuple[str, ...] | None = None,
     diagnostics: bool = False,
+    title_cleaner=None,
 ) -> tuple[Budget | None, str, str, str]:
     """Find a budget amount in short metadata nodes between the project title and skills section.
 
@@ -446,7 +450,10 @@ def _find_project_header_budget(
     headings = soup.find_all(["h1", "h2", "h3", "h4"])
     heading: Tag | None = None
     for candidate in headings:
-        normalized = _normalized_marker(candidate.get_text(" ", strip=True))
+        heading_text = candidate.get_text(" ", strip=True)
+        if callable(title_cleaner):
+            heading_text = title_cleaner(heading_text) or heading_text
+        normalized = _normalized_marker(heading_text)
         if normalized == normalized_title or (
             normalized_title
             and normalized_title in normalized
@@ -758,6 +765,68 @@ def find_budget(text: str | None, patterns: list[str] | tuple[str, ...] | None =
         if budget is not None and budget.is_known:
             return budget
     return None
+
+
+# ---------------------------------------------------------------------------
+# Logged-in account id (never a secret: it is the number that appears in the
+# site's own search URL, e.g. ``?user_id=123``)
+# ---------------------------------------------------------------------------
+_USER_ID_KEYS = ("user_id", "userId", "id")
+_USER_ID_CONTAINERS = ("data", "result", "user", "me", "profile", "account", "user_info")
+#: a query key that says "this object is the logged-in account"
+_USER_QUERY_NAMES = frozenset(
+    {"me", "user", "profile", "my-profile", "account", "current-user", "user-info"}
+)
+_USER_MARKERS = frozenset({"username", "resume", "account_type", "mobile", "email"})
+
+
+def _as_user_id(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value.isdigit():
+            return None
+        value = int(value)
+    if not isinstance(value, int) or value <= 0 or value >= 10**10:
+        return None
+    return value
+
+
+def _user_id_in(mapping: dict[str, Any], depth: int = 0) -> int | None:
+    for key in _USER_ID_KEYS:
+        user_id = _as_user_id(mapping.get(key))
+        if user_id is not None:
+            return user_id
+    if depth >= 3:
+        return None
+    for key in _USER_ID_CONTAINERS:
+        child = mapping.get(key)
+        if isinstance(child, dict):
+            user_id = _user_id_in(child, depth + 1)
+            if user_id is not None:
+                return user_id
+    return None
+
+
+def user_id_from_json(payload: Any) -> int | None:
+    """The account id from a JSON reply such as ``/api/v1/users/me``."""
+    if not isinstance(payload, dict):
+        return None
+    return _user_id_in(payload)
+
+
+#: budgets from these origins do not need the detail page's own DOM section
+_SCOPE_INDEPENDENT_BUDGET_ORIGINS = frozenset({"listing_card", "next_data"})
+
+
+def budget_survives_missing_scope(raw: dict[str, Any] | None) -> bool:
+    """True when the budget came from evidence that does not need the detail DOM."""
+    evidence = raw or {}
+    return (
+        evidence.get("budget_origin") in _SCOPE_INDEPENDENT_BUDGET_ORIGINS
+        or evidence.get("detail_budget_source") in _SCOPE_INDEPENDENT_BUDGET_ORIGINS
+    )
 
 
 #: Persian marketplaces spell small numbers out («چهار ساعت پیش», «دو روز پیش»),
@@ -1087,11 +1156,26 @@ def parse_list_page(
             continue
         seen.add(project.uid)
         projects.append(project)
+
     return projects
 
 
-def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) -> Project:
-    """Merge detail-page data (full description, exact budget, skills) into a project."""
+def enrich_from_detail(
+    html: str,
+    project: Project,
+    settings: dict[str, Any],
+    *,
+    embedded_budget=None,
+    title_cleaner=None,
+    description_cleaner=None,
+    proposal_state=None,
+) -> Project:
+    """Merge detail-page data (full description, exact budget, skills) into a project.
+
+    The keyword hooks keep site knowledge out of this module: the caller passes
+    the site profile's own embedded-budget reader, title/description cleaner and
+    availability check.
+    """
     soup = BeautifulSoup(html, "lxml")
     detail: dict[str, list[str]] = settings.get("detail_fields", {}) or {}
 
@@ -1116,10 +1200,10 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             normalized = _normalized_marker(candidate)
             if len(candidate) < 8 or len(candidate) > 180 or normalized in generic_headings:
                 continue
-            detail_title = candidate
+            detail_title = (title_cleaner(candidate) if callable(title_cleaner) else candidate) or candidate
             break
 
-    scope = _project_scope(soup, detail_title)
+    scope = _project_scope(soup, detail_title, title_cleaner)
     require_project_scope_for_details = bool(settings.get("require_project_scope_for_details"))
     scoped_root: Tag | BeautifulSoup = (
         scope
@@ -1187,11 +1271,23 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             fallback_cfg.get("end_markers"),
         )
 
+    # The bottom of the page lists related projects; their text must never be
+    # read as this project's description.
+    if callable(description_cleaner):
+        description = description_cleaner(description)
+
     budget_title = detail_title if settings.get("prefer_detail_heading") else project.title
     budget = None if _is_non_project_budget_evidence(budget_text) else _parse_amount(budget_text)
     budget_origin = "detail_selector" if budget is not None and budget.is_known else "detail_selector_miss"
     budget_source_evidence = ""
-    if budget is None or not budget.is_known:
+    # The embedded Next.js JSON is the site's own project record, so it comes
+    # first; the HTML paths below stay as fallbacks for every other site.
+    next_budget = embedded_budget(html, project.external_id) if callable(embedded_budget) else None
+    if next_budget is not None:
+        budget = next_budget
+        budget_text = next_budget.source_text
+        budget_origin = "next_data"
+    elif budget is None or not budget.is_known:
         # Searching flattened body text can combine "cost" wording with a number
         # in a different recommended project. First search the scoped project DOM.
         if scope is not None:
@@ -1216,6 +1312,7 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
                 budget_title,
                 end_markers=header_cfg.get("end_markers"),
                 diagnostics=bool(settings.get("_diagnostics")),
+                title_cleaner=title_cleaner,
             )
             if found is not None and found.is_known:
                 budget = found
@@ -1286,10 +1383,11 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
         # project's own listing card is separately scoped evidence, however, and
         # must survive a missing/JS-only detail response.
         update["description"] = description if scope is not None else ""
-        listing_budget_is_trusted = (project.raw or {}).get("budget_origin") == "listing_card"
+        # A listing-card or embedded-page budget is scoped evidence of its own.
+        budget_is_scoped_evidence = budget_survives_missing_scope(project.raw)
         if budget and budget.is_known:
             update["budget"] = budget
-        elif not listing_budget_is_trusted:
+        elif not budget_is_scoped_evidence:
             update["budget"] = None
         update["skills"] = skills[:12]
         update["category"] = category or None
@@ -1325,6 +1423,20 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     if require_detail_scope:
         raw["detail_scope_required"] = True
         raw["detail_scope_found"] = scope is not None
+    # Did this project stop taking proposals? Awarded/closed projects used to
+    # cost a full proposal generation and a browser attempt before failing.
+    if callable(proposal_state):
+        availability = proposal_state(html, settings)
+    else:
+        availability = {
+            "available": None,
+            "state": "unknown",
+            "reason": "",
+            "has_trigger": False,
+        }
+    raw["proposal_availability"] = availability["state"]
+    raw["proposal_availability_reason"] = availability["reason"]
+    raw["proposal_has_trigger"] = availability["has_trigger"]
     update["raw"] = raw
     detail_deadline = _find_employer_deadline(scoped_root)
     deadline = detail_deadline if require_detail_scope else project.employer_deadline or detail_deadline
@@ -1618,7 +1730,12 @@ def extract_js_cookie_assignments(html: str) -> dict[str, str]:
     return cookies
 
 
-def find_bid_form(html: str, settings: dict[str, Any]) -> tuple[Tag | None, dict[str, Any]]:
+# ---------------------------------------------------------------------------
+# Proposal trigger + availability (SPA pages that render the form on a click)
+# ---------------------------------------------------------------------------
+def find_bid_form(
+    html: str, settings: dict[str, Any], title_cleaner=None
+) -> tuple[Tag | None, dict[str, Any]]:
     """Locate the bid form and build the payload skeleton from its inputs.
 
     Selection order: configured selectors first (but never a disqualified
@@ -1676,6 +1793,10 @@ def find_bid_form(html: str, settings: dict[str, Any]) -> tuple[Tag | None, dict
     if form is None:
         body_text = clean_text(soup.get_text(" ", strip=True))
         title = clean_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
+        # The site's own title shape is stripped on every path, not only when
+        # the form is found; a breadcrumb in the log hides the project name.
+        if callable(title_cleaner):
+            title = title_cleaner(title) or title
         lowered = body_text.casefold()
         marker_candidates = (
             "ورود به حساب",
@@ -2154,6 +2275,7 @@ __all__ = [
     "extract_external_id",
     "extract_js_cookie_assignments",
     "fallback_id",
+    "budget_survives_missing_scope",
     "find_bid_form",
     "find_proposal_cta_url",
     "find_proposal_login_link",

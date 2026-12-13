@@ -214,7 +214,7 @@ async def test_an_empty_reasoning_answer_gets_more_room(sleeps):
     response = await client.complete("sys", "user", max_tokens=220)
 
     assert response.text == '{"action": "done"}'
-    assert [p["max_tokens"] for p in seen] == [220, 440]
+    assert [p["max_tokens"] for p in seen] == [220, 1_720]
     assert seen[0]["reasoning_effort"] == "low"
     await client.aclose()
 
@@ -247,7 +247,7 @@ async def test_a_cut_answer_gets_more_room(sleeps):
     response = await client.complete("sys", "user", max_tokens=220)
 
     assert response.text == '{"is_project": true}'
-    assert [p["max_tokens"] for p in seen] == [220, 440]
+    assert [p["max_tokens"] for p in seen] == [220, 1_720]
     await client.aclose()
 
 
@@ -337,7 +337,7 @@ async def test_reasoning_truncation_escalates_only_once_then_gives_up_quickly(sl
     client = make_client(handler, max_retries=0)
     with pytest.raises(LLMError):
         await client.complete("sys", "user", max_tokens=900)
-    assert seen == [900, 1800]  # never 3600 and never a third call
+    assert seen == [900, 2_400]  # one escalation only, never a third call
     await client.aclose()
 
 

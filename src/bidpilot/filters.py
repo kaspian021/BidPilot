@@ -75,6 +75,9 @@ _SKILL_ALIASES: dict[str, tuple[str, ...]] = {
 class FilterDecision:
     allowed: bool
     reason: str = ""
+    #: "site_skill_filter" when the site's own filtered list was trusted over the
+    #: local skill check (the decision was kept, not rejected, for this reason)
+    skill_note: str = ""
 
     def __bool__(self) -> bool:  # convenience: `if decision:`
         return self.allowed
@@ -84,6 +87,32 @@ def normalise_keyword(value: str) -> str:
     text = str(value or "").strip().lower()
     text = text.replace("‌", " ").replace("ي", "ی").replace("ك", "ک")
     return re.sub(r"\s+", " ", text)
+
+
+_PAREN_GROUP = re.compile(r"[\(（][^\)）]*[\)）]")
+
+
+def normalise_skill(value: str) -> str:
+    """A skill name without its gloss in parentheses: «پایتون (Python)» → «پایتون».
+
+    Sites write one skill in several shapes (Persian + Latin name, ZWNJ, Arabic
+    yeh/kaf). Stripping the gloss lets «پایتون (Python)» meet «Python» after the
+    profile's own variants are compared too.
+    """
+    text = _PAREN_GROUP.sub(" ", normalise_keyword(value))
+    return re.sub(r"\s+", " ", text).strip(" -،")
+
+
+def skill_name_variants(value: str) -> list[str]:
+    """Every spelling of one skill worth comparing: full, gloss-free, gloss."""
+    base = normalise_keyword(value)
+    variants: list[str] = []
+    candidates = [normalise_skill(value), base]
+    candidates.extend(normalise_keyword(inner) for inner in re.findall(r"[\(（]([^\)）]*)[\)）]", base))
+    for candidate in candidates:
+        if candidate and candidate not in variants:
+            variants.append(candidate)
+    return variants
 
 
 _WORD_CHAR = r"[^\W_]"
@@ -114,11 +143,11 @@ def derive_skill_keywords(stack: list[str], role: str = "") -> list[str]:
     words: list[str] = []
 
     def add_keyword(value: str) -> None:
-        cleaned = normalise_keyword(value)
-        if not cleaned or len(cleaned) < 2 or cleaned in _STOPWORDS:
-            return
-        if cleaned not in words:
-            words.append(cleaned)
+        for cleaned in skill_name_variants(value):
+            if not cleaned or len(cleaned) < 2 or cleaned in _STOPWORDS:
+                continue
+            if cleaned not in words:
+                words.append(cleaned)
 
     for item in stack:
         for chunk in re.split(r"[,،/|+]", str(item or "")):
@@ -208,6 +237,7 @@ class ProjectFilter:
         *,
         listing_stage: bool = False,
         defer_budget: bool = False,
+        trust_site_skill_filter: bool = False,
     ) -> FilterDecision:
         """Apply the rules; ``defer_budget`` relaxes only the unknown-budget rule.
 
@@ -219,6 +249,17 @@ class ProjectFilter:
         """
         cfg = self.config
         raw = project.raw or {}
+
+        # A project whose detail page says the employer already chose a proposal
+        # (or whose bidding window is over) takes no new bid. Skip it before any
+        # proposal generation, exactly like every other skip reason.
+        availability = str(raw.get("proposal_availability") or "").strip().lower()
+        if availability in ("awarded", "closed"):
+            return FilterDecision(
+                False,
+                str(raw.get("proposal_availability_reason") or "")
+                or "این پروژه پیشنهاد تازه نمی‌پذیرد.",
+            )
 
         # AI page-text extraction can assign a neighboring project's title,
         # description, skills or category to this URL. Do not use any of those
@@ -241,7 +282,11 @@ class ProjectFilter:
                 "محدودهٔ همین پروژه در صفحهٔ جزئیات تأیید نشد؛ برای جلوگیری از استفاده از اطلاعات پروژه‌های کناری رد شد.",
             )
 
-        haystack = normalise_keyword(f"{title}\n{description}\n{' '.join(skills)}\n{category or ''}")
+        # Skills are written in several shapes («پایتون (Python)», «Python»,
+        # «داده کاوی»). Compare every variant so neither side has to match the
+        # other's exact spelling.
+        skill_text = " ".join(variant for skill in skills for variant in skill_name_variants(str(skill)))
+        haystack = normalise_keyword(f"{title}\n{description}\n{skill_text}\n{category or ''}")
 
         if cfg.include_keywords and not has_any(haystack, cfg.include_keywords):
             return FilterDecision(False, "هیچ‌کدام از کلیدواژه‌های مورد علاقه در پروژه نیست.")
@@ -271,19 +316,38 @@ class ProjectFilter:
             if cfg.skip_negotiable and budget.negotiable:
                 return FilterDecision(False, "بودجه توافقی است و رد کردن توافقی فعال شده.")
 
+        skill_note = ""
         if cfg.require_skill_match:
-            if not self.skill_keywords:
+            if trust_site_skill_filter:
+                # The list came from the site's own skills filter
+                # (`filterSkillsByUserId` and friends) for this same profile.
+                # The site is the authority: never drop the projects it picked.
+                skill_note = "site_skill_filter"
+            elif not self.skill_keywords:
                 return FilterDecision(
                     False,
                     "فهرست مهارت‌های پروفایل خالی است؛ در /profile مهارت‌ها را کامل کن.",
                 )
-            if not any(_matches(haystack, keyword) for keyword in self.skill_keywords):
+            elif not any(_matches(haystack, keyword) for keyword in self.skill_keywords):
                 return FilterDecision(
                     False,
                     "هیچ‌کدام از مهارت‌های پروفایل در این پروژه دیده نشد.",
                 )
 
-        return FilterDecision(True)
+        return FilterDecision(True, skill_note=skill_note)
+
+    def match_skill(self, project: Project) -> tuple[bool, str, str]:
+        """Diagnostic for the log: ``(matched, profile_skill, project_skill)``.
+
+        Uses the same names and normalisation as :meth:`evaluate`, but reports
+        which two skill names were compared instead of only yes/no.
+        """
+        for keyword in self.skill_keywords:
+            for skill in project.skills:
+                candidate = normalise_keyword(" ".join(skill_name_variants(str(skill))))
+                if candidate and _matches(candidate, keyword):
+                    return True, keyword, str(skill)
+        return False, "", str(project.skills[0]) if project.skills else ""
 
     # ------------------------------------------------------------------ view
     def describe_keywords(self, limit: int = 12) -> str:

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="fa">
+  <head>
+    <meta charset="utf-8" />
+    <title>تبدیل سایت موجود به اپلیکیشن | پونیشا</title>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <a href="/dashboard">داشبورد</a>
+        <a href="/profile">پروفایل من</a>
+        <button type="button">خروج از حساب</button>
+      </nav>
+    </header>
+    <div id="__next">
+      <main aria-label="جزئیات پروژه">
+        <h1>تبدیل سایت موجود به اپلیکیشن</h1>
+        <p>زمان باقی‌مانده برای ارسال پیشنهاد</p>
+        <p>یک سایت موجود داریم که می‌خواهیم همان قابلیت‌ها را در اپلیکیشن داشته باشیم.</p>
+        <form id="proposal-form" action="/api/proposal" method="post">
+          <input type="text" name="amount" />
+          <input type="text" name="days" />
+          <textarea name="description"></textarea>
+          <button type="button">ارسال پیشنهاد</button>
+        </form>
+      </main>
+    </div>
+  </body>
+</html>

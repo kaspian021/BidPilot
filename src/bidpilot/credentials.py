@@ -9,6 +9,8 @@ own login material, stored under a stable, dotted key:
     credentials.<site>.username
     credentials.<site>.password
     credentials.<site>.headers    extra HTTP headers (dict)
+    credentials.<site>.token      Bearer JWT captured from the site's own browser
+    credentials.<site>.token_expires_at  its `exp` (epoch seconds)
     credentials.<site>.verified   login was live-tested successfully
     credentials.<site>.verified_at / .verified_method
 
@@ -67,6 +69,10 @@ class SiteCredentials:
     password: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
     cookie_name: str = DEFAULT_COOKIE_NAME
+    #: Bearer token captured in the login browser (the real auth on some sites)
+    token: str | None = None
+    #: the token's own `exp`, epoch seconds
+    token_expires_at: int | None = None
     #: a real login test (verify_session / check_site) proved these work
     verified: bool = False
     verified_at: str | None = None
@@ -84,6 +90,19 @@ class SiteCredentials:
         if self.method == "credentials":
             return bool(self.username and self.password)
         return bool(self.cookie)
+
+    @property
+    def has_token(self) -> bool:
+        return bool(self.token) and not self.token_expired
+
+    @property
+    def token_expired(self) -> bool:
+        """True only for a stored token whose expiry has passed."""
+        if not self.token or not self.token_expires_at:
+            return False
+        from .jwt_token import token_is_expired
+
+        return token_is_expired(self.token_expires_at)
 
     @property
     def verified_ready(self) -> bool:
@@ -120,6 +139,17 @@ def _clean(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _epoch(value: Any) -> int | None:
+    """A positive epoch second from the store, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 
 def is_owner_chat(store: SettingsStore, chat_id: str | int | None) -> bool:
@@ -192,6 +222,8 @@ def site_credentials(
                 password=own_password,
                 headers=dict(headers) if isinstance(headers, Mapping) else {},
                 cookie_name=cookie_name,
+                token=_clean(store.get(f"{per_prefix}.token")),
+                token_expires_at=_epoch(store.get(f"{per_prefix}.token_expires_at")),
                 verified=bool(store.get(f"{per_prefix}.verified")),
                 verified_at=_clean(store.get(f"{per_prefix}.verified_at")),
                 verified_method=_clean(store.get(f"{per_prefix}.verified_method")),
@@ -235,6 +267,8 @@ def site_credentials(
         password=password,
         headers=dict(headers) if isinstance(headers, Mapping) else {},
         cookie_name=cookie_name,
+        token=_clean(store.get(f"{prefix}.token")),
+        token_expires_at=_epoch(store.get(f"{prefix}.token_expires_at")),
         verified=bool(store.get(f"{prefix}.verified")),
         verified_at=_clean(store.get(f"{prefix}.verified_at")),
         verified_method=_clean(store.get(f"{prefix}.verified_method")),
@@ -257,7 +291,15 @@ def save_site_credentials(
     updates: dict[str, Any] = {}
     if method:
         updates[f"credentials.{site}.method"] = method
-    for key in ("cookie", "username", "password", "headers", "cookie_name"):
+    for key in (
+        "cookie",
+        "username",
+        "password",
+        "headers",
+        "cookie_name",
+        "token",
+        "token_expires_at",
+    ):
         if key in values:
             updates[f"credentials.{site}.{key}"] = values[key]
     if updates:
@@ -373,7 +415,15 @@ def save_verified_site_credentials(
     updates: dict[str, Any] = {}
     if method:
         updates[f"{prefix}.method"] = method
-    for key in ("cookie", "username", "password", "headers", "cookie_name"):
+    for key in (
+        "cookie",
+        "username",
+        "password",
+        "headers",
+        "cookie_name",
+        "token",
+        "token_expires_at",
+    ):
         if key in values:
             updates[f"{prefix}.{key}"] = values[key]
     updates[f"{prefix}.verified"] = True

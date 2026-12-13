@@ -245,6 +245,42 @@ def test_empty_profile_blocks_everything_until_it_is_filled():
     assert "/profile" in dec.reason
 
 
+def test_skill_name_glosses_do_not_hide_a_match():
+    flt = ProjectFilter(
+        FiltersConfig(require_budget=False),
+        profile_skills=["داده کاوی", "Python"],
+    )
+    project = Project(
+        source="ponisha",
+        external_id="765971",
+        title="پروژه داده",
+        skills=["پایتون (Python)", "داده کاوی (Data Mining)"],
+    )
+
+    decision = flt.evaluate(project)
+
+    assert decision.allowed, decision.reason
+    matched, profile_skill, project_skill = flt.match_skill(project)
+    assert matched
+    assert profile_skill in flt.skill_keywords
+    assert project_skill in project.skills
+
+
+def test_a_genuinely_unrelated_skill_still_fails():
+    flt = ProjectFilter(FiltersConfig(require_budget=False), profile_skills=["سئو (SEO)"])
+    project = Project(
+        source="ponisha",
+        external_id="765971",
+        title="پروژه پایتون",
+        skills=["پایتون (Python)"],
+    )
+
+    decision = flt.evaluate(project)
+
+    assert not decision.allowed
+    assert "مهارت" in decision.reason
+
+
 def test_explicit_keywords_override_the_profile():
     flt = ProjectFilter(
         FiltersConfig(skill_keywords=["وردپرس"]),

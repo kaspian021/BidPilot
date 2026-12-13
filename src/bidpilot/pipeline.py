@@ -222,8 +222,16 @@ class BidPipeline:
         return reports
 
     async def run_source(self, source: Source) -> RunReport:
-        with obs.bind(source=source.name), obs.span("source_run", slow=300, source=source.name):
-            return await self._run_source(source)
+        try:
+            with obs.bind(source=source.name), obs.span("source_run", slow=300, source=source.name):
+                return await self._run_source(source)
+        except asyncio.CancelledError:
+            log.warning(
+                "[PIPELINE][CANCELLED] source=%s stage=source_run reason=%s",
+                source.name,
+                obs.stop_reason() or "unspecified",
+            )
+            raise
 
     async def _run_source(self, source: Source) -> RunReport:
         report = RunReport(source=source.name)
@@ -387,14 +395,19 @@ class BidPipeline:
         # cycle with the pricing fallback. Live keeps the rule — a guessed
         # price must never be sent for real.
         defer_budget = not self.live
+        # The site's own skills-filtered list is authoritative: keep the
+        # project even when the local name check cannot confirm the skill.
+        trust_site_skill_filter = bool((project.raw or {}).get("list_skill_filter") == "site")
         decision = active_filter.evaluate(
             project,
             listing_stage=evaluator is self.pre_enrich_filter,
             defer_budget=defer_budget,
+            trust_site_skill_filter=trust_site_skill_filter,
         )
         log.debug(
             "[PIPELINE][FILTER] source=%s id=%s title=%r allowed=%s reason=%r "
-            "require_budget=%s defer_budget=%s require_skill_match=%s profile_skills=%r stage=%s",
+            "require_budget=%s defer_budget=%s require_skill_match=%s site_skill_filter=%s "
+            "skill_note=%s profile_skills=%r stage=%s",
             project.source,
             project.external_id,
             project.title,
@@ -403,6 +416,8 @@ class BidPipeline:
             active_filter.config.require_budget,
             defer_budget,
             active_filter.config.require_skill_match,
+            trust_site_skill_filter,
+            decision.skill_note,
             active_filter.skill_keywords,
             "pre_enrich" if evaluator is self.pre_enrich_filter else "final",
         )
@@ -425,15 +440,24 @@ class BidPipeline:
 
     # -------------------------------------------------------------- one item
     async def process_project(self, project: Project, report: RunReport) -> BidPlan | None:
-        with (
-            obs.bind(project=project.external_id),
-            obs.span("project", slow=120, title=str(project.title)[:60], url=project.url) as sp,
-        ):
-            plan = await self._process_project(project, report)
-            sp["outcome"] = (
-                getattr(getattr(getattr(plan, "result", None), "status", None), "value", None) or "none"
+        try:
+            with (
+                obs.bind(project=project.external_id),
+                obs.span("project", slow=120, title=str(project.title)[:60], url=project.url) as sp,
+            ):
+                plan = await self._process_project(project, report)
+                sp["outcome"] = (
+                    getattr(getattr(getattr(plan, "result", None), "status", None), "value", None) or "none"
+                )
+                return plan
+        except asyncio.CancelledError:
+            log.warning(
+                "[PIPELINE][CANCELLED] source=%s id=%s stage=project reason=%s",
+                project.source,
+                project.external_id,
+                obs.stop_reason() or "unspecified",
             )
-            return plan
+            raise
 
     async def _process_project(self, project: Project, report: RunReport) -> BidPlan | None:
         # 1) Filter first; a rejected/observed project is never persisted.

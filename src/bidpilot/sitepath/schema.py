@@ -38,6 +38,46 @@ class PlaybookError(ValueError):
     """The proposed path is unsafe or malformed."""
 
 
+#: MUI class suffixes. A selector whose class stops in the middle of one of
+#: them («MuiButton-contai») was cut off by the model and matches nothing.
+_MUI_SUFFIXES = (
+    "contained",
+    "outlined",
+    "text",
+    "root",
+    "primary",
+    "secondary",
+    "sizeLarge",
+    "sizeMedium",
+    "sizeSmall",
+    "startIcon",
+    "endIcon",
+    "disabled",
+    "focusVisible",
+)
+_MUI_CLASS_RE = re.compile(r"Mui[A-Za-z0-9]*(?:-[A-Za-z0-9]+)+")
+_TRUNCATED_MIN = 4
+
+
+def truncated_selector(value: str) -> str:
+    """Return the cut-off part of a selector, or "" when it looks complete.
+
+    A truncated class name silently matches nothing, so every learning round that
+    reuses it is wasted. ``MuiButton-contai`` is the real production example.
+    """
+    text = value or ""
+    for match in _MUI_CLASS_RE.finditer(text):
+        token = match.group(0)
+        for part in token.split("-")[1:]:
+            low = part.lower()
+            for suffix in _MUI_SUFFIXES:
+                if low != suffix.lower() and len(low) >= _TRUNCATED_MIN and suffix.lower().startswith(low):
+                    return token
+    if re.search(r"[.#][\w-]+-$", text):
+        return text[-40:]
+    return ""
+
+
 def check_selector(value: str) -> str:
     value = (value or "").strip()
     if not value or len(value) > 200:
@@ -46,6 +86,9 @@ def check_selector(value: str) -> str:
         raise ValueError(f"selector has unsafe characters: {value[:40]!r}")
     if _SECRET_LIKE.search(value):
         raise ValueError("selector looks like it contains a secret")
+    cut = truncated_selector(value)
+    if cut:
+        raise ValueError(f"selector is cut off mid-name ({cut!r}); give the complete class name")
     return value
 
 

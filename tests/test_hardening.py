@@ -50,6 +50,8 @@ def make_config() -> AppConfig:
 
 def make_source(**settings) -> ParscodersSource:
     settings.setdefault("http", {"request_delay_seconds": 0})
+    # These tests cover the HTTP/form contract; proposal text rules are tested in test_site_parity.py.
+    settings.setdefault("proposal", {"validation": {"min_description_chars": 0}})
     return ParscodersSource(settings=settings, config=make_config(), secrets=Secrets(_env_file=None))
 
 

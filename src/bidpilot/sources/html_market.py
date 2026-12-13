@@ -1593,6 +1593,12 @@ class HtmlMarketSource(Source):
             search.user_id or "-",
             "site" if site_skill_filter else "local",
         )
+        if not site_skill_filter:
+            log.info(
+                "[MARKET][SKILL-FILTER] source=%s mode=local reason=no_site_skill_filter "
+                "fallback=profile_skill_name_match",
+                self.name,
+            )
         for page in range(1, max_pages + 1):
             page_target = path if page == 1 else with_page_param(path, page_param, page)
             try:

@@ -165,7 +165,9 @@ def test_featured_is_refused_unless_the_config_allows_it():
     assert any("ویژه" in error for error in plan.errors)
     assert plan.notes  # the reason is visible to the user
 
-    allowed = build_plan(settings(featured=True, featured_allowed=True), project(), base_description=GOOD_TEXT)
+    allowed = build_plan(
+        settings(featured=True, featured_allowed=True), project(), base_description=GOOD_TEXT
+    )
     assert allowed.featured is True and allowed.ok
 
 

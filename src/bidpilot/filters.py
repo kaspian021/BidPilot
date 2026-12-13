@@ -257,8 +257,7 @@ class ProjectFilter:
         if availability in ("awarded", "closed"):
             return FilterDecision(
                 False,
-                str(raw.get("proposal_availability_reason") or "")
-                or "این پروژه پیشنهاد تازه نمی‌پذیرد.",
+                str(raw.get("proposal_availability_reason") or "") or "این پروژه پیشنهاد تازه نمی‌پذیرد.",
             )
 
         # AI page-text extraction can assign a neighboring project's title,

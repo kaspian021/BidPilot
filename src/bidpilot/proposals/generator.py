@@ -416,8 +416,7 @@ class ProposalGenerator:
                 # The single repair pass failed: skip this project with the
                 # reason instead of looping or sending a banned text.
                 raise ProposalError(
-                    "متن پیشنهاد بعد از یک بار اصلاح همچنان مورد ممنوع دارد؛ "
-                    "پروژه با همین دلیل رد می‌شود."
+                    "متن پیشنهاد بعد از یک بار اصلاح همچنان مورد ممنوع دارد؛ پروژه با همین دلیل رد می‌شود."
                 )
             failures.append(f"{provider.id}: " + "؛ ".join(final_report.issues))
 
@@ -469,9 +468,7 @@ class ProposalGenerator:
         self, text: str, amount: int, hide_price: bool, rules: dict | None = None
     ) -> ValidationReport:
         """Normal validation plus the site's own banned patterns."""
-        report = validate_proposal(
-            text, self.settings, amount, hide_price=hide_price, profile=self.profile
-        )
+        report = validate_proposal(text, self.settings, amount, hide_price=hide_price, profile=self.profile)
         for entry in (rules or {}).get("banned") or []:
             try:
                 name, pattern = str(entry[0]), str(entry[1])

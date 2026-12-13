@@ -416,9 +416,7 @@ async def submit_proposal_modal(
                             trigger=trigger_kind or label,
                             url=_path(str(page.url)),
                         )
-                    if not trigger_kind and parser.find_proposal_login_link(
-                        html, str(page.url)
-                    ):
+                    if not trigger_kind and parser.find_proposal_login_link(html, str(page.url)):
                         # No trigger because the page is logged out, not because
                         # the project refuses proposals: say which one it is.
                         log.warning(
@@ -582,9 +580,7 @@ async def submit_proposal_modal(
                     await _fill_field(page, "[data-bidpilot-field='amount']", "amount", str(int(amount)))
                     if days not in (None, "") and marked.get("days"):
                         try:
-                            await _fill_field(
-                                page, "[data-bidpilot-field='days']", "days", str(int(days))
-                            )
+                            await _fill_field(page, "[data-bidpilot-field='days']", "days", str(int(days)))
                         except Exception as exc:  # noqa: BLE001 - an optional field
                             log.warning(
                                 "[BID][MODAL-FILL] source=%s id=%s field=days error_type=%s",
@@ -735,9 +731,9 @@ async def submit_proposal_modal(
                 type(exc).__name__,
                 clicked,
             )
-            transient = isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "Timeout" in type(
-                exc
-            ).__name__
+            transient = (
+                isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "Timeout" in type(exc).__name__
+            )
             return _result(
                 False,
                 "اجرای پنجرهٔ فرم پیشنهاد با خطای مرورگر متوقف شد"

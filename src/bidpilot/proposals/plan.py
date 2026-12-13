@@ -207,8 +207,7 @@ def should_skip(settings: ProposalSettings, project: Any) -> str:
         low, _high = _budget_bounds(project)
         if low is not None and low < settings.min_budget:
             return (
-                f"بودجه‌ی اعلام‌شده ({low:,}) از حداقل {settings.min_budget:,} کمتر است؛ "
-                "پیشنهاد فرستاده نشد."
+                f"بودجه‌ی اعلام‌شده ({low:,}) از حداقل {settings.min_budget:,} کمتر است؛ پیشنهاد فرستاده نشد."
             )
     return ""
 
@@ -246,9 +245,7 @@ def validate_plan(
     if not text:
         errors.append("متن پیشنهاد خالی است.")
     elif settings.min_description_chars > 0 and len(text) < settings.min_description_chars:
-        errors.append(
-            f"متن پیشنهاد کوتاه‌تر از {settings.min_description_chars} نویسه است."
-        )
+        errors.append(f"متن پیشنهاد کوتاه‌تر از {settings.min_description_chars} نویسه است.")
     # The site profile owns its own text rules (contact details, banned
     # phrases); the core only carries what the config asked for.
     if extra_issues:
@@ -284,9 +281,7 @@ def build_plan(
     if settings.milestones:
         plan.notes.append("پرداخت امن/مرحله‌ای روشن شد؛ به‌طور پیش‌فرض خاموش است.")
     extra = list(text_issues(plan.description)) if callable(text_issues) else []
-    plan.errors = validate_plan(
-        plan, settings, project, already_bid=already_bid, extra_issues=extra
-    )
+    plan.errors = validate_plan(plan, settings, project, already_bid=already_bid, extra_issues=extra)
     return plan
 
 

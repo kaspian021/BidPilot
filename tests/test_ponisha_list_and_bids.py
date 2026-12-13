@@ -117,7 +117,10 @@ async def test_a_project_already_bid_on_is_skipped():
         return httpx.Response(200, json={"data": [{"project_id": 765671, "amount": 70000000}]})
 
     respx.get(BIDS_URL).mock(side_effect=bids)
-    source = _source(list=_list_settings(), api={"base_url": "https://api.ponisha.ir/api/v1", "my_bids_path": "/users/me/bids"})
+    source = _source(
+        list=_list_settings(),
+        api={"base_url": "https://api.ponisha.ir/api/v1", "my_bids_path": "/users/me/bids"},
+    )
 
     projects = await source.fetch_projects()
 
@@ -130,7 +133,11 @@ async def test_a_project_already_bid_on_is_skipped():
 async def test_without_a_token_the_list_still_works_and_no_api_call_is_made():
     respx.get(SEARCH_URL).mock(return_value=httpx.Response(200, text=PAGE))
     bids = respx.get(BIDS_URL).mock(return_value=httpx.Response(200, json={"data": []}))
-    source = _source(token="", list=_list_settings(), api={"base_url": "https://api.ponisha.ir/api/v1", "my_bids_path": "/users/me/bids"})
+    source = _source(
+        token="",
+        list=_list_settings(),
+        api={"base_url": "https://api.ponisha.ir/api/v1", "my_bids_path": "/users/me/bids"},
+    )
 
     projects = await source.fetch_projects()
 
@@ -143,7 +150,10 @@ async def test_without_a_token_the_list_still_works_and_no_api_call_is_made():
 async def test_own_bid_request_failure_does_not_break_the_list():
     respx.get(SEARCH_URL).mock(return_value=httpx.Response(200, text=PAGE))
     respx.get(BIDS_URL).mock(return_value=httpx.Response(500))
-    source = _source(list=_list_settings(), api={"base_url": "https://api.ponisha.ir/api/v1", "my_bids_path": "/users/me/bids"})
+    source = _source(
+        list=_list_settings(),
+        api={"base_url": "https://api.ponisha.ir/api/v1", "my_bids_path": "/users/me/bids"},
+    )
 
     projects = await source.fetch_projects()
 

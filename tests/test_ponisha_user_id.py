@@ -24,9 +24,7 @@ from bidpilot.sources.ponisha.adapter import PonishaSource
 from bidpilot.sources.ponisha.next_data import user_id_from_html
 
 ROOT = Path(__file__).resolve().parents[1]
-PONISHA = yaml.safe_load(
-    (ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8")
-)
+PONISHA = yaml.safe_load((ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8"))
 LIST = PONISHA["list"]
 USER_ID = 4277243
 SEARCH_URL = f"https://ponisha.ir/search/projects?filterSkillsByUserId={USER_ID}"

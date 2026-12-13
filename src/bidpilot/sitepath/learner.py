@@ -403,26 +403,20 @@ async def _explore(
                 if banned_hit:
                     if selector not in out.bad_selectors:
                         out.bad_selectors.append(selector)
-                    raise ValueError(
-                        f"{banned_hit!r} posts a NEW project; it is never the proposal trigger"
-                    )
+                    raise ValueError(f"{banned_hit!r} posts a NEW project; it is never the proposal trigger")
                 locator = page.locator(selector)
                 count = await locator.count()
                 if not count:
                     raise ValueError("selector matches nothing on the page")
                 if count > 1:
-                    raise ValueError(
-                        f"selector matches {count} elements; use one that matches exactly one"
-                    )
+                    raise ValueError(f"selector matches {count} elements; use one that matches exactly one")
                 target = locator.first
                 label = await _control_text(target)
                 banned_hit = _forbidden_control(label)
                 if banned_hit:
                     out.bad_selectors.append(selector)
                     banned.append(selector)
-                    raise ValueError(
-                        f"{banned_hit!r} posts a NEW project; it is never the proposal trigger"
-                    )
+                    raise ValueError(f"{banned_hit!r} posts a NEW project; it is never the proposal trigger")
                 await target.wait_for(state="visible", timeout=5_000)
                 await target.click(timeout=bs._STEP_TIMEOUT_MS)
                 await bs._settle_page(page)

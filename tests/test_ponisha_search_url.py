@@ -24,9 +24,7 @@ from bidpilot.sources.ponisha.adapter import PonishaSource
 from bidpilot.sources.ponisha.profile import PROFILE
 
 ROOT = Path(__file__).resolve().parents[1]
-PONISHA = yaml.safe_load(
-    (ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8")
-)
+PONISHA = yaml.safe_load((ROOT / "src/bidpilot/sources/ponisha/config.yaml").read_text(encoding="utf-8"))
 LIST = PONISHA["list"]
 DETAIL = PONISHA["detail"]
 SEARCH_URL = "https://ponisha.ir/search/projects?filterSkillsByUserId=4277243"
@@ -120,9 +118,9 @@ def test_an_awarded_project_from_the_search_page_is_still_skipped():
     project = PROFILE.enrich_detail(AWARDED, projects[0], DETAIL)
 
     assert project.raw["proposal_availability"] == "awarded"
-    decision = ProjectFilter(
-        FiltersConfig(require_skill_match=False), profile_skills=["سئو (SEO)"]
-    ).evaluate(project)
+    decision = ProjectFilter(FiltersConfig(require_skill_match=False), profile_skills=["سئو (SEO)"]).evaluate(
+        project
+    )
     assert not decision.allowed
     assert "انتخاب" in decision.reason  # the same Persian skip reason as before
 

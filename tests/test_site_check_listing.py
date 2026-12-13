@@ -94,7 +94,9 @@ class _ReadyCreds:
 def wired(monkeypatch, tmp_path):
     store = SettingsStore(str(tmp_path / "settings.json"))
     store.update({"marketplace.name": "ponisha"})
-    monkeypatch.setattr(sitecheck, "_site_env", lambda store, config_path: (SimpleNamespace(), SimpleNamespace()))
+    monkeypatch.setattr(
+        sitecheck, "_site_env", lambda store, config_path: (SimpleNamespace(), SimpleNamespace())
+    )
     monkeypatch.setattr(sitecheck, "_source_settings", lambda cfg, site: {"auth": {"mode": "cookie"}})
     monkeypatch.setattr(sitecheck, "site_credentials", lambda name, store=None, **kwargs: _ReadyCreds())
     monkeypatch.setattr(sitecheck, "mark_credentials_verified", lambda *a, **k: None)

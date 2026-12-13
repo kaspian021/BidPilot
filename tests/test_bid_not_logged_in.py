@@ -94,9 +94,7 @@ def _source(client: _Client) -> PonishaSource:
     source = object.__new__(PonishaSource)
     source.name = "ponisha"
     source.settings = SETTINGS
-    source.config = SimpleNamespace(
-        runtime=SimpleNamespace(user_agent=""), data_dir="", profile=None
-    )
+    source.config = SimpleNamespace(runtime=SimpleNamespace(user_agent=""), data_dir="", profile=None)
     source.credentials_present = lambda: True
 
     async def _client():
@@ -329,7 +327,10 @@ async def test_the_modal_stops_at_the_guest_page_before_learning(fake_browser, c
 async def test_after_the_click_the_auth_check_explains_the_missing_fields(fake_browser, caplog):
     page = fake_browser(LOGGED_IN, fields=False)
     caplog.set_level(logging.INFO)
-    answers = [{"state": "logged_in", "evidence": "marker:خروج"}, {"state": "logged_out", "evidence": "login_link"}]
+    answers = [
+        {"state": "logged_in", "evidence": "marker:خروج"},
+        {"state": "logged_out", "evidence": "login_link"},
+    ]
     seen: list[str] = []
 
     def state_hook(html, settings=None):
@@ -388,9 +389,7 @@ async def test_a_logged_in_fixture_fills_the_form_and_never_clicks_submit(fake_b
 def test_the_title_is_cleaned_on_the_form_not_found_path(caplog):
     caplog.set_level(logging.WARNING, logger="bidpilot.sources.html_parser")
 
-    form, _payload = find_bid_form(
-        LOGGED_OUT, SETTINGS["bid"], title_cleaner=PROFILE.clean_title
-    )
+    form, _payload = find_bid_form(LOGGED_OUT, SETTINGS["bid"], title_cleaner=PROFILE.clean_title)
 
     assert form is None
     logged = [record.getMessage() for record in caplog.records if "FORM-NOT-FOUND" in record.getMessage()]

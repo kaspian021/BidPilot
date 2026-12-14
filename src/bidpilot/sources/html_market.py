@@ -1123,10 +1123,14 @@ class HtmlMarketSource(Source):
         """
         from ..filters import ProjectFilter
 
+        profile = self.config.profile
+        skills = getattr(profile, "skills_all", None)
+        if skills is None:
+            skills = getattr(profile, "stack", []) or []
         local = ProjectFilter(
             self.config.filters,
-            profile_skills=list(getattr(self.config.profile, "stack", []) or []),
-            profile_role=str(getattr(self.config.profile, "role", "") or ""),
+            profile_skills=list(skills),
+            profile_role=str(getattr(profile, "role", "") or ""),
         )
         for project in projects:
             raw = dict(project.raw or {})

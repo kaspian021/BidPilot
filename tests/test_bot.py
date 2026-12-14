@@ -511,12 +511,16 @@ async def test_failed_preview_does_not_unlock_live_mode(tmp_path, monkeypatch):
 async def test_filters_command_shows_profile_skills_and_toggles_rules(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     ready_store(store)
-    store.set("profile.stack", ["Flutter", "Dart", "FastAPI"])
-    store.set("profile.role", "برنامه‌نویس موبایل")
+    # The card must show THIS user's skills — a shared profile is never his.
+    store.set("users.777.profile.stack", ["Flutter", "Dart", "FastAPI"])
+    store.set("users.777.profile.role", "برنامه‌نویس موبایل")
+    store.set("profile.stack", ["PHP"])
+    store.set("profile.role", "نقش دیگران")
 
     await service.handle_command("777", "/filters")
     assert "بودجه اجباری" in api.last_text
     assert "flutter" in api.last_text
+    assert "php" not in api.last_text
     assert "تطابق مهارت" in api.last_text
 
     await service._toggle_filter("777", "budget")

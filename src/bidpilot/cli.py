@@ -520,7 +520,8 @@ def login_cmd(
     outcome = _run(main())
     console.print(outcome.message, markup=False)
     if outcome.ok:
-        console.print(f"مسیر فایل نشست: {outcome.storage_path}", markup=False)
+        # soft_wrap: the path must stay copy-paste whole, never broken mid-word.
+        console.print(f"مسیر فایل نشست: {outcome.storage_path}", markup=False, soft_wrap=True)
         console.print("رمز، کد پیامکی و شماره هرگز دیده نشد و ذخیره نشد.", markup=False)
     else:
         console.print("هیچ چیزی ذخیره نشد. می‌توانی دوباره تلاش کنی.", markup=False)

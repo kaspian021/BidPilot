@@ -544,7 +544,9 @@ class ProposalGenerator:
 
         relevance_bits: list[str] = []
         if project.skills:
-            overlap = [s for s in project.skills if any(s.lower() in t.lower() for t in self.profile.stack)]
+            overlap = [
+                s for s in project.skills if any(s.lower() in t.lower() for t in self.profile.skills_all)
+            ]
             if overlap:
                 relevance_bits.append(
                     f"با ابزارهای مورد نیاز این پروژه ({'، '.join(overlap[:3])}) کار کرده‌ام"

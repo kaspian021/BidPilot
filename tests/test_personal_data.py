@@ -123,6 +123,7 @@ def test_shared_files_have_no_personal_values():
         "src/bidpilot/config.py",
         "src/bidpilot/bot.py",
         "src/bidpilot/bot_menu.py",
+        "src/bidpilot/onboarding.py",
         "src/bidpilot/profile_store.py",
         "src/bidpilot/proposals/writer.py",
     ]
@@ -134,6 +135,7 @@ def test_shared_files_have_no_personal_values():
         "KivyMD",
         "TFLite",
         "علی اقبالی",
+        "kaspian021",
     )
     for name in files:
         text = (ROOT / name).read_text(encoding="utf-8")

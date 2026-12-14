@@ -141,14 +141,18 @@ async def login_and_save(
             )
 
         if session is None:
+            if broker.reason == "window_closed":
+                message = "⏳ پنجره مرورگر بسته شد و هیچ چیزی ذخیره نشد.\nهر وقت خواستی دوباره تلاش کن."
+            else:
+                message = (
+                    "⏳ زمان ورود تمام شد. مرورگر بسته شد و هیچ چیزی ذخیره نشد.\n"
+                    "هر وقت خواستی دوباره تلاش کن."
+                )
             return LoginOutcome(
                 site=site,
                 user_id=who,
                 ok=False,
-                message=(
-                    "⏳ زمان ورود تمام شد. مرورگر بسته شد و هیچ چیزی ذخیره نشد.\n"
-                    "هر وقت خواستی دوباره تلاش کن."
-                ),
+                message=message,
                 auth_mode=broker.auth_mode,
                 waited_seconds=timeout,
             )

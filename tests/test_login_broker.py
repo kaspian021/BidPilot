@@ -8,9 +8,13 @@ site profiles (``session.py`` evidence) decide whether the user is signed in.
 from __future__ import annotations
 
 import asyncio
+import http.server
 import json
 import stat
 import sys
+import threading
+import time as real_time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -25,7 +29,12 @@ from bidpilot.credentials import (
     save_verified_site_credentials,
     site_credentials,
 )
-from bidpilot.login_broker import LoginBroker
+from bidpilot.login_broker import (
+    WAIT_SIGNED_IN,
+    WAIT_TIMEOUT,
+    WAIT_WINDOW_CLOSED,
+    LoginBroker,
+)
 from bidpilot.login_service import LoginOutcome, login_and_save
 from bidpilot.settings_store import SettingsStore
 from bidpilot.sources.karlancer.profile import KarlancerProfile
@@ -298,3 +307,159 @@ def test_session_paths_are_built_from_the_user_id_and_never_global(tmp_path):
     assert one.name == "100.json"
     with pytest.raises(ValueError):
         sessions.session_path("../escape", "100", root=tmp_path)
+
+
+# ------------------------------------------------------- a real local site
+# A tiny HTTP server that serves one real HTML page: signed-out at first,
+# signed-in after ``flip_after`` seconds. The waiter polls it over real HTTP
+# with real time — no browser needed to prove detect + save + close + return.
+class _LocalFlipSite:
+    def __init__(self, out_html: str, in_html: str, *, flip_after: float | None):
+        self._out = out_html.encode("utf-8")
+        self._in = in_html.encode("utf-8")
+        self.flip_after = flip_after
+        self.started = real_time.monotonic()
+        site = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - http.server API
+                body = site.body()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:  # keep the test quiet
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.server.server_address
+        self.base_url = f"http://{host}:{port}"
+        self.url = f"{self.base_url}/login"
+
+    def signed_in(self) -> bool:
+        if self.flip_after is None:
+            return False
+        return real_time.monotonic() - self.started >= self.flip_after
+
+    def body(self) -> bytes:
+        return self._in if self.signed_in() else self._out
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class _LiveHtmlPage:
+    """A minimal page over the local site: reads the live HTML each poll and
+    exposes a browser-like storage state that only holds the session cookie
+    once the site itself shows the signed-in page."""
+
+    def __init__(self, site: _LocalFlipSite) -> None:
+        self.site = site
+        self.closed = False
+        self.polls = 0
+        self.visited = ""
+
+    async def goto(self, url: str) -> None:
+        self.visited = url
+
+    async def content(self) -> str:
+        self.polls += 1
+        with urllib.request.urlopen(self.site.url, timeout=5) as response:  # noqa: S310 - local test server
+            return response.read().decode("utf-8")
+
+    async def storage_state(self) -> dict:
+        value = "session-live-111" if self.site.signed_in() else "guest"
+        return {
+            "cookies": [
+                {"name": "PHPSESSID", "value": value, "domain": "127.0.0.1", "path": "/"},
+            ],
+            "origins": [],
+        }
+
+    async def wait(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _site_broker(site: _LocalFlipSite, tmp_path: Path, *, timeout: float) -> LoginBroker:
+    return LoginBroker(
+        profile=profile_for(SETTINGS),
+        base_url=site.base_url,
+        login_url="/login",
+        settings=SETTINGS,
+        timeout_seconds=timeout,
+        poll_seconds=0.2,
+        user_id="111",
+        session_root=tmp_path,
+    )
+
+
+def test_a_local_html_site_that_signs_in_after_a_second_is_detected_saved_and_closed(tmp_path):
+    """The whole waiter against a real local page: it must notice the marker,
+    save the state, close the window and return the session."""
+    site = _LocalFlipSite(SIGNED_OUT, SIGNED_IN, flip_after=1.0)
+    page = _LiveHtmlPage(site)
+    broker = _site_broker(site, tmp_path, timeout=30.0)
+    try:
+        result = asyncio.run(broker.open_and_wait(page=page))
+    finally:
+        site.close()
+
+    assert result is not None, "the signed-in page was never detected"
+    assert broker.reason == WAIT_SIGNED_IN
+    # It really waited for the site to flip — nothing was saved before that.
+    assert result.waited_seconds >= 0.9
+    assert page.polls >= 2
+    assert "session-live-111" in result.cookie_header
+    assert page.closed is True, "the window must close after the save"
+    saved = json.loads(Path(result.storage_path).read_text(encoding="utf-8"))
+    assert any(c["value"] == "session-live-111" for c in saved["cookies"])
+
+
+def test_a_local_html_site_that_never_signs_in_times_out_closes_and_saves_nothing(tmp_path):
+    site = _LocalFlipSite(SIGNED_OUT, SIGNED_IN, flip_after=None)  # never flips
+    page = _LiveHtmlPage(site)
+    broker = _site_broker(site, tmp_path, timeout=1.0)
+    try:
+        result = asyncio.run(broker.open_and_wait(page=page))
+    finally:
+        site.close()
+
+    assert result is None
+    assert broker.reason == WAIT_TIMEOUT
+    assert page.closed is True, "timeout must still close the window"
+    assert not list(tmp_path.rglob("*.json")), "a timeout must save nothing"
+
+
+def test_the_user_closing_the_window_ends_the_wait_and_saves_nothing(tmp_path):
+    class _WindowClosedPage(_LiveHtmlPage):
+        def __init__(self, site: _LocalFlipSite) -> None:
+            super().__init__(site)
+            self.gone = False
+
+        def is_closed(self) -> bool:
+            return self.gone
+
+        async def wait(self, seconds: float) -> None:
+            await asyncio.sleep(seconds)
+            self.gone = True  # the user closes the window during the wait
+
+    site = _LocalFlipSite(SIGNED_OUT, SIGNED_IN, flip_after=None)
+    page = _WindowClosedPage(site)
+    broker = _site_broker(site, tmp_path, timeout=30.0)
+    try:
+        result = asyncio.run(broker.open_and_wait(page=page))
+    finally:
+        site.close()
+
+    assert result is None
+    assert broker.reason == WAIT_WINDOW_CLOSED
+    assert page.closed is True
+    assert not list(tmp_path.rglob("*.json")), "a closed window must save nothing"

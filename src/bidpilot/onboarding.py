@@ -513,11 +513,17 @@ def marketplace_questions(store: SettingsStore) -> list[Question]:
 
 
 def _profile_field(name: str) -> Any:
+    """Empty defaults only — never anyone's role, years or skills.
+
+    A question's previous answer (this user's own) is read from the store by
+    the caller; what is left here must stay blank so a brand-new user starts
+    with nothing instead of inheriting a baked-in value.
+    """
     defaults = {
         "first_name": "",
         "full_name": "",
-        "role": "برنامه‌نویس",
-        "years_experience": 5,
+        "role": "",
+        "years_experience": None,
         "stack": [],
         "highlights": [],
         "portfolio_url": "",
@@ -565,22 +571,32 @@ def _profile_source_default(store: SettingsStore) -> str:
     return _profile_source(store)
 
 
-def _profile_url_prompt(store: SettingsStore) -> str:
-    if _profile_source(store) == "github":
+def profile_url_prompt_for(source: str) -> str:
+    """The url question's wording for one already-chosen profile source."""
+    if str(source or "").strip().lower() == "github":
         return "لینک پروفایل گیت‌هابت را بفرست"
     return "لینک سایت شخصی یا پورتفولیوت را بفرست"
 
 
-def _profile_url_help(store: SettingsStore) -> str:
-    if _profile_source(store) == "github":
+def profile_url_help_for(source: str) -> str:
+    """The url question's help for one already-chosen profile source."""
+    if str(source or "").strip().lower() == "github":
         return (
-            "مثال: https://github.com/kaspian021 — از API عمومی گیت‌هاب (بدون توکن) "
+            "مثال: https://github.com/yourname — از API عمومی گیت‌هاب (بدون توکن) "
             "مخزن‌ها و توضیحاتشان خوانده می‌شود."
         )
     return (
-        "مثال: https://kaspian021.github.io/portfolio — صفحه خوانده و متنش با همان کلید "
+        "مثال: https://yourname.github.io/portfolio — صفحه خوانده و متنش با همان کلید "
         "هوش مصنوعی تحلیل می‌شود. اگر قبلاً پروفایل را ساختی، با /skip رد کن."
     )
+
+
+def _profile_url_prompt(store: SettingsStore) -> str:
+    return profile_url_prompt_for(_profile_source(store))
+
+
+def _profile_url_help(store: SettingsStore) -> str:
+    return profile_url_help_for(_profile_source(store))
 
 
 def profile_questions(store: SettingsStore) -> list[Question]:
@@ -642,6 +658,7 @@ def profile_questions(store: SettingsStore) -> list[Question]:
             prompt="تخصص اصلی‌ات چیست؟",
             stage="profile",
             help="مثال: برنامه‌نویس فول‌استک، متخصص وردپرس، طراح UI/UX",
+            optional=True,
             dynamic_default=lambda s: s.get("profile.role") or _profile_field("role"),
             when=lambda s: _profile_source(s) == "manual",
         ),
@@ -651,6 +668,7 @@ def profile_questions(store: SettingsStore) -> list[Question]:
             kind="int",
             stage="profile",
             validator=_validate_years,
+            optional=True,
             dynamic_default=lambda s: s.get("profile.years_experience") or _profile_field("years_experience"),
             when=lambda s: _profile_source(s) == "manual",
         ),
@@ -1857,6 +1875,8 @@ __all__ = [
     "preview_proof",
     "preview_proof_text",
     "profile_questions",
+    "profile_url_help_for",
+    "profile_url_prompt_for",
     "readiness",
     "run_terminal_wizard",
     "save_chat_id",

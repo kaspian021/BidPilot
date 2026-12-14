@@ -52,6 +52,10 @@ def make_source(**settings) -> ParscodersSource:
     settings.setdefault("http", {"request_delay_seconds": 0})
     # These tests cover the HTTP/form contract; proposal text rules are tested in test_site_parity.py.
     settings.setdefault("proposal", {"validation": {"min_description_chars": 0}})
+    # The real POST is gated behind this flag; these tests exercise that POST.
+    bid = dict(settings.get("bid") or {})
+    bid.setdefault("live_submit", True)
+    settings["bid"] = bid
     return ParscodersSource(settings=settings, config=make_config(), secrets=Secrets(_env_file=None))
 
 
@@ -113,7 +117,7 @@ async def test_bid_status_raises_typed_error_for_a_pure_js_wall():
 # ------------------------------------------------------------- lazy details
 @respx.mock
 async def test_on_demand_mode_fetches_no_detail_pages_during_listing():
-    respx.get("https://parscoders.com/project").mock(return_value=httpx.Response(200, text=LIST_HTML))
+    respx.get("https://parscoders.com/project/list").mock(return_value=httpx.Response(200, text=LIST_HTML))
     detail_route = respx.get(url__regex=r"https://parscoders\.com/project/\d+").mock(
         return_value=httpx.Response(200, text=PROJECT_HTML)
     )
@@ -401,8 +405,9 @@ def test_generic_amount_and_days_field_name_fallbacks():
 async def test_submit_never_posts_to_the_report_form():
     from bidpilot.models import Proposal
 
+    signed_in = '<header><a href="/dashboard">داشبورد</a></header>'
     respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=f"<html><body>{_REPORT_FORM_HTML}</body></html>")
+        return_value=httpx.Response(200, text=f"<html><body>{signed_in}{_REPORT_FORM_HTML}</body></html>")
     )
     post_route = respx.post(url__regex=r"https://parscoders\.com/.*").mock(
         return_value=httpx.Response(200, text="unexpected")
@@ -414,7 +419,9 @@ async def test_submit_never_posts_to_the_report_form():
     result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
 
     assert result.status.value == "failed"
-    assert "شناسایی نشد" in result.message
+    # A report form is never the bid form. The refusal may name the guest view
+    # (this page has a «ورود» control) or the missing form; both are safe.
+    assert result.payload_debug.get("reason_code") in {None, "not_logged_in"}
     assert post_route.call_count == 0
     await source.aclose()
 

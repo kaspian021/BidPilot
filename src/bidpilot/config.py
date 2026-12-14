@@ -27,15 +27,26 @@ log = logging.getLogger(__name__)
 class Profile(BaseModel):
     """Who the bid speaks for. Everything the LLM is allowed to claim lives here."""
 
-    first_name: str = "نام شما"
-    full_name: str = "نام و نام خانوادگی شما"
-    role: str = "برنامه‌نویس فول‌استک"
-    years_experience: int = 5
-    stack: list[str] = Field(default_factory=lambda: ["Python", "Django", "FastAPI", "React"])
+    first_name: str = ""
+    full_name: str = ""
+    role: str = ""
+    years_experience: int = 0
+    #: main tools this user typed; empty until the user registers them
+    stack: list[str] = Field(default_factory=list)
+    #: skills this user typed; separate from tools on purpose
+    skills: list[str] = Field(default_factory=list)
+    #: work areas (app, web, bot, …) chosen by this user
+    fields: list[str] = Field(default_factory=list)
+    #: one-line self introduction written by this user
+    intro: str = ""
+    #: one honest line about real work; optional
+    proof: str = ""
     highlights: list[str] = Field(default_factory=list)
     signature: str = ""
     portfolio_url: str = ""
-    tone: str = "حرفه‌ای، صمیمی، بدون اغراق"
+    #: this user's fallback price when a project states no budget; 0 = unset
+    default_amount: int = 0
+    tone: str = ""
     forbidden_claims: list[str] = Field(
         default_factory=lambda: ["تضمین رتبه یک گوگل", "پشتیبانی ۲۴ ساعته رایگان", "تخفیف ویژه"]
     )
@@ -48,19 +59,28 @@ class Profile(BaseModel):
         "programmer",
     )
 
+    @property
+    def skills_all(self) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for value in [*self.skills, *self.stack]:
+            text = str(value or "").strip()
+            if text and text.casefold() not in seen:
+                seen.add(text.casefold())
+                out.append(text)
+        return out
+
     def problems(self) -> list[str]:
         """Human-readable list of things that must be fixed before going live."""
         issues: list[str] = []
         for field in ("first_name", "full_name", "role"):
             value = (getattr(self, field) or "").strip()
             if not value or any(pl in value.lower() for pl in self.PLACEHOLDERS):
-                issues.append(f"{field} در پروفایل پر نشده است (bidpilot setup یا config/profile.yaml).")
-        if not self.stack:
-            issues.append("حداقل یک تکنولوژی در stack بنویسید.")
-        if not self.highlights:
-            issues.append("حداقل یک نمونه‌کار/دستاورد در highlights بنویسید (متن پیشنهاد به آن نیاز دارد).")
-        if self.years_experience <= 0:
-            issues.append("years_experience باید بزرگ‌تر از صفر باشد.")
+                issues.append(f"{field} در پروفایل پر نشده است (از تنظیمات پروفایل پر کن).")
+        if not self.skills_all:
+            issues.append("مهارتی ثبت نشده؛ از تنظیمات پروفایل مهارت‌هایت را بنویس.")
+        if self.years_experience < 0:
+            issues.append("years_experience نمی‌تواند منفی باشد.")
         return issues
 
     @property
@@ -68,10 +88,11 @@ class Profile(BaseModel):
         return "، ".join(self.stack[:4])
 
     def intro_line(self) -> str:
-        years = (
-            f"{self.years_experience} سال تجربه" if self.years_experience else "تجربه اجرای پروژه‌های مشابه"
-        )
-        return f"من {self.first_name} هستم، {self.role} با {years} در {self.stack_short}."
+        if not (self.first_name or self.role or self.stack):
+            return ""
+        years = f"{self.years_experience} سال تجربه" if self.years_experience else ""
+        parts = [part for part in (self.role, years, self.stack_short) if part]
+        return f"من {self.first_name or 'برنامه‌نویس'} هستم، {'، '.join(parts)}."
 
 
 class RuntimeConfig(BaseModel):
@@ -214,6 +235,8 @@ class AppConfig(BaseModel):
     notifications: TelegramConfig = Field(default_factory=TelegramConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     sources: list[SourceConfig] = Field(default_factory=list)
+    #: job boards are separate from marketplaces: they are read, never bid
+    jobs: list[SourceConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _sane_proposal_limits(self) -> AppConfig:
@@ -235,6 +258,13 @@ class AppConfig(BaseModel):
         for src in self.sources:
             if src.type == type_name:
                 return src
+        return None
+
+    def job_source(self, type_name: str) -> SourceConfig | None:
+        """One job board entry from the ``jobs`` section (disabled boards included)."""
+        for entry in self.jobs:
+            if entry.type == type_name:
+                return entry
         return None
 
 
@@ -259,14 +289,6 @@ class Secrets(BaseSettings):
     parscoders_cookie: str | None = Field(
         default=None,
         validation_alias=AliasChoices("PARSOCODERS_COOKIE", "PARSCODERS_COOKIE"),
-    )
-    parscoders_username: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("PARSOCODERS_USERNAME", "PARSCODERS_USERNAME"),
-    )
-    parscoders_password: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("PARSOCODERS_PASSWORD", "PARSCODERS_PASSWORD"),
     )
     database_url: str | None = None
 
@@ -431,7 +453,7 @@ def secrets_from_store(base: Secrets, store: SettingsStore) -> Secrets:
     elif api_key:
         updates["llm_api_key"] = api_key
 
-    for field in ("username", "password", "cookie"):
+    for field in ("cookie",):
         value = store.get(f"credentials.parscoders.{field}")
         if value:
             updates[f"parscoders_{field}"] = value

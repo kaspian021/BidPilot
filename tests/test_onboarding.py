@@ -117,8 +117,7 @@ def test_readiness_and_status(tmp_path):
             "telegram.chat_ids": ["42"],
             "llm.provider": "groq",
             "llm.api_key": "k",
-            "credentials.parscoders.username": "u",
-            "credentials.parscoders.password": "p",
+            "credentials.parscoders.cookie": "PHPSESSID=session",
             "proposal.tone": "رسمی",
             "setup.completed": True,
         }
@@ -197,7 +196,6 @@ def test_terminal_wizard_saves_answers(tmp_path, monkeypatch):
     assert store.get("telegram.chat_ids") == ["987654"]
     assert store.get("llm.provider") == "gemini"
     assert store.get("llm.api_key") == "key-123"
-    assert store.get("credentials.parscoders.username") is None
     assert store.get("profile.stack") == ["Python", "Django"]
     assert store.get("proposal.tone") == onboarding.TONE_CHOICES[0].value
     assert store.get("runtime.submit_mode") == "dry_run"
@@ -210,8 +208,7 @@ def test_llm_is_recommended_not_required_for_setup_completion(tmp_path):
         {
             "telegram.bot_token": "1:x",
             "telegram.chat_ids": ["42"],
-            "credentials.parscoders.username": "u",
-            "credentials.parscoders.password": "p",
+            "credentials.parscoders.cookie": "PHPSESSID=session",
             "profile.full_name": "سارا محمدی",
         }
     )

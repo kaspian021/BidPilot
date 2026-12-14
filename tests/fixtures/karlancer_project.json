@@ -1,0 +1,21 @@
+{
+  "status": "success",
+  "data": {
+    "id": 347996,
+    "code": "376r3r9nm894",
+    "title": "طراحی قالب فروشگاهی با کالا",
+    "description": "یک قالب فروشگاهی وردپرسی با کالا و ووکامرس لازم داریم. طراحی فارسی و راست‌چین باشد.",
+    "max_budget": 25000000,
+    "min_budget": 15000000,
+    "rate": null,
+    "url": "https://www.karlancer.com/projects/قالب-فروشگاهی-باکالا-376r3r9nm894",
+    "breadcrumbs": [
+      {"title": "طراحی سایت و برنامه‌نویسی"},
+      {"title": "طراحی قالب"}
+    ],
+    "skills": [
+      {"title": "وردپرس (WordPress)"},
+      {"title": "ووکامرس"}
+    ]
+  }
+}

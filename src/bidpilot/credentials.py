@@ -6,8 +6,6 @@ own login material, stored under a stable, dotted key:
 
     credentials.<site>.method     "cookie" | "credentials" | "none"
     credentials.<site>.cookie     raw cookie header, e.g. "PHPSESSID=abc"
-    credentials.<site>.username
-    credentials.<site>.password
     credentials.<site>.headers    extra HTTP headers (dict)
     credentials.<site>.token      Bearer JWT captured from the site's own browser
     credentials.<site>.token_expires_at  its `exp` (epoch seconds)
@@ -16,10 +14,9 @@ own login material, stored under a stable, dotted key:
 
 All secret values are encrypted at rest by the settings store
 (:mod:`bidpilot.vault`); this module only ever sees plain values in memory.
-A stored password is only *kept* as a verified credential after a real login
-test succeeds — see :func:`mark_credentials_verified` and the bot flow that
-discards an unverified password when the test fails.  Once verified, the
-runner reuses the credential and never asks for the login method again.
+There is no password, one-time code or phone field anywhere in this module.
+A session is only ever the cookie header (or token) saved after the user signs
+in himself in a real browser — see :mod:`bidpilot.login_broker`.
 
 Nothing here is site-specific: adding a marketplace never means touching this
 module. Legacy ``.env`` values (``PARSOCODERS_COOKIE`` …) are still honoured as
@@ -36,7 +33,7 @@ from typing import Any
 from .settings_store import SettingsStore, get_store
 
 DEFAULT_COOKIE_NAME = "PHPSESSID"
-METHODS = ("cookie", "credentials", "none")
+METHODS = ("cookie", "token", "none")
 
 
 def parse_cookie_header(raw: str | None, cookie_name: str = DEFAULT_COOKIE_NAME) -> dict[str, str]:
@@ -65,8 +62,6 @@ class SiteCredentials:
     site: str
     method: str = "cookie"
     cookie: str | None = None
-    username: str | None = None
-    password: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
     cookie_name: str = DEFAULT_COOKIE_NAME
     #: Bearer token captured in the login browser (the real auth on some sites)
@@ -87,8 +82,8 @@ class SiteCredentials:
         """True when the robot can authenticate with what we have."""
         if self.method == "none":
             return True
-        if self.method == "credentials":
-            return bool(self.username and self.password)
+        if self.method == "token":
+            return self.has_token
         return bool(self.cookie)
 
     @property
@@ -115,10 +110,8 @@ class SiteCredentials:
         if self.method == "none":
             return "بدون نیاز به ورود"
         mark = " (ورود تأییدشده 🔐)" if self.verified else ""
-        if self.method == "credentials":
-            if self.username and self.password:
-                return f"نام کاربری: {self.username} ✅{mark}"
-            return "نام کاربری/رمز ثبت نشده ❌"
+        if self.method == "token":
+            return f"توکن مرورگر ثبت شده ✅{mark}" if self.has_token else "توکن ثبت نشده ❌"
         if self.cookie:
             return f"کوکی ثبت شده ✅{mark}"
         return "کوکی ثبت نشده ❌"
@@ -128,7 +121,6 @@ class SiteCredentials:
             "site": self.site,
             "method": self.method,
             "ready": self.ready,
-            "username": self.username,
             "has_cookie": bool(self.cookie),
             "verified": self.verified,
         }
@@ -204,22 +196,16 @@ def site_credentials(
         per_prefix = f"users.{chat}.credentials.{site}"
         own_method = _clean(store.get(f"{per_prefix}.method"))
         own_cookie = _clean(store.get(f"{per_prefix}.cookie"))
-        own_user = _clean(store.get(f"{per_prefix}.username"))
-        own_password = _clean(store.get(f"{per_prefix}.password"))
-        if own_method or own_cookie or own_user:
+        if own_method or own_cookie or store.get(f"{per_prefix}.token"):
             method = own_method or method_default
             headers = store.get(f"{per_prefix}.headers") or {}
             cookie_name = _clean(store.get(f"{per_prefix}.cookie_name")) or DEFAULT_COOKIE_NAME
             if method not in METHODS:
                 method = method_default
-            if method == "cookie" and not own_cookie and own_user and own_password:
-                method = "credentials"
             return SiteCredentials(
                 site=site,
                 method=method,
                 cookie=own_cookie,
-                username=own_user,
-                password=own_password,
                 headers=dict(headers) if isinstance(headers, Mapping) else {},
                 cookie_name=cookie_name,
                 token=_clean(store.get(f"{per_prefix}.token")),
@@ -237,8 +223,6 @@ def site_credentials(
 
     method = _clean(store.get(f"{prefix}.method")) or method_default
     cookie = _clean(store.get(f"{prefix}.cookie"))
-    username = _clean(store.get(f"{prefix}.username"))
-    password = _clean(store.get(f"{prefix}.password"))
     headers = store.get(f"{prefix}.headers") or {}
     cookie_name = _clean(store.get(f"{prefix}.cookie_name")) or DEFAULT_COOKIE_NAME
 
@@ -246,25 +230,17 @@ def site_credentials(
     legacy = legacy or {}
     if site == "parscoders":
         cookie = cookie or _clean(_legacy_value(legacy, "parscoders_cookie"))
-        username = username or _clean(_legacy_value(legacy, "parscoders_username"))
-        password = password or _clean(_legacy_value(legacy, "parscoders_password"))
 
     # environment fallback, e.g. PONISHA_COOKIE / KARLANCER_COOKIE
     env_prefix = site.upper().replace("-", "_")
     cookie = cookie or _clean(os.environ.get(f"{env_prefix}_COOKIE"))
-    username = username or _clean(os.environ.get(f"{env_prefix}_USERNAME"))
-    password = password or _clean(os.environ.get(f"{env_prefix}_PASSWORD"))
 
     if method not in METHODS:
         method = method_default
-    if method == "cookie" and not cookie and username and password:
-        method = "credentials"
     return SiteCredentials(
         site=site,
         method=method,
         cookie=cookie,
-        username=username,
-        password=password,
         headers=dict(headers) if isinstance(headers, Mapping) else {},
         cookie_name=cookie_name,
         token=_clean(store.get(f"{prefix}.token")),
@@ -293,8 +269,6 @@ def save_site_credentials(
         updates[f"credentials.{site}.method"] = method
     for key in (
         "cookie",
-        "username",
-        "password",
         "headers",
         "cookie_name",
         "token",
@@ -323,7 +297,7 @@ def _verified_prefixes(store: SettingsStore, site: str, chat_id: str | int | Non
     prefixes: list[str] = []
     if chat_id is not None and str(chat_id).strip():
         per = f"users.{str(chat_id).strip()}.credentials.{site}"
-        if any(store.get(f"{per}.{f}") for f in ("method", "cookie", "username", "password")):
+        if any(store.get(f"{per}.{f}") for f in ("method", "cookie", "token")):
             prefixes.append(per)
         if not is_owner_chat(store, chat_id):
             return prefixes
@@ -336,9 +310,9 @@ def mark_credentials_verified(
 ) -> None:
     """Record that a live login test just succeeded for the stored credential.
 
-    From this point the runner reuses the (encrypted) credential and the user
-    is never asked for the login method / password again, until the material
-    itself changes (which invalidates the mark) or the session really dies.
+    From this point the runner reuses the (encrypted) session and the user is
+    never asked to sign in again, until the material itself changes (which
+    invalidates the mark) or the session really dies.
     """
     from datetime import datetime, timezone
 
@@ -368,22 +342,6 @@ def invalidate_credentials_verification(
         )
 
 
-def discard_unverified_password(store: SettingsStore, site: str, *, chat_id: str | int | None = None) -> bool:
-    """Drop a password whose login test failed (username is kept for a retry).
-
-    Implements "we only *store* the password once we have proved it works":
-    an unproven password never stays on disk after its failed test.
-    """
-    removed = False
-    for prefix in _verified_prefixes(store, site, chat_id):
-        if store.get(f"{prefix}.verified"):
-            continue
-        if store.get(f"{prefix}.password"):
-            store.delete(f"{prefix}.password")
-            removed = True
-    return removed
-
-
 def save_verified_site_credentials(
     store: SettingsStore,
     site: str,
@@ -407,7 +365,7 @@ def save_verified_site_credentials(
         per = f"users.{str(chat_id).strip()}.credentials.{site}"
         prefix = (
             per
-            if any(store.get(f"{per}.{f}") for f in ("method", "cookie", "username"))
+            if any(store.get(f"{per}.{f}") for f in ("method", "cookie", "token"))
             else f"credentials.{site}"
         )
     else:
@@ -417,8 +375,6 @@ def save_verified_site_credentials(
         updates[f"{prefix}.method"] = method
     for key in (
         "cookie",
-        "username",
-        "password",
         "headers",
         "cookie_name",
         "token",
@@ -496,7 +452,6 @@ __all__ = [
     "METHODS",
     "SiteCredentials",
     "clear_site_credentials",
-    "discard_unverified_password",
     "invalidate_credentials_verification",
     "is_owner_chat",
     "mark_credentials_verified",

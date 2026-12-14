@@ -33,16 +33,16 @@ SITES = {
     "parscoders": (
         ParscodersSource,
         parscoders_defaults,
-        "https://parscoders.com/project",
+        "https://parscoders.com/project/list",
         FIXTURES / "sample_list.html",
         {"12345", "12346", "12347"},
     ),
     "karlancer": (
         KarlancerSource,
         karlancer_defaults,
-        "https://karlancer.com/projects",
-        FIXTURES / "karlancer_list.html",
-        {"5001", "5002"},
+        "https://www.karlancer.com/search",
+        FIXTURES / "karlancer_search.html",
+        {"376r3r9nm894", "9x2k1m4q7b"},
     ),
 }
 
@@ -56,7 +56,15 @@ def _config() -> AppConfig:
 
 def _make(site: str, **settings):
     cls = SITES[site][0]
-    base = {"discovery": {"mode": "selectors"}, "list": {"detail_mode": "off", "max_pages": 1}}
+    base = {
+        "discovery": {"mode": "selectors"},
+        "list": {"detail_mode": "off", "max_pages": 1},
+        "bid": {},
+    }
+    # The real POST is gated behind live_submit; this file covers the shared
+    # plan/filter flow, so only the site that is tested here unlocks it.
+    if site == "parscoders":
+        base["bid"] = {"live_submit": True}
     for key, value in settings.items():
         base.setdefault(key, {}).update(value) if isinstance(value, dict) else base.update({key: value})
     return cls(settings=base, config=_config(), secrets=Secrets(_env_file=None))

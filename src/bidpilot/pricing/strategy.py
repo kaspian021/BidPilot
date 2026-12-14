@@ -56,7 +56,7 @@ class MidpointRoundStrategy(PricingStrategy):
         self,
         ratio: float = 0.5,
         min_step: int = 5_000,
-        default_amount: int = 2_000_000,
+        default_amount: int = 0,
         round_down_only: bool = False,
         **options: object,
     ) -> None:
@@ -169,7 +169,7 @@ class AISearchStrategy(PricingStrategy):
         self,
         ratio: float = 0.5,
         min_step: int = 5_000,
-        default_amount: int = 2_000_000,
+        default_amount: int = 0,
         llm_provider: object | None = None,
         llm_config: object | None = None,
         **options: object,
@@ -273,7 +273,7 @@ class PricingConfig(BaseModel):
     strategy: str = "midpoint_round"
     ratio: float = 0.5
     min_step: int = 5_000
-    default_amount: int = 2_000_000
+    default_amount: int = 0
     min_project_budget: int | None = 300_000
     max_project_budget: int | None = None
     delivery_days: int = 14

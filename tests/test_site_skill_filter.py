@@ -84,6 +84,7 @@ async def test_a_site_filtered_list_is_stamped_and_kept(caplog):
     assert "mode=site" in log_text
     # Every card is kept; the local check is only a flag.
     assert log_text.count("decision=keep") >= 2
+    assert "reason=site_list_trusted" in log_text
     # «پایتون (Python)» matches the profile's «Python» after normalisation.
     assert "id=765971" in log_text and "local_match=yes" in log_text
 

@@ -291,7 +291,8 @@ api:
 auth:
   # where the AI-guided login (ورود هوشمند) starts; the shape of the form is learned, not configured
   login_url: "/users/login"
-  # "cookie" = کوکی مرورگر (پیشنهادی) | "credentials" = نام کاربری و رمز
+  # چقدر مرورگر منتظر ورود کاربر بماند (ثانیه). در پایان، هیچ چیزی ذخیره نمی‌شود.
+  timeout_seconds: 300
   # دستگاه‌ها را در تلگرام با /market وارد کن؛ نیازی به ویرایش این فایل نیست.
   mode: "cookie"
   cookie_name: "PHPSESSID"
@@ -310,6 +311,4 @@ auth:
 
   login_path: "/login"
   submit_path: "/login"
-  username_field: "username"
-  password_field: "password"
   parse_hidden: true

@@ -80,6 +80,8 @@ PROJECT_503 = """
 PAGES = {
     "/": HOME,
     "/project": MATCHED_LIST,
+    # the shipped list path of the site (config.yaml: list.path)
+    "/project/list": MATCHED_LIST,
     "/project/only-available/1": ALL_LIST,
     "/profile/kaspian": "<html><title>پروفایل من</title><body>مهارت‌ها: Flutter, C#</body></html>",
     "/project/501/flutter-shop": PROJECT_501,

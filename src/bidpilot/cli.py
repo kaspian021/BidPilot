@@ -431,6 +431,276 @@ def probe_page_cmd(
         console.print("  هیچ فیلد شبیه بودجه/قیمت در __NEXT_DATA__ نیست.")
 
 
+@app.command("check-form")
+def check_form_cmd(
+    project: str = typer.Option(..., "--project", "-p", help="نشانی کامل صفحه‌ی یک پروژه"),
+    site: str | None = typer.Option(None, "--site", "-s", help="سایت (پیش‌فرض: سایت فعال)"),
+    config: str = CONFIG_OPTION,
+    headless: bool = typer.Option(True, "--headless/--headed", help="نمایش مرورگر"),
+    timeout: int = typer.Option(45, "--timeout", help="مهلت بازشدن صفحه (ثانیه)"),
+) -> None:
+    """خواندن فرم پیشنهاد یک پروژه در مرورگر — بدون هیچ کلیک ثبت.
+
+    فقط این چهار چیز چاپ می‌شود: نشانی صفحه، بازشدن پنجره، نام فیلدها و متن
+    دکمه‌ی ثبت. دکمه‌ی نهایی هرگز فشرده نمی‌شود.
+
+    مثال:
+      python -m bidpilot check-form --site ponisha --project https://ponisha.ir/project/765971
+    """
+    from urllib.parse import urlsplit
+
+    from . import form_check
+    from .config import get_secrets
+    from .sources import available_sources, create_source
+
+    cfg = _load(config)
+    name = site or _active_site(get_store())
+    if name not in available_sources():
+        raise typer.BadParameter(f"سایت «{name}» ثبت نشده است. یکی از: {', '.join(available_sources())}")
+    target = (project or "").strip()
+    parsed = urlsplit(target)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise typer.BadParameter("نشانی پروژه باید کامل و با https:// شروع شود.")
+    settings = _site_settings(cfg, name)
+    source = create_source(name, settings, cfg, get_secrets())
+    base = urlsplit(str(getattr(source, "base_url", "") or "")).hostname or ""
+    if base and (parsed.hostname or "").casefold() != base.casefold():
+        raise typer.BadParameter(f"این نشانی به دامنه‌ی «{name}» ({base}) تعلق ندارد.")
+
+    async def main() -> dict[str, Any]:
+        try:
+            return await form_check.collect_snapshot(
+                target,
+                source.site_profile,
+                headless=headless,
+                timeout_ms=max(10, int(timeout)) * 1000,
+            )
+        finally:
+            await source.aclose()
+
+    snapshot = _run(main())
+    for line in form_check.report_lines(snapshot):
+        console.print(line, markup=False)
+
+
+@app.command("login")
+def login_cmd(
+    site: str | None = typer.Option(None, "--site", "-s", help="سایت (پیش‌فرض: سایت فعال)"),
+    config: str = CONFIG_OPTION,
+    headed: bool = typer.Option(True, "--headed/--headless", help="نمایش پنجرهٔ مرورگر"),
+    user: str = typer.Option("local", "--user", help="شناسهٔ کاربر محلی برای جدا بودن فایل نشست"),
+    timeout: int | None = typer.Option(None, "--timeout", help="مهلت ورود (ثانیه)"),
+) -> None:
+    """بازکردن صفحهٔ ورود واقعی سایت و ذخیرهٔ نشست پس از ورود خودِ کاربر.
+
+    رمز، کد پیامکی و شماره هرگز خوانده یا ذخیره نمی‌شود؛ فقط کوکی/توکن نشست
+    در پوشهٔ داده‌ها (git-ignored) برای همین کاربر نگه داشته می‌شود.
+
+    مثال:
+      python -m bidpilot login --site parscoders --headed
+    """
+    from .login_service import login_and_save
+
+    cfg = _load(config)
+    name = site or _active_site(get_store())
+    if name not in available_sources():
+        raise typer.BadParameter(f"سایت «{name}» ثبت نشده است. یکی از: {', '.join(available_sources())}")
+
+    async def main():
+        return await login_and_save(
+            name,
+            user,
+            config=cfg,
+            secrets=get_secrets(),
+            store=get_store(),
+            headed=headed,
+            timeout_seconds=float(timeout) if timeout else None,
+        )
+
+    outcome = _run(main())
+    console.print(outcome.message, markup=False)
+    if outcome.ok:
+        console.print(f"مسیر فایل نشست: {outcome.storage_path}", markup=False)
+        console.print("رمز، کد پیامکی و شماره هرگز دیده نشد و ذخیره نشد.", markup=False)
+    else:
+        console.print("هیچ چیزی ذخیره نشد. می‌توانی دوباره تلاش کنی.", markup=False)
+    if not outcome.ok:
+        raise typer.Exit(code=1)
+
+
+def _job_board_settings(cfg: AppConfig, name: str) -> dict[str, Any]:
+    """YAML defaults of a job board, merged with the ``jobs`` entry in config."""
+    from .sources.jobs_api import get_job_board_class, load_yaml, merge_settings
+
+    cls = get_job_board_class(name)
+    defaults = load_yaml(Path(cls.config_file))
+    entry = cfg.job_source(name)
+    merged = merge_settings(defaults, (entry.settings if entry else {}) or {})
+    if not merged.get("base_url") and getattr(cls, "default_base_url", ""):
+        merged["base_url"] = cls.default_base_url
+    return merged
+
+
+@app.command("jobs")
+def jobs_cmd(
+    site: str = typer.Option(..., "--site", "-s", help="سایت کاریابی (مثلاً jobvision)"),
+    user: str | None = typer.Option(None, "--user", help="شناسهٔ تلگرام کاربر؛ پیش‌فرض: پروفایل مشترک"),
+    limit: int = typer.Option(10, "--limit", "-n", help="حداکثر تعداد آگهی"),
+    config: str = CONFIG_OPTION,
+) -> None:
+    """خواندن آگهی‌های یک سایت کاریابی و چاپ موارد هم‌خوان با مهارت‌های کاربر.
+
+    فقط خواندن و امتیازدهی است؛ هیچ رزومه یا درخواستی ارسال نمی‌شود.
+    هر آگهی در یک خط: عنوان | شرکت | شهر | نشانی | امتیاز | مهارت‌های هم‌خوان
+
+    مثال:
+      python -m bidpilot jobs --site jobvision --user 123456789 --limit 10
+    """
+    from .job_match import match_jobs, skills_for_user
+    from .sources.jobs_api import available_job_boards, create_job_board
+
+    cfg = _load(config)
+    name = str(site or "").strip().lower()
+    if name not in available_job_boards():
+        raise typer.BadParameter(
+            f"سایت کاریابی «{name}» ثبت نشده است. یکی از: {', '.join(available_job_boards())}"
+        )
+    entry = cfg.job_source(name)
+    if entry is not None and not entry.enabled:
+        raise typer.BadParameter(f"سایت کاریابی «{name}» در بخش jobs غیرفعال است.")
+
+    store = get_store()
+    from .profile_store import owner_chat_id
+
+    user = user or owner_chat_id(store) or "local"
+    skills = skills_for_user(store, user)
+    if not skills:
+        raise typer.BadParameter("اول مهارت‌هات رو ثبت کن؛ از «⚙️ تنظیمات پروفایل» در ربات یا bidpilot setup.")
+
+    settings = _job_board_settings(cfg, name)
+    board = create_job_board(name, settings)
+
+    async def main():
+        try:
+            return await board.fetch_jobs(max(1, int(limit)))
+        finally:
+            await board.aclose()
+
+    listings = _run(main())
+    if not listings:
+        console.print(
+            "آگهی‌ای خوانده نشد. اگر سایت صفحهٔ بررسی ربات نشان داده باشد، فقط همان وضعیت لاگ شد.",
+            markup=False,
+        )
+        return
+    for item in match_jobs(listings, skills)[: max(1, int(limit))]:
+        job = item.job
+        console.print(
+            f"{job.title} | {job.company or '-'} | {job.city or '-'} | {job.url} | {item.score} | "
+            + (", ".join(item.matched) or "-"),
+            markup=False,
+            soft_wrap=True,
+        )
+
+
+@app.command("draft")
+def draft_cmd(
+    site: str | None = typer.Option(None, "--site", "-s", help="سایت (پیش‌فرض: سایت فعال)"),
+    project: str = typer.Option(..., "--project", "-p", help="نشانی کامل صفحه‌ی پروژه"),
+    user: str | None = typer.Option(None, "--user", help="شناسهٔ کاربر؛ پیش‌فرض: صاحب ربات"),
+    copy: bool = typer.Option(False, "--copy", help="فقط متن آماده‌ی کپی (بدون رنگ و قاب)"),
+    config: str = CONFIG_OPTION,
+) -> None:
+    """نوشتن یک پیش‌نویس فارسی چهاربخشی برای یک پروژه — بدون ارسال.
+
+    متن ساده چاپ می‌شود تا همان را کپی کنی. زیر متن، مبلغ و روزها و اعتبار و
+    درصدها هر کدام در یک خط برچسب‌دار می‌آیند. هیچ فرمی پر نمی‌شود و هیچ
+    دکمه‌ای فشرده نمی‌شود.
+
+    مثال:
+      python -m bidpilot draft --site parscoders --project https://parscoders.com/project/621237 --copy
+    """
+    from .proposals.writer import suggest_price_and_time, write_draft
+    from .sources import create_source
+
+    cfg = _load(config)
+    name = site or _active_site(get_store())
+    if name not in available_sources():
+        raise typer.BadParameter(f"سایت «{name}» ثبت نشده است. یکی از: {', '.join(available_sources())}")
+    target = (project or "").strip()
+    if not target:
+        raise typer.BadParameter("نشانی پروژه را بده: --project https://…")
+    settings = _site_settings(cfg, name)
+    source = create_source(name, settings, cfg, get_secrets())
+
+    async def main():
+        try:
+            projects = await source.fetch_projects()
+            found = next(
+                (
+                    item
+                    for item in projects
+                    if target
+                    in {str(getattr(item, "url", "") or ""), str(getattr(item, "external_id", "") or "")}
+                    or str(getattr(item, "url", "") or "").rstrip("/") == target.rstrip("/")
+                ),
+                None,
+            )
+            if found is None:
+                raise typer.BadParameter(
+                    "این پروژه در فهرست فعلی سایت نبود. نشانی را چک کن یا کمی بعد دوباره تلاش کن."
+                )
+            enrich = getattr(source, "enrich_project", None)
+            if callable(enrich):
+                try:
+                    found = await enrich(found)
+                except Exception:  # noqa: BLE001 - the list card is enough
+                    pass
+            return found
+        finally:
+            await source.aclose()
+
+    item = _run(main())
+    from .profile_store import owner_chat_id, user_profile
+
+    profile = user_profile(get_store(), user or owner_chat_id(get_store()) or "local")
+    suggestion = suggest_price_and_time(item, settings, profile)
+    bid = settings.get("bid") or {}
+    try:
+        draft = write_draft(
+            item,
+            profile,
+            suggestion,
+            valid_days=int(bid.get("valid_days") or 7),
+            escrow_percent=int(bid.get("escrow_percent") or 0),
+            guarantee_percent=int(bid.get("guarantee_percent") or 0),
+            site=name,
+        )
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from exc
+
+    from .text import to_persian_digits
+
+    console.print(draft.text, markup=False, soft_wrap=True)
+    console.print("", markup=False)
+    fields = [
+        (
+            "مبلغ",
+            to_persian_digits(f"{draft.amount:,}".replace(",", "٬")) + " تومان"
+            if draft.amount > 0
+            else "ثبت نشده — خودت در فرم بگذار",
+        ),
+        ("مدت تحویل", to_persian_digits(f"{draft.days}") + " روز"),
+        ("اعتبار پیشنهاد", to_persian_digits(f"{draft.valid_days}") + " روز"),
+        ("سپرده", to_persian_digits(f"{draft.escrow_percent}") + "٪"),
+        ("تضمین", to_persian_digits(f"{draft.guarantee_percent}") + "٪"),
+    ]
+    for label, value in fields:
+        console.print(f"{label}: {value}", markup=False, soft_wrap=True)
+    _ = copy  # both modes print plain text; the flag stays for a familiar command
+
+
 @app.command()
 def initdb(config: str = CONFIG_OPTION) -> None:
     """ساخت جدول‌های دیتابیس."""
@@ -673,6 +943,19 @@ def selftest(
             cfg.sources = [SourceConfig(type="mock", settings={})]
             cfg.llm.enabled = False
             cfg.notifications.enabled = False
+            if not cfg.profile.skills_all:
+                # A clearly temporary test identity; never a real user's data.
+                from .config import Profile
+
+                cfg.profile = Profile(
+                    first_name="کاربر",
+                    full_name="کاربر تست",
+                    role="تست",
+                    stack=["نمونه"],
+                    skills=["نمونه"],
+                    default_amount=2_000_000,
+                )
+                cfg.pricing["default_amount"] = 2_000_000
 
         add(
             "تنظیمات ذخیره‌شده",

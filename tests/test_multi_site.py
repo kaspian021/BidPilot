@@ -66,9 +66,9 @@ def test_the_three_iranian_sites_are_registered():
 @pytest.mark.parametrize(
     ("site", "base_url", "list_path"),
     [
-        ("parscoders", "https://parscoders.com", "/project"),
+        ("parscoders", "https://parscoders.com", "/project/list"),
         ("ponisha", "https://ponisha.ir", "/search/projects"),
-        ("karlancer", "https://karlancer.com", "/projects"),
+        ("karlancer", "https://www.karlancer.com", "/search"),
     ],
 )
 def test_each_site_loads_its_own_yaml(site, base_url, list_path, tmp_path, monkeypatch):

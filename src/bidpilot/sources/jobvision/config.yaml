@@ -1,0 +1,33 @@
+# JobVision (جاب‌ویژن) — a job board, not a freelance marketplace.
+# Measured on the live site: the list draws its cards in the browser, so the
+# list is rendered; a job page carries a schema.org JobPosting block.
+
+base_url: "https://jobvision.ir"
+
+list:
+  path: "/jobs"
+  # paging URL not confirmed; leave empty until someone measures it
+  page_url_template: ""
+  # measured links look like /jobs/<id>/<slug>?row=…&searchId=… (query dropped)
+  job_link_regex: '^/jobs/\d+/'
+  render: true
+
+auth:
+  # the site's «ورود | ثبت نام» button opens this sign-in page
+  login_url: "https://jobvision.ir/login"
+  timeout_seconds: 300
+  # measured: signed-in pages show the account menu, signed-out pages «ورود | ثبت نام»
+  logged_in_markers: ['پنل کاربری', 'خروج', 'رزومه من']
+  logged_out_markers: ['ورود | ثبت نام', 'ورود']
+
+job:
+  # applying fills the employer's own form («پر کردن فرم استخدام»); out of scope
+  live_apply: false
+
+detail:
+  render: false
+
+request_timeout_seconds: 45
+
+# the cards/links are drawn a few seconds after load; wait before reading
+render_wait_ms: 8000

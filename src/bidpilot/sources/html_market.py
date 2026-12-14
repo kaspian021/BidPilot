@@ -414,11 +414,23 @@ class HtmlMarketSource(Source):
         headers.update(self.credentials.headers or {})
         # A stored Bearer token is the real login on sites whose cookie is only
         # an encrypted blob for their own JavaScript. Never send an expired one:
-        # a stale token would mix a valid cookie with a dead login.
+        # a stale token would mix a valid cookie with a dead login. The header
+        # and its prefix come from the site profile, so a site that wants
+        # another scheme changes its own package, not this file.
         token = self.bearer_token()
         if token:
-            headers["Authorization"] = f"Bearer {token}"
+            spec = self.site_profile.auth
+            header = str(spec.token_header or "Authorization")
+            prefix = str(spec.token_prefix or "").strip()
+            headers[header] = f"{prefix} {token}".strip() if prefix else token
         return headers
+
+    def auth_mode(self) -> str:
+        """The auth strategy in use: settings first, then the site profile."""
+        configured = str((self.settings.get("auth") or {}).get("mode") or "").strip()
+        profile = getattr(self, "site_profile", None)
+        profile_mode = getattr(getattr(profile, "auth", None), "mode", "") if profile is not None else ""
+        return configured or str(profile_mode or "cookie")
 
     # -------------------------------------------------------- token / api
     def api_settings(self) -> dict[str, Any]:
@@ -610,56 +622,26 @@ class HtmlMarketSource(Source):
 
     def credentials_present(self) -> bool:
         auth = self.settings.get("auth") or {}
-        if auth.get("mode") == "none":
+        mode = self.auth_mode()
+        if mode == "none":
             return True
+        if mode == "bearer_local_storage":
+            return bool(self.bearer_token())
         if self.credentials.ready:
             return True
-        if auth.get("mode") in (None, "cookie"):
+        if mode == "cookie":
             return bool(self.credentials.cookies) or bool(auth.get("allow_anonymous"))
         return False
 
     async def login(self) -> bool:
-        """Cookie mode needs nothing; credentials mode posts the login form."""
+        """Nothing to post: the session is the cookie (or token) the user saved.
+
+        There is no username/password login in this code base. The user signs in
+        in a real browser (:mod:`bidpilot.login_broker`) and only the resulting
+        session reaches the client.
+        """
         auth = self.settings.get("auth") or {}
-        mode = auth.get("mode", "cookie")
-        if mode != "credentials":
-            return bool(self.credentials.cookies) or bool(auth.get("allow_anonymous"))
-        if not (self.credentials.username and self.credentials.password):
-            return False
-
-        client = await self.client()
-        data: dict[str, str] = {
-            auth.get("username_field", "username"): self.credentials.username,
-            auth.get("password_field", "password"): self.credentials.password,
-        }
-        login_path = auth.get("login_path", "/login")
-        try:
-            if auth.get("parse_hidden", True):
-                page = await client.get(login_path)
-                data.update(_hidden_inputs(page.text))
-            response = await client.post(
-                auth.get("submit_path") or login_path,
-                data=data,
-                headers={"Referer": urljoin(self.base_url + "/", login_path.lstrip("/"))},
-            )
-        except httpx.HTTPError as exc:
-            log.warning("%s login failed: %s", self.name, exc)
-            return False
-
-        ok = response.status_code < 400 and not _looks_like_login_page(response.text, auth)
-        log.info("%s login status=%s ok=%s", self.name, response.status_code, ok)
-        if ok:
-            # keep the refreshed session cookies for the rest of the run
-            self.credentials = SiteCredentials(
-                site=self.credentials.site,
-                method=self.credentials.method,
-                cookie=self.credentials.cookie,
-                username=self.credentials.username,
-                password=self.credentials.password,
-                headers=self.credentials.headers,
-                cookie_name=self.credentials.cookie_name,
-            )
-        return ok
+        return bool(self.credentials.cookies) or bool(auth.get("allow_anonymous"))
 
     async def _anonymous_rejected(self, path: str) -> tuple[bool, dict[str, object]]:
         """Would the same page turn a visitor *without* our cookie away (login redirect / 401 / 403)?"""
@@ -720,9 +702,31 @@ class HtmlMarketSource(Source):
         """
         self._session_proven = False
         auth = self.settings.get("auth") or {}
-        if auth.get("mode") == "none":
+        # Some callers pass a light stand-in object; it has no helper method.
+        mode = self.auth_mode() if hasattr(self, "auth_mode") else str(auth.get("mode") or "cookie")
+        if mode == "none":
             _record_verify(self, True, "auth_not_required")
             return True, "این سایت ورود لازم ندارد."
+        if mode == "bearer_local_storage":
+            # This site keeps its login in localStorage, not in a cookie. The
+            # token is the whole session: no token means the user is logged out,
+            # and a stored token is sent with every request.
+            key = str(getattr(self.site_profile.auth, "local_storage_key", "") or "")
+            stored = str(getattr(self.credentials, "token", None) or "").strip()
+            if not stored:
+                _record_verify(self, False, "logged_out", local_storage_key=key)
+                return (
+                    False,
+                    f"توکن ورود «{self.name}» ذخیره نشده است (کلید {key or 'auth-token'} در "
+                    "localStorage خالی است)؛ یک‌بار در «/market» با مرورگر وارد شو.",
+                )
+            if not self.bearer_token():
+                self._invalidate_expired_session()
+                _record_verify(self, False, "token_expired", local_storage_key=key)
+                return False, _TOKEN_EXPIRED
+            self._session_proven = True
+            _record_verify(self, True, "bearer_token_present", local_storage_key=key)
+            return True, "توکن ورود همین سایت ذخیره شده است ✅"
         if not self.credentials.ready:
             _record_verify(self, False, "no_stored_session")
             return False, f"نشست «{self.name}» ثبت نشده است — /market را برای همین سایت بزن."
@@ -1132,7 +1136,7 @@ class HtmlMarketSource(Source):
             matched, profile_skill, project_skill = local.match_skill(project)
             log.info(
                 "[MARKET][SKILL-FILTER] source=%s id=%s decision=keep mode=site "
-                "local_match=%s profile_skill=%r project_skill=%r",
+                "reason=site_list_trusted local_match=%s profile_skill=%r project_skill=%r",
                 self.name,
                 project.external_id,
                 "yes" if matched else "no",
@@ -1895,6 +1899,11 @@ class HtmlMarketSource(Source):
                 path,
             )
             return project
+        # Some sites put the real project name in <title>, not in an <h1>.
+        # The site profile reads it; a profile that does not leaves the title.
+        page_title = str(self.site_profile.detail_title(html) or "").strip()
+        if page_title and page_title != enriched.title:
+            enriched = enriched.model_copy(update={"title": page_title})
         log.debug(
             "[SELECTORS][DETAIL-RESULT] source=%s id=%s title=%r budget_before=%r budget_after=%r",
             self.name,

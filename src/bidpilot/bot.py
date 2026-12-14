@@ -7,7 +7,7 @@ What the user can do here (no ``.env``, no file editing):
 ``/style``    choose the tone + write free-form instructions for how to pitch
 ``/profile``  name, experience, stack, portfolio, signature
 ``/llm``      pick a free AI provider and paste its permanent key
-``/market``   choose the marketplace and store the account (password or cookie)
+``/market``   choose the marketplace and sign in to it in a real browser window
 ``/status``   what is configured, masked secrets, readiness
 ``/preview``  generate a real proposal for a real project, without sending
 ``/mode``     switch between dry-run and live
@@ -416,6 +416,14 @@ class BotService:
         self._flows: dict[str, Flow] = {}
         #: chats in the middle of an AI-guided site login (see sitepath.login_wizard)
         self._login_wizards: dict[str, Any] = {}
+        #: last projects read per chat (project selection for the test preview)
+        self._project_cache: dict[str, list[Any]] = {}
+        #: the proposal draft shown per chat (never sent)
+        self._drafts: dict[str, dict[str, Any]] = {}
+        #: chats that are typing a new proposal text
+        self._draft_edit: set[str] = set()
+        #: profile setup question in progress per chat
+        self._profile_setup: dict[str, str] = {}
         #: chats that have asked to submit a custom marketplace URL.
         self._site_add_waiting: set[str] = set()
         #: the last transport error, surfaced by /status so a silent outage is visible
@@ -684,6 +692,12 @@ class BotService:
         text = (message.get("text") or "").strip()
         if not text:
             return
+        if str(chat_id) in self._profile_setup and (not text.startswith("/") or text == "/skip"):
+            await self._profile_answer(str(chat_id), text)
+            return
+        if not text.startswith("/") and str(chat_id) in self._draft_edit:
+            await self._apply_draft_edit(str(chat_id), text)
+            return
         # ── Admin pending input (price/period/limits) ──
         try:
             chat_str_tmp = str(chat_id)
@@ -823,9 +837,6 @@ class BotService:
                 await self._process_site_add_input(chat_key, text)
                 return
             self._site_add_waiting.discard(chat_key)
-        if str(chat_id) in self._login_wizards:
-            if await self._login_wizard_message(str(chat_id), text, message.get("message_id")):
-                return
         if text.startswith("/"):
             command, _, rest = text.partition(" ")
             await self.handle_command(str(chat_id), command.lower(), rest.strip())
@@ -933,32 +944,34 @@ class BotService:
             await self._consume_answer(chat, value)
             return
 
-        if data.startswith("login-method:"):
-            method_id = data.split(":", 1)[1]
-            wizard = self._login_wizards.get(chat)
-            if wizard is None or not method_id or len(method_id) > 32:
-                await self.send(chat_id, "این انتخاب دیگر فعال نیست؛ دوباره /market را اجرا کن.")
-                return
-            result = await wizard.on_text(method_id)
-            if result is not None:
-                await self._login_wizard_done(chat, wizard, result)
-            return
-
-        if data.startswith("login-cookie:"):
+        if data.startswith("login:"):
             site = data.split(":", 1)[1].strip().lower()
-            from .onboarding import site_cookie_questions
             from .user_sites import user_sites
 
             if not site or site not in user_sites(self.store, chat):
                 await self.send(chat_id, "انتخاب سایت معتبر نیست؛ دوباره /market را اجرا کن.")
                 return
-            set_user(self.store, chat, f"credentials.{site}.method", "cookie")
-            await self.send(
-                chat_id,
-                "🍪 اتصال نشست شخصی انتخاب شد. پس از ورود مستقیم به همین سایت، کوکی نشست را ارسال کن؛ "
-                "اعتبار آن با آداپتور همان سایت بررسی می‌شود.",
-            )
-            await self._start_flow(chat, "market_login_cookie", site_cookie_questions(self.store, chat, site))
+            await self._run_browser_login(chat, site)
+            return
+
+        if data in {"profile:setup", "profile:skip", "profile:edit"} or data.startswith("profile:field:"):
+            await self._profile_callback(chat, data)
+            return
+
+        if data.startswith("menu:"):
+            await self._menu_callback(chat, data)
+            return
+
+        if data.startswith("jobs:"):
+            await self._jobs_callback(chat, data)
+            return
+
+        if data.startswith("projects:site:"):
+            await self._show_site_projects(chat, data.split(":", 2)[2])
+            return
+
+        if data.startswith("draft:"):
+            await self._draft_callback(chat, data)
             return
 
         if data.startswith("login-retry:"):
@@ -3635,6 +3648,500 @@ class BotService:
         check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id)
         await self.send(chat_id, check.message(), self._run_keyboard() if check.ok else None)
 
+    # ------------------------------------------------------- new three-door menu
+    async def _send_status(self, chat_id: str, text: str) -> int | None:
+        """One status message. Returns its id when the transport exposes one."""
+        call = getattr(self.api, "call", None)
+        if callable(call):
+            try:
+                result = await call("sendMessage", chat_id=str(chat_id), text=text, parse_mode="HTML")
+                if isinstance(result, dict) and result.get("message_id"):
+                    return int(result["message_id"])
+            except Exception:  # noqa: BLE001 - fall back to the normal sender
+                pass
+        await self.send(chat_id, text)
+        return None
+
+    async def _edit_status(
+        self, chat_id: str, message_id: int | None, text: str, markup: dict[str, Any] | None = None
+    ) -> None:
+        """Edit the one status message; if that fails, send the result once."""
+        call = getattr(self.api, "call", None)
+        if message_id is not None and callable(call):
+            try:
+                await call(
+                    "editMessageText",
+                    chat_id=str(chat_id),
+                    message_id=message_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=markup or {},
+                )
+                return
+            except Exception:  # noqa: BLE001 - a stale message id is harmless
+                pass
+        await self.send(chat_id, text, markup)
+
+    async def _show_home(self, chat_id: str) -> None:
+        from .bot_menu import home_keyboard, home_text
+
+        await self.send(chat_id, home_text(), home_keyboard())
+
+    def _menu_entries(self) -> list[dict[str, Any]]:
+        from .bot_menu import board_label
+
+        labels = {
+            "jobvision": "جاب‌ویژن",
+            "eestekhdam": "ای استخدام",
+            "jobinja": "جابینجا",
+        }
+        entries = []
+        for name in self._job_boards():
+            entry = self._job_entry(name)
+            enabled = entry is None or bool(entry.enabled)
+            entries.append(
+                {
+                    "name": name,
+                    "label": labels.get(name, name),
+                    "enabled": enabled,
+                    "button": board_label(enabled, labels.get(name, name)),
+                }
+            )
+        return entries
+
+    def _job_boards(self) -> list[str]:
+        from .sources.jobs_api import available_job_boards
+
+        return available_job_boards()
+
+    def _job_entry(self, name: str) -> Any:
+        try:
+            from .config import load_config
+
+            cfg = load_config(self.config_path, store=self.store)
+            return cfg.job_source(name)
+        except Exception:  # noqa: BLE001 - a broken config shows as enabled with defaults
+            return None
+
+    def _marketplace_sites(self, chat_id: str) -> list[tuple[str, str]]:
+        from .onboarding import site_label
+
+        _ = chat_id
+        return [(name, site_label(name)) for name in ("parscoders", "ponisha", "karlancer")]
+
+    async def _menu_callback(self, chat_id: str, data: str) -> None:
+        from .bot_menu import (
+            accounts_keyboard,
+            accounts_text,
+            jobs_keyboard,
+            jobs_text,
+            projects_keyboard,
+            projects_text,
+        )
+
+        if data == "menu:home":
+            await self._show_home(chat_id)
+            return
+        if data == "menu:projects":
+            await self.send(chat_id, projects_text(), projects_keyboard(self._marketplace_sites(chat_id)))
+            return
+        if data == "menu:jobs":
+            entries = self._menu_entries()
+            await self.send(chat_id, jobs_text(entries), jobs_keyboard(entries))
+            return
+        if data == "menu:accounts":
+            rows = self._account_rows(chat_id)
+            lines = [accounts_text()] + [str(row["line"]) for row in rows]
+            from .profile_store import has_skills, user_profile
+
+            if not has_skills(user_profile(self.store, chat_id)):
+                lines.append("مهارتی ثبت نشده؛ از «⚙️ تنظیمات پروفایل» شروع کن.")
+            await self.send(chat_id, "\n".join(lines), accounts_keyboard(rows))
+            return
+
+    def _account_rows(self, chat_id: str) -> list[dict[str, Any]]:
+        from .bot_menu import account_row
+        from .credentials import site_credentials
+        from .onboarding import site_label
+
+        names = ("parscoders", "ponisha", "karlancer")
+        rows = []
+        for name in names:
+            try:
+                connected = site_credentials(name, self.store, chat_id=chat_id).verified_ready
+            except Exception:  # noqa: BLE001
+                connected = False
+            label = site_label(name)
+            rows.append(
+                {
+                    "site": name,
+                    "label": label,
+                    "connected": connected,
+                    "line": account_row(name, label, connected),
+                }
+            )
+        return rows
+
+    async def _jobs_callback(self, chat_id: str, data: str) -> None:
+        parts = data.split(":")
+        if len(parts) < 3:
+            return
+        verb, name = parts[1], parts[2]
+        entries = {entry["name"]: entry for entry in self._menu_entries()}
+        if name not in entries:
+            await self.send(chat_id, "این سایت در فهرست نیست. از منو دوباره انتخاب کن.")
+            return
+        if verb == "off" or not entries[name]["enabled"]:
+            from .bot_menu import disabled_board_text
+
+            await self.send(chat_id, disabled_board_text(entries[name]["label"]))
+            return
+        if verb == "board":
+            await self._show_board_jobs(chat_id, name)
+
+    async def _show_board_jobs(self, chat_id: str, name: str) -> None:
+        from .bot_menu import (
+            error_line,
+            job_card_keyboard,
+            job_card_text,
+            jobs_empty_text,
+        )
+        from .job_match import match_jobs, skills_for_user
+        from .sources.jobs_api import create_job_board
+
+        message_id = await self._send_status(chat_id, "⏳ آگهی‌ها را می‌خوانم…")
+        skills = skills_for_user(self.store, chat_id)
+        if not skills:
+            await self._edit_status(
+                chat_id,
+                message_id,
+                "اول مهارت‌هات رو ثبت کن تا آگهی هم‌خوان پیدا کنم.",
+                {"inline_keyboard": [[{"text": "⚙️ تنظیمات پروفایل", "callback_data": "profile:setup"}]]},
+            )
+            return
+        try:
+            settings = self._job_board_settings(name)
+            board = create_job_board(name, settings)
+            try:
+                jobs = await board.fetch_jobs(5)
+            finally:
+                await board.aclose()
+            matches = [m for m in match_jobs(jobs, skills) if m.score > 0][:5]
+        except Exception as exc:  # noqa: BLE001 - one short line, no traceback
+            log.warning("[JOBS][BOT] site=%s failed=%s", name, type(exc).__name__)
+            await self._edit_status(chat_id, message_id, error_line("بعداً دوباره تلاش کن."))
+            return
+        if not matches:
+            await self._edit_status(chat_id, message_id, jobs_empty_text())
+            return
+        await self._edit_status(chat_id, message_id, f"{len(matches)} آگهی هم‌خوان پیدا شد:")
+        for index, match in enumerate(matches, 1):
+            await self.send(
+                chat_id,
+                job_card_text(index, match.job, match.score, match.matched),
+                job_card_keyboard(match.job.url),
+            )
+
+    def _job_board_settings(self, name: str) -> dict[str, Any]:
+        from .config import load_config
+        from .sources.jobs_api import get_job_board_class, load_yaml, merge_settings
+
+        cfg = load_config(self.config_path, store=self.store)
+        entry = cfg.job_source(name)
+        cls = get_job_board_class(name)
+        merged = merge_settings(load_yaml(cls.config_file), (entry.settings if entry else {}) or {})
+        if not merged.get("base_url") and getattr(cls, "default_base_url", ""):
+            merged["base_url"] = cls.default_base_url
+        return merged
+
+    async def _show_site_projects(self, chat_id: str, site: str) -> None:
+        from .bot_menu import error_line
+        from .onboarding import site_label
+
+        site = str(site or "").strip().lower()
+        message_id = await self._send_status(chat_id, f"⏳ پروژه‌های {escape(site_label(site))} را می‌خوانم…")
+        try:
+            from .config import get_secrets, load_config
+            from .sources import create_source
+
+            cfg = load_config(self.config_path, store=self.store)
+            source = create_source(site, {}, cfg, get_secrets())
+            try:
+                projects = await source.fetch_projects()
+            finally:
+                await source.aclose()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[PROJECTS][BOT] site=%s failed=%s", site, type(exc).__name__)
+            await self._edit_status(chat_id, message_id, error_line("بعداً دوباره تلاش کن."))
+            return
+        if not projects:
+            await self._edit_status(chat_id, message_id, "پروژه‌ای پیدا نشد. بعداً دوباره سر بزن.")
+            return
+        selected = projects[:3]
+        self._project_cache[chat_id] = selected
+        await self._edit_status(chat_id, message_id, "یک پروژه را انتخاب کن:")
+        buttons = [
+            [
+                {
+                    "text": f"{index}. {str(project.title)[:40]}",
+                    "callback_data": f"draft:open:{index - 1}",
+                }
+            ]
+            for index, project in enumerate(selected, 1)
+        ]
+        buttons.append([{"text": "↩️ منو", "callback_data": "menu:home"}])
+        await self.send(chat_id, f"{len(selected)} پروژه پیدا شد.", {"inline_keyboard": buttons})
+
+    async def _show_draft(self, chat_id: str, index: int) -> None:
+        from .bot_menu import draft_keyboard, draft_text, error_line
+        from .onboarding import site_label
+        from .profile_store import user_profile
+        from .proposals.writer import suggest_price_and_time, write_draft
+        from .text_rules import UnsafeTextError
+
+        projects = self._project_cache.get(chat_id) or []
+        if index < 0 or index >= len(projects):
+            await self.send(chat_id, error_line("دوباره پروژه را انتخاب کن."))
+            return
+        project = projects[index]
+        site = str(getattr(project, "source", "") or self._active_site_name())
+        try:
+            settings = self._marketplace_settings(site)
+            profile = user_profile(self.store, chat_id)
+            bid = settings.get("bid") or {}
+            variant = int((self._drafts.get(chat_id) or {}).get("variant") or 0)
+            suggestion = suggest_price_and_time(project, settings, profile)
+            written = write_draft(
+                project,
+                profile,
+                suggestion,
+                valid_days=int(bid.get("valid_days") or 7),
+                escrow_percent=int(bid.get("escrow_percent") or 0),
+                guarantee_percent=int(bid.get("guarantee_percent") or 0),
+                site=site,
+                variant=variant,
+            )
+        except UnsafeTextError as exc:
+            await self.send(chat_id, f"⛔ {exc}")
+            return
+        except Exception as exc:  # noqa: BLE001 - one short line, no traceback
+            log.warning("[DRAFT][BOT] site=%s failed=%s", site, type(exc).__name__)
+            await self.send(chat_id, error_line("دوباره تلاش کن."))
+            return
+        draft = {
+            "site": site,
+            "site_label": site_label(site),
+            "project_id": str(project.external_id),
+            "title": str(project.title),
+            "amount": written.amount,
+            "days": written.days,
+            "valid_days": written.valid_days,
+            "escrow_percent": written.escrow_percent,
+            "guarantee_percent": written.guarantee_percent,
+            "message": written.text,
+            "reason": written.reason,
+            "mismatch": written.mismatch,
+            "variant": variant,
+        }
+        self._drafts[chat_id] = draft
+        await self.send(chat_id, draft_text(draft), draft_keyboard())
+
+    def _active_site_name(self) -> str:
+        return str(self.store.get("marketplace.name") or "parscoders")
+
+    def _marketplace_settings(self, site: str) -> dict[str, Any]:
+        from .config import get_secrets, load_config
+        from .sources import create_source
+
+        cfg = load_config(self.config_path, store=self.store)
+        source = create_source(site, {}, cfg, get_secrets())
+        return dict(source.site_config())
+
+    async def _draft_callback(self, chat_id: str, data: str) -> None:
+        from .bot_menu import confirm_live_blocked_text, edit_prompt_text
+
+        if data.startswith("draft:open:"):
+            try:
+                index = int(data.split(":")[-1])
+            except ValueError:
+                return
+            await self._show_draft(chat_id, index)
+            return
+        draft = self._drafts.get(chat_id)
+        if not draft:
+            await self.send(chat_id, "اول یک پروژه را انتخاب کن.")
+            return
+        if data == "draft:edit":
+            self._draft_edit.add(chat_id)
+            await self.send(chat_id, edit_prompt_text())
+            return
+        if data == "draft:again":
+            draft["variant"] = int(draft.get("variant") or 0) + 1
+            projects = self._project_cache.get(chat_id) or []
+            index = next(
+                (i for i, p in enumerate(projects) if str(p.external_id) == draft.get("project_id")),
+                0,
+            )
+            await self._show_draft(chat_id, index)
+            return
+        if data in {"draft:confirm", "draft:confirm-live"}:
+            await self._confirm_draft(chat_id)
+            return
+        if data == "draft:live-blocked":
+            await self.send(chat_id, confirm_live_blocked_text())
+            return
+
+    async def _confirm_draft(self, chat_id: str) -> None:
+        """Run the checks, stop before any send, report one plain line."""
+        from .bot_menu import confirm_text
+
+        draft = self._drafts.get(chat_id) or {}
+        if not draft:
+            await self.send(chat_id, "اول یک پروژه را انتخاب کن.")
+            return
+        settings = self._marketplace_settings(str(draft.get("site") or ""))
+        live = bool((settings.get("bid") or {}).get("live_submit"))
+        if live:
+            await self.send(
+                chat_id,
+                confirm_text(str(draft.get("site_label") or ""), str(draft.get("title") or ""), True),
+                {"inline_keyboard": [[{"text": "تأیید دوباره", "callback_data": "draft:live-blocked"}]]},
+            )
+            return
+        await self.send(
+            chat_id,
+            confirm_text(str(draft.get("site_label") or ""), str(draft.get("title") or ""), False),
+            {"inline_keyboard": [[{"text": "↩️ منو", "callback_data": "menu:home"}]]},
+        )
+
+    # ---------------------------------------------------------- profile setup
+    _SETUP_QUESTIONS: dict[str, str] = {
+        "field": "در چه حوزه‌ای کار می‌کنی؟ یکی را انتخاب کن.",
+        "skills": "مهارت‌هات را بنویس؛ با کاما یا خط جدید جدا کن.",
+        "tools": "ابزارهای اصلی‌ات را بنویس؛ با کاما جدا کن.",
+        "years": "چند سال تجربه داری؟ فقط عدد بنویس.",
+        "intro": "یک جمله دربارهٔ خودت بنویس.",
+        "proof": "یک نمونهٔ واقعی از کارت بنویس (اختیاری).",
+    }
+    _SETUP_FIELDS = (
+        ("app", "📱 اپلیکیشن موبایل"),
+        ("web", "🌐 وب و بک‌اند"),
+        ("bot", "🤖 ربات"),
+        ("ai", "🧠 هوش مصنوعی"),
+        ("data", "📊 داده و اسکریپت"),
+        ("fix", "🛠 رفع باگ"),
+    )
+
+    async def _profile_callback(self, chat_id: str, data: str) -> None:
+        if data == "profile:setup":
+            await self._profile_question(chat_id, "field")
+            return
+        if data == "profile:skip":
+            await self._profile_advance(chat_id, "")
+            return
+        if data.startswith("profile:field:"):
+            slug = data.split(":", 2)[2]
+            label = dict(self._SETUP_FIELDS).get(slug)
+            if not label:
+                return
+            from .profile_store import save_user_profile
+
+            save_user_profile(self.store, chat_id, fields=[label])
+            await self._profile_question(chat_id, "skills", note="حوزه ذخیره شد.")
+            return
+        if data == "profile:edit":
+            await self._profile_question(chat_id, "field")
+
+    async def _profile_question(self, chat_id: str, step: str, *, note: str = "") -> None:
+        self._profile_setup[chat_id] = step
+        text = (note + "\n" if note else "") + self._SETUP_QUESTIONS[step]
+        if step == "field":
+            rows = [
+                [{"text": label, "callback_data": f"profile:field:{slug}"}]
+                for slug, label in self._SETUP_FIELDS
+            ]
+            rows.append([{"text": "⏭ رد کردن", "callback_data": "profile:skip"}])
+            await self.send(chat_id, text, {"inline_keyboard": rows})
+            return
+        await self.send(
+            chat_id,
+            text,
+            {"inline_keyboard": [[{"text": "⏭ رد کردن", "callback_data": "profile:skip"}]]},
+        )
+
+    async def _profile_answer(self, chat_id: str, text: str) -> None:
+        from .profile_store import save_user_profile
+
+        step = self._profile_setup.get(chat_id, "")
+        value = text.strip()
+        if value == "/skip" or not value:
+            await self._profile_advance(chat_id, "")
+            return
+        if step in {"skills", "tools"}:
+            parts = [part.strip() for part in value.replace("،", ",").replace("\n", ",").split(",")]
+            items = [part for part in parts if part]
+            if not items:
+                await self.send(chat_id, "یک مورد بنویس یا رد کن.")
+                return
+            if step == "skills":
+                save_user_profile(self.store, chat_id, skills=items)
+            else:
+                save_user_profile(self.store, chat_id, stack=items)
+            await self._profile_advance(chat_id, f"{len(items)} مورد ذخیره شد.")
+            return
+        if step == "years":
+            from .text import to_ascii_digits
+
+            digits = "".join(ch for ch in to_ascii_digits(value) if ch.isdigit())
+            save_user_profile(self.store, chat_id, years_experience=int(digits or 0))
+            await self._profile_advance(chat_id, "سابقه ذخیره شد.")
+            return
+        if step == "intro":
+            save_user_profile(self.store, chat_id, intro=value[:300])
+            await self._profile_advance(chat_id, "معرفی ذخیره شد.")
+            return
+        if step == "proof":
+            save_user_profile(self.store, chat_id, proof=value[:300], highlights=[value[:300]])
+            await self._profile_advance(chat_id, "نمونه‌کار ذخیره شد.")
+            return
+        await self._profile_advance(chat_id, "")
+
+    async def _profile_advance(self, chat_id: str, note: str) -> None:
+        order = ["field", "skills", "tools", "years", "intro", "proof"]
+        current = self._profile_setup.get(chat_id, "field")
+        index = order.index(current) if current in order else 0
+        if index + 1 < len(order):
+            await self._profile_question(chat_id, order[index + 1], note=note)
+            return
+        self._profile_setup.pop(chat_id, None)
+        from .profile_store import user_profile
+
+        profile = user_profile(self.store, chat_id)
+        skills = "، ".join(profile.skills) or "ثبت نشده"
+        await self.send(
+            chat_id,
+            f"✅ پروفایل ذخیره شد.\nمهارت‌ها: {skills}\nهر وقت خواستی از «⚙️ تنظیمات پروفایل» عوضش کن.",
+            {"inline_keyboard": [[{"text": "👤 حساب‌های من", "callback_data": "menu:accounts"}]]},
+        )
+
+    async def _apply_draft_edit(self, chat_id: str, text: str) -> None:
+        from .bot_menu import draft_keyboard, draft_text
+        from .text_rules import UnsafeTextError, ensure_safe
+
+        self._draft_edit.discard(chat_id)
+        draft = self._drafts.get(chat_id)
+        if not draft:
+            await self.send(chat_id, "اول یک پروژه را انتخاب کن.")
+            return
+        try:
+            draft["message"] = ensure_safe(text.strip()[:1200])
+        except UnsafeTextError as exc:
+            await self.send(chat_id, f"⛔ {exc}\nمتن تازه را بدون آن مورد بفرست.")
+            self._draft_edit.add(chat_id)
+            return
+        self._drafts[chat_id] = draft
+        await self.send(chat_id, draft_text(draft), draft_keyboard())
+
     async def _cmd_preview(self, chat_id: str) -> None:
         # Block preview until onboarding done
         if is_onboarding_blocked(self.store, chat_id):
@@ -3721,6 +4228,12 @@ class BotService:
 
         reset_secret_cache()
         cfg = load_config(self.config_path)
+        # ── Per-user profile: never the shared default ──
+        if chat_id is not None:
+            from .profile_store import user_profile
+
+            cfg.profile = user_profile(self.store, chat_id)
+            cfg.pricing["default_amount"] = int(cfg.profile.default_amount or 0)
         # ── Per-user overrides: LLM key/model isolation ──
         if chat_id is not None:
             try:
@@ -4759,63 +5272,54 @@ class BotService:
         return True
 
     async def _start_smart_login(self, chat_id: str, site: str) -> None:
-        from .sitepath.login_manager import get_login_manager, site_login_target
-        from .sitepath.login_wizard import LoginWizard
-
-        await self._cancel_login_wizard(chat_id)
-        base_url, login_url = site_login_target(site)
-        # Authentication is deliberately independent of the user's LLM provider,
-        # key, model availability and token budget.
-        client = None
-
-        async def send(text: str) -> None:
-            await self.send(chat_id, text)
-
-        async def delete(message_id: Any) -> None:
-            await self.api.delete_message(chat_id, message_id)
-
-        async def send_options(text: str, markup: dict[str, Any]) -> None:
-            await self.send(chat_id, text, markup)
-
-        async def send_hourglass() -> None:
-            from .hourglass_sticker import STICKER_WEBP
-
-            sender = getattr(self.api, "send_sticker", None)
-            if callable(sender):
-                try:
-                    await sender(chat_id, STICKER_WEBP)
-                    return
-                except Exception as exc:  # noqa: BLE001 - keep the text notice as fallback
-                    log.debug("hourglass sticker could not be sent (%s)", type(exc).__name__)
-            await self.send(chat_id, "⏳")
-
-        wizard = LoginWizard(
-            site=site,
-            label=site_label(site),
-            base_url=base_url,
-            login_url=login_url,
-            manager=get_login_manager(),
-            send=send,
-            delete_message=delete,
-            send_options=send_options,
-            send_hourglass=send_hourglass,
-            llm=client,
-            requester_id=str(chat_id),
+        """Offer one button: the user signs in himself, the bot only saves the session."""
+        site = str(site or "").strip().lower()
+        if site == "mock":
+            await self.send(chat_id, "✅ سایت آزمایشی به حساب کاربری نیاز ندارد.")
+            return
+        set_user(self.store, chat_id, "marketplace.login_site", site)
+        label = escape(site_label(site))
+        markup = {
+            "inline_keyboard": [
+                [{"text": f"🔐 ورود به {site_label(site)}", "callback_data": f"login:{site}"}]
+            ]
+        }
+        await self.send(
+            chat_id,
+            f"🔓 برای «{label}» روی دکمه بزن.\n"
+            "صفحه ورود همان سایت در مرورگر این دستگاه باز می‌شود و خودت وارد می‌شوی.\n"
+            "رمز، کد پیامکی و شماره را نه می‌بینم و نه ذخیره می‌کنم؛ فقط نشست را نگه می‌دارم.",
+            markup,
         )
-        wizard._llm_client = client  # type: ignore[attr-defined]  # closed when the wizard ends
-        self._login_wizards[chat_id] = wizard
-        try:
-            result = await wizard.start()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("login wizard start failed: %s", type(exc).__name__)
-            await self.send(chat_id, "⚠️ ورود هوشمند شروع نشد؛ با روش کوکی ادامه می‌دهیم.")
-            result = None
-            await wizard.cancel()
-            from .sitepath.login_wizard import WizardResult
 
-            result = WizardResult("fallback", reason="error")
-        if result is not None:
-            await self._login_wizard_done(chat_id, wizard, result)
+    async def _run_browser_login(self, chat_id: str, site: str) -> None:
+        """Open the site's own login page and wait for this user's signed-in evidence."""
+        from .config import get_secrets, load_config
+        from .login_service import login_and_save
+
+        label = escape(site_label(site))
+        await self.send(
+            chat_id,
+            f"🔐 صفحه ورود «{label}» باز شد.\n"
+            "در همان پنجره با حساب خودت وارد شو. وقتی صفحه، ورود را نشان داد، خودم می‌بندم و ذخیره می‌کنم.",
+        )
+        try:
+            cfg = load_config(self.config_path, store=self.store)
+            outcome = await login_and_save(
+                site,
+                chat_id,
+                config=cfg,
+                secrets=get_secrets(),
+                store=self.store,
+                headed=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - never leak a value in the log
+            log.warning("[LOGIN] site=%s failed kind=%s", site, type(exc).__name__)
+            await self.send(chat_id, "❌ ورود مرورگری شروع نشد. دوباره تلاش کن.")
+            return
+        await self.send(chat_id, escape(outcome.message))
+        if outcome.ok:
+            await self._post_setup(chat_id, site=site)
 
     async def _login_wizard_message(self, chat_id: str, text: str, message_id: Any) -> bool:
         wizard = self._login_wizards.get(chat_id)
@@ -4957,17 +5461,19 @@ class BotService:
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id, site=site, login_wizard=wizard)
             return
-        # A local DOM detector may fail closed for an unfamiliar form, CAPTCHA
-        # or external identity provider. Offer the explicit user-owned session path.
+        # Sign-in is the user's own action in the real browser. No password,
+        # code or pasted cookie is ever collected here.
         await self.send(
             chat_id,
-            f"⚠️ ورود خودکار «{escape(site_label(site))}» از این صفحه قابل انجام نبود. "
-            "می‌توانی پس از ورود مستقیم به سایت، نشست شخصی خودت را متصل کنی. "
-            "کوکی فقط پس از بررسی آداپتور همین سایت پذیرفته می‌شود.",
+            f"⚠️ برای «{escape(site_label(site))}» یک بار ورود در مرورگر لازم است.",
             reply_markup={
                 "inline_keyboard": [
-                    [{"text": "🍪 اتصال نشست / کوکی", "callback_data": f"login-cookie:{site}"}],
-                    [{"text": "🔄 تلاش دوباره برای تحلیل ورود", "callback_data": f"login-retry:{site}"}],
+                    [
+                        {
+                            "text": f"🔐 ورود به {site_label(site)}",
+                            "callback_data": f"login:{site}",
+                        }
+                    ]
                 ]
             },
         )
@@ -5032,10 +5538,8 @@ class BotService:
     ) -> bool:
         """Right after setup: prove the login works, then offer «شروع فعالیت».
 
-        Only a *successful* test keeps a username/password credential: it is
-        stored encrypted (settings-store vault) and marked verified, so later
-        runs reuse it and never ask for the login method again.  A password
-        whose test fails is discarded instead of being kept on disk.
+        The session was saved by the browser login, so no password, code or
+        phone is involved here: only the cookie (or token) is tested.
 
         Returns True only when this exact user's session is accepted by the
         site's adapter. Login form selectors are discovered live and are not shared.
@@ -5107,19 +5611,6 @@ class BotService:
             self._release_unverified_login_method(
                 login_wizard, site_name, chat_id, reason="site_session_test_failed"
             )
-            try:
-                from .credentials import discard_unverified_password
-
-                if check.method == "credentials" and discard_unverified_password(
-                    self.store, check.site, chat_id=chat_id
-                ):
-                    await self.send(
-                        chat_id,
-                        "🔐 رمزی که تست ورودش موفق نبود نگه داشته نشد؛ از /market دوباره واردش کن. "
-                        "فقط رمزی ذخیره می‌شود که ورودش همین‌جا تأیید شود.",
-                    )
-            except Exception:  # noqa: BLE001
-                pass
             from .per_user import set_user
 
             for cred_field in ("verified", "verified_at", "verified_method"):
@@ -5132,12 +5623,6 @@ class BotService:
         except Exception:  # noqa: BLE001
             pass
         self._confirm_login_method_route(login_wizard, site_name, chat_id)
-        if check.method == "credentials":
-            await self.send(
-                chat_id,
-                "🔐 نام کاربری و رمزت با ورود موفق تست شد و به‌صورت <b>رمزنگاری‌شده</b> ذخیره شد؛ "
-                "از این به بعد با زدن «شروع فعالیت» دیگر روش ورود از تو پرسیده نمی‌شود.",
-            )
         from .sitepath.login_manager import get_login_manager
 
         if not get_login_manager().is_available(site_name):
@@ -5337,22 +5822,16 @@ class BotService:
                         merchant_id=str(self.store.get("zarinpal.merchant_id") or "")
                     ),
                 )
-                user, plan = await mgr.effective_plan(chat_id)
-                title = plan.title if plan else None
+                await mgr.effective_plan(chat_id)
                 rm = ReferralManager(s, bot_username=self._bot_username())
                 await rm.ensure_code(chat_id)
                 await s.commit()
             await db.dispose()
         except Exception:
-            title = None
-        from .bot_ui import main_menu_keyboard, main_menu_text
-
-        first = None
-        try:
-            first = str(self.store.get("profile.display_name") or "").split()[0]
-        except Exception:
             pass
-        await self.send(chat_id, main_menu_text(first_name=first, plan_title=title), main_menu_keyboard())
+        from .bot_menu import home_keyboard, home_text
+
+        await self.send(chat_id, home_text(), home_keyboard())
 
     async def _cmd_pick_gateway(self, chat_id: str, plan_id: str) -> None:
         from .bot_ui import gateway_picker_keyboard, gateway_picker_text

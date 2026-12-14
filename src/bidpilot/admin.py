@@ -241,7 +241,7 @@ def revenue_text(store: SettingsStore) -> str:
     bid_pct = store.get("pricing.bid_percent")
     strat = store.get("pricing.strategy") or "midpoint_round"
     min_step = store.get("pricing.min_step") or 5000
-    default_amt = store.get("pricing.default_amount") or 2000000
+    default_amt = store.get("pricing.default_amount") or 0
     delivery = store.get("pricing.delivery_days") or 14
     # admin overrides
     commission = store.get("admin.revenue.commission_percent")

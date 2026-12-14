@@ -24,7 +24,14 @@ def html_has_amount(html: str) -> bool:
     return bool(_MONEY.search(html or ""))
 
 
-async def render_public_html(url: str, *, wait_amount: bool = True, timeout_s: float = 25.0) -> str | None:
+async def render_public_html(
+    url: str,
+    *,
+    wait_amount: bool = True,
+    timeout_s: float = 25.0,
+    wait_ms: int = 0,
+    same_site_only: bool = True,
+) -> str | None:
     """Return the rendered HTML of ``url`` or ``None`` (never raises)."""
     host = (urlsplit(url).hostname or "").casefold()
     if not host:
@@ -46,7 +53,7 @@ async def render_public_html(url: str, *, wait_amount: bool = True, timeout_s: f
                         request = route.request
                         req_host = (urlsplit(request.url).hostname or "").casefold()
                         same_site = req_host == host or req_host.endswith("." + host)
-                        if request.resource_type in _BLOCKED or not same_site:
+                        if request.resource_type in _BLOCKED or (same_site_only and not same_site):
                             await route.abort()
                         else:
                             await route.continue_()
@@ -61,6 +68,8 @@ async def render_public_html(url: str, *, wait_amount: bool = True, timeout_s: f
                             )
                         except Exception:  # noqa: BLE001 - page may have no amount at all
                             pass
+                    if wait_ms > 0:
+                        await page.wait_for_timeout(int(wait_ms))
                     return await page.content()
                 finally:
                     await browser.close()

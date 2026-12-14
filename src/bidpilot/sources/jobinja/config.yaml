@@ -1,0 +1,37 @@
+# Jobinja (جابینجا) — a job board.
+# The site sometimes answers an automated visit with its bot check
+# («Checking your browser before accessing the website…»). We do not defeat it:
+# the board reports a blocked state once and returns no jobs.
+# Job links appear as /jobs/<code>/<slug> or /companies/<co>/jobs/<code>/<slug>;
+# the _ref and _t query parameters are tracking and are dropped.
+
+base_url: "https://jobinja.ir"
+
+list:
+  path: "/jobs"
+  # paging URL not confirmed; leave empty until someone measures it
+  page_url_template: ""
+  job_link_regex: '(^|/)jobs/(?!applied$)[^/]+/'
+  render: false
+
+auth:
+  # measured login link on the list page
+  login_url: "https://jobinja.ir/login/user"
+  timeout_seconds: 300
+  logged_in_markers: ['خروج', 'پنل کاربری', 'رزومه‌های من']
+  logged_out_markers: ['ورود | ثبت نام', 'ورود به حساب']
+
+job:
+  # applying sends the site's own résumé; out of scope
+  live_apply: false
+
+detail:
+  render: false
+
+blocked:
+  state: "bot_check"
+  markers:
+    - "Checking your browser before accessing"
+    - "Just a moment"
+
+request_timeout_seconds: 25

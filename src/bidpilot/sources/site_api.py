@@ -66,6 +66,38 @@ class ProposalFormSpec:
 
 
 @dataclass(frozen=True)
+class AuthSpec:
+    """How one site proves a login. Generic: every site picks one strategy.
+
+    ``cookie`` is the old behaviour (a session cookie the user pasted).
+    ``bearer_local_storage`` is for sites whose login is only a token their own
+    JavaScript keeps in ``localStorage`` (for example an Angular app with no
+    session cookie): the user logs in once in a real browser and the token is
+    read from the key below.
+    """
+
+    #: cookie | credentials | bearer_local_storage | none
+    mode: str = "cookie"
+    #: localStorage key that holds the token (bearer_local_storage only)
+    local_storage_key: str = ""
+    #: localStorage key that holds the user object (never a secret)
+    user_storage_key: str = ""
+    #: header the site expects the token in
+    token_header: str = "Authorization"
+    #: text in front of the token in that header
+    token_prefix: str = "Bearer"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "local_storage_key": self.local_storage_key,
+            "user_storage_key": self.user_storage_key,
+            "token_header": self.token_header,
+            "token_prefix": self.token_prefix,
+        }
+
+
+@dataclass(frozen=True)
 class ProposalTextRules:
     """Extra rules the site adds to the generated proposal text."""
 
@@ -89,12 +121,21 @@ class SiteProfile:
     name: str = "generic"
     #: True when the proposal form exists only after a click (a modal)
     modal_submit: bool = False
+    #: how a login is proved on this site
+    auth: AuthSpec = AuthSpec()
     form: ProposalFormSpec = ProposalFormSpec()
     text: ProposalTextRules = ProposalTextRules()
+
+    def auth_dict(self) -> dict[str, Any]:
+        return self.auth.as_dict()
 
     # -- page/title/description hooks -----------------------------------
     def clean_title(self, title: str) -> str:
         return title
+
+    def detail_title(self, html: str) -> str:
+        """The project name from a detail page (empty = keep the list title)."""
+        return ""
 
     def clean_description(self, text: str) -> str:
         return text
@@ -177,4 +218,4 @@ class SiteProfile:
         return self.form.as_dict()
 
 
-__all__ = ["ProposalFormSpec", "ProposalTextRules", "SiteProfile"]
+__all__ = ["AuthSpec", "ProposalFormSpec", "ProposalTextRules", "SiteProfile"]

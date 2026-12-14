@@ -168,34 +168,31 @@ async def test_choice_callback_sets_live_mode(tmp_path, monkeypatch):
     assert store.get("runtime.submit_mode") == "live"
 
 
-async def test_login_method_inline_callback_reaches_active_wizard(tmp_path, monkeypatch):
+async def test_the_login_button_starts_the_browser_login(tmp_path, monkeypatch):
+    from bidpilot.user_sites import set_user_sites
+
     service, api, store = make_service(tmp_path, monkeypatch)
     store.set("telegram.chat_ids", ["777"])
+    set_user_sites(store, "777", ["parscoders"])
+    calls = []
 
-    class FakeWizard:
-        def __init__(self):
-            self.selected = []
+    async def fake_login(chat_id, site):
+        calls.append((chat_id, site))
 
-        async def on_text(self, value):
-            self.selected.append(value)
-            return None
-
-    wizard = FakeWizard()
-    service._login_wizards["777"] = wizard
-
+    monkeypatch.setattr(service, "_run_browser_login", fake_login)
     await service.handle_update(
         {
             "update_id": 3,
             "callback_query": {
                 "id": "login-cb",
-                "data": "login-method:password",
+                "data": "login:parscoders",
                 "message": {"chat": {"id": 777}},
             },
         }
     )
 
     assert "login-cb" in api.answered
-    assert wizard.selected == ["password"]
+    assert calls == [("777", "parscoders")]
 
 
 async def test_mode_question_writes_into_effective_config(tmp_path, monkeypatch):
@@ -262,12 +259,22 @@ async def test_preview_generates_a_real_proposal_without_network(tmp_path, monke
     shutil.copytree(ROOT / "config", workdir / "config")
     monkeypatch.chdir(workdir)
     service, api, store = make_service(tmp_path, monkeypatch)
-    store.update({"telegram.chat_ids": ["777"], "marketplace.name": "mock"})
+    store.update(
+        {
+            "telegram.chat_ids": ["777"],
+            "marketplace.name": "mock",
+            "users.777.profile.first_name": "علی",
+            "users.777.profile.full_name": "علی اقبالی",
+            "users.777.profile.role": "برنامه‌نویس",
+            "users.777.profile.stack": ["Python", "Django"],
+            "users.777.profile.skills": ["Python", "Django"],
+        }
+    )
 
-    messages = await service._generate_preview(limit=1)
+    messages = await service._generate_preview(limit=1, chat_id="777")
 
     proposals = [m for m in messages if "پیش‌نمایش پیشنهاد" in m]
-    assert len(proposals) == 1
+    assert len(proposals) == 1, messages
     assert "تومان" in proposals[0]
     # the real reason the AI was not used is never hidden from the user
     assert any("هوش مصنوعی" in m for m in messages)
@@ -290,7 +297,17 @@ async def test_preview_survives_a_site_that_never_shows_a_budget(tmp_path, monke
     service, api, store = make_service(tmp_path, monkeypatch)
     # no telegram.bot_token → the onboarding gate stays open; no LLM key →
     # generation uses the offline template (no network, no retry backoff)
-    store.update({"telegram.chat_ids": ["777"], "marketplace.name": "mock"})
+    store.update(
+        {
+            "telegram.chat_ids": ["777"],
+            "marketplace.name": "mock",
+            "users.777.profile.full_name": "علی اقبالی",
+            "users.777.profile.first_name": "علی",
+            "users.777.profile.role": "برنامه‌نویس پایتون",
+            "users.777.profile.stack": ["Python", "Django"],
+            "users.777.profile.skills": ["Python", "Django"],
+        }
+    )
     store.set("runtime.submit_mode", "live")
 
     async def fetch_no_budget(self):
@@ -398,8 +415,12 @@ def ready_store(store: SettingsStore) -> None:
             "telegram.bot_token": TOKEN,
             "telegram.chat_ids": ["777"],
             "marketplace.name": "mock",
-            "profile.full_name": "علی اقبالی",
             "proposal.tone": "فنی و مستقیم",
+            "users.777.profile.full_name": "علی اقبالی",
+            "users.777.profile.first_name": "علی",
+            "users.777.profile.role": "برنامه‌نویس پایتون",
+            "users.777.profile.stack": ["Python", "Django"],
+            "users.777.profile.skills": ["Python", "Django"],
         }
     )
     _seed_per_user_llm(store, "777")
@@ -725,12 +746,7 @@ def test_a_telegram_outage_does_not_kill_the_command(tmp_path, monkeypatch):
     assert "All connection attempts failed" in service._last_send_error
 
 
-async def test_smart_login_collects_values_saves_only_the_session_and_continues(tmp_path, monkeypatch):
-    from bidpilot.per_user import get_user
-    from bidpilot.sitepath.login_manager import LoginPathManager
-    from bidpilot.sitepath.login_runner import LoginOutcome
-    from bidpilot.sitepath.login_schema import LoginInput
-
+async def test_smart_login_offers_the_browser_button_and_asks_nothing(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     _seed_per_user_llm(store)
     store.update(
@@ -741,51 +757,14 @@ async def test_smart_login_collects_values_saves_only_the_session_and_continues(
         }
     )
 
-    class Sess:
-        submitted = []
-
-        async def open(self):
-            return LoginOutcome(
-                "need_input",
-                inputs=[
-                    LoginInput(kind="identifier", label="شماره موبایل", selector="#a"),
-                    LoginInput(kind="password", label="رمز عبور", selector="#b"),
-                ],
-            )
-
-        async def submit(self, values):
-            Sess.submitted.append(values)
-            return LoginOutcome("ok", cookie_header="sess=abc; csrf=1")
-
-        async def close(self):
-            pass
-
-    async def no_provider(*a, **k):
-        return None, None
-
-    called = []
-
-    async def fake_post_setup(chat_id, *, site=None, login_wizard=None):
-        called.append(chat_id)
-        assert site == "ponisha"
-        return True
-
-    monkeypatch.setattr("bidpilot.profile_import._provider_for_user", no_provider)
-    monkeypatch.setattr(LoginPathManager, "new_session", lambda self, **kw: (Sess(), None))
-    monkeypatch.setattr(LoginPathManager, "record", lambda *a, **k: None)
-    monkeypatch.setattr(service, "_post_setup", fake_post_setup)
-
     assert await service._maybe_smart_login("777") is True
-    assert "شماره موبایل" in api.last_text
-    await service.handle_update(message(777, "09121234567"))
-    assert "رمز عبور" in api.last_text
-    await service.handle_update(message(777, "s3cret"))
-
-    assert Sess.submitted == [["09121234567", "s3cret"]]
-    assert get_user(store, "777", "credentials.ponisha.cookie") == "sess=abc; csrf=1"
-    assert get_user(store, "777", "credentials.ponisha.method") == "cookie"
-    assert called == ["777"] and "777" not in service._login_wizards
-    assert "s3cret" not in repr(store._data if hasattr(store, "_data") else "")
+    assert "روی دکمه بزن" in api.last_text
+    markup = api.sent[-1][2]
+    assert "login:ponisha" in str(markup)
+    assert "شماره موبایل" not in api.last_text
+    assert "رمز عبور" not in api.last_text
+    assert "کد پیامکی" in api.last_text  # only to say it is never seen
+    assert "777" not in service._login_wizards
 
 
 def test_profile_command_keeps_per_user_queue_and_hides_legacy_global_error(tmp_path, monkeypatch):

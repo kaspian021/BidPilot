@@ -311,6 +311,34 @@ def apply_per_user_config(
     """
     from .config import Secrets, secrets_from_store
 
+    # Profile first: every user owns their own fields, with or without an LLM key.
+    for field in (
+        "stack",
+        "skills",
+        "fields",
+        "highlights",
+        "full_name",
+        "first_name",
+        "role",
+        "intro",
+        "proof",
+        "years_experience",
+        "portfolio_url",
+        "signature",
+        "tone",
+        "default_amount",
+    ):
+        value = get_user(store, chat_id, f"profile.{field}")
+        if value is not None:
+            try:
+                setattr(
+                    cfg.profile,
+                    field,
+                    list(value) if field in {"stack", "skills", "fields", "highlights"} else value,
+                )
+            except Exception:  # noqa: BLE001 - one bad stored value never blocks a run
+                pass
+
     # LLM
     provider = build_user_llm_provider(store, chat_id)
     if provider is not None:
@@ -331,23 +359,6 @@ def apply_per_user_config(
             except Exception:
                 pass
         # delivery days override?
-        # profile
-        for field in (
-            "stack",
-            "full_name",
-            "first_name",
-            "role",
-            "years_experience",
-            "highlights",
-            "portfolio_url",
-            "signature",
-        ):
-            v = get_user(store, chat_id, f"profile.{field}")
-            if v is not None:
-                try:
-                    setattr(cfg.profile, field, v if field not in ("stack", "highlights") else list(v))
-                except Exception:
-                    pass
         # marketplace per-user: override sources
         mname = get_user(store, chat_id, "marketplace.name")
         if sites:

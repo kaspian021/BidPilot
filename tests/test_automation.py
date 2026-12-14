@@ -163,7 +163,11 @@ async def test_run_asks_for_confirmation_with_the_effective_settings(env, monkey
             "runtime.submit_mode": "dry_run",
             "proposal.tone": "رسمی و کوتاه",
             "pricing.bid_percent": 45,
-            "profile.full_name": "علی اقبالی",
+            "users.777.profile.full_name": "علی اقبالی",
+            "users.777.profile.first_name": "علی",
+            "users.777.profile.role": "برنامه‌نویس",
+            "users.777.profile.stack": ["Python", "Django"],
+            "users.777.profile.skills": ["Python", "Django"],
         }
     )
     _seed_user_llm(env, profile_skipped=True)

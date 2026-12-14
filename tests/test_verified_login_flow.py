@@ -92,14 +92,14 @@ def test_market_login_selector_does_not_ask_for_a_universal_login_method(tmp_pat
     assert "روش ورود به سایت چطور" not in questions[0].prompt
 
 
-async def test_successful_password_login_is_verified_and_kept_encrypted(tmp_path, monkeypatch):
-    service, api, store = make_service(tmp_path, monkeypatch)
+async def test_a_successful_session_test_marks_the_browser_session_verified(tmp_path, monkeypatch):
+    service, _api, store = make_service(tmp_path, monkeypatch)
     store.set("marketplace.name", "parscoders")
-    save_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw-secret")
+    save_site_credentials(store, "parscoders", method="cookie", cookie="PHPSESSID=from-browser")
 
     async def fake_check(*args, **kwargs):
         return SiteCheck(
-            "parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="credentials", projects=3
+            "parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="cookie", projects=3
         )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
@@ -107,27 +107,25 @@ async def test_successful_password_login_is_verified_and_kept_encrypted(tmp_path
 
     creds = site_credentials("parscoders", store)
     assert creds.verified_ready is True
-    assert creds.password == "pw-secret"  # runner can reuse it without asking again
-    assert any("رمزنگاری‌شده" in text for text in api.texts)
+    assert creds.cookies["PHPSESSID"] == "from-browser"
     raw = (tmp_path / "data" / "settings.json").read_text(encoding="utf-8")
-    assert "pw-secret" not in raw
+    assert "from-browser" not in raw
 
 
-async def test_failed_password_login_is_not_kept(tmp_path, monkeypatch):
-    service, api, store = make_service(tmp_path, monkeypatch)
+async def test_a_failed_session_test_is_not_marked_verified(tmp_path, monkeypatch):
+    service, _api, store = make_service(tmp_path, monkeypatch)
     store.set("marketplace.name", "parscoders")
-    save_site_credentials(store, "parscoders", method="credentials", username="ali", password="wrong-pw")
+    save_site_credentials(store, "parscoders", method="cookie", cookie="PHPSESSID=stale")
 
     async def fake_check(*args, **kwargs):
-        return SiteCheck("parscoders", "پارس‌کدرز", False, "رمز اشتباه است.", method="credentials")
+        return SiteCheck("parscoders", "پارس‌کدرز", False, "نشست منقضی است.", method="cookie")
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
     await service._post_setup("777")
 
     creds = site_credentials("parscoders", store)
-    assert creds.password is None
-    assert creds.username == "ali"
-    assert any("نگه داشته نشد" in text for text in api.texts)
+    assert creds.verified is False
+    assert creds.verified_ready is False
 
 
 async def test_step3_onboarding_finish_starts_selected_site_login_wizard(tmp_path, monkeypatch):

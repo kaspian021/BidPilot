@@ -81,7 +81,8 @@ def test_no_username_or_password_is_ever_written(tmp_path):
     merge_refreshed_session_cookies(store, "newsite", {"sid": "n"}, chat_id="200")
 
     creds = site_credentials("newsite", store, chat_id="200")
-    assert creds.username is None and creds.password is None
+    assert not hasattr(creds, "password")
+    assert not hasattr(creds, "username")
 
 
 # --------------------------------------------------------------- source hook

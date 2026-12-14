@@ -1530,7 +1530,13 @@ def missing_steps(
         missing.append("اتصال تلگرام (توکن ربات + chat_id)")
     if include_credentials and not state["credentials"]:
         missing.append("حساب سایت فریلنسری (اتصال نشست و تأیید مسیر ورود)")
-    if not store.get("profile.full_name"):
+    if chat_id is not None:
+        from .profile_store import has_skills, user_profile
+
+        profile = user_profile(store, chat_id)
+        if not (profile.full_name or profile.first_name) or not has_skills(profile):
+            missing.append("نام و پروفایل (از «⚙️ تنظیمات پروفایل»)")
+    elif not store.get("profile.full_name"):
         missing.append("نام و پروفایل")
     if include_recommended and not state["llm"]:
         missing.append("کلید هوش مصنوعی رایگان (اختیاری ولی توصیه‌شده)")

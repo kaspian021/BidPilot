@@ -1,4 +1,4 @@
-"""Encrypted credential vault + verified-login persistence."""
+"""Encrypted credential vault + verified session persistence (no passwords)."""
 
 import json
 import os
@@ -7,7 +7,6 @@ import stat
 import pytest
 
 from bidpilot.credentials import (
-    discard_unverified_password,
     mark_credentials_verified,
     save_site_credentials,
     save_verified_site_credentials,
@@ -22,95 +21,82 @@ def make_store(tmp_path) -> SettingsStore:
     return store
 
 
-def test_password_is_encrypted_at_rest_but_plain_in_memory(tmp_path):
+def test_the_session_cookie_is_encrypted_at_rest_but_plain_in_memory(tmp_path):
     store = make_store(tmp_path)
-    save_site_credentials(store, "parscoders", method="credentials", username="ali", password="S3cret!pw")
+    save_site_credentials(store, "parscoders", method="cookie", cookie="PHPSESSID=top-secret")
 
     raw = (tmp_path / "data" / "settings.json").read_text(encoding="utf-8")
-    assert "S3cret!pw" not in raw
+    assert "PHPSESSID=top-secret" not in raw
     assert "enc:v1:" in raw
     assert (tmp_path / "data" / ".vault.key").exists()
 
     reopened = SettingsStore(tmp_path / "data" / "settings.json")
     creds = site_credentials("parscoders", reopened)
-    assert creds.password == "S3cret!pw"
-    assert creds.username == "ali"
+    assert creds.cookie == "PHPSESSID=top-secret"
+    assert creds.cookies["PHPSESSID"] == "top-secret"
 
 
-def test_legacy_plaintext_store_is_migrated_on_first_read(tmp_path):
+def test_a_password_in_an_old_store_is_never_read_or_kept_as_login_material(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(
         json.dumps(
-            {
-                "values": {
-                    "credentials": {
-                        "ponisha": {"method": "credentials", "username": "sara", "password": "old-plain"}
-                    }
-                }
-            }
+            {"values": {"credentials": {"ponisha": {"method": "credentials", "password": "old-plain"}}}}
         ),
         encoding="utf-8",
     )
     store = SettingsStore(path)
-    assert store.get("credentials.ponisha.password") == "old-plain"
-    assert "old-plain" not in path.read_text(encoding="utf-8")
+
+    creds = site_credentials("ponisha", store)
+    assert not hasattr(creds, "password")
+    assert creds.ready is False
+    assert creds.method == "cookie"
 
 
-def test_verified_login_is_remembered_and_reused(tmp_path):
+def test_verified_session_is_remembered_and_reused(tmp_path):
     store = make_store(tmp_path)
     save_verified_site_credentials(
-        store, "ponisha", chat_id="200", method="credentials", username="sara", password="pw-12345"
+        store, "ponisha", chat_id="200", method="cookie", cookie="PHPSESSID=session-200"
     )
     creds = site_credentials("ponisha", store, chat_id="200")
     assert creds.verified_ready is True
-    assert creds.verified_method == "credentials"
-    assert creds.password == "pw-12345"  # decrypted transparently for the runner
+    assert creds.verified_method == "cookie"
+    assert creds.cookies["PHPSESSID"] == "session-200"
     assert "ورود تأییدشده" in creds.summary
-    # and it is still ciphertext on disk
-    assert "pw-12345" not in (tmp_path / "data" / "settings.json").read_text(encoding="utf-8")
+    assert "session-200" not in (tmp_path / "data" / "settings.json").read_text(encoding="utf-8")
 
 
-def test_changing_the_password_invalidates_the_verification(tmp_path):
-    store = make_store(tmp_path)
-    save_verified_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw1")
-    assert site_credentials("parscoders", store).verified_ready
-
-    save_site_credentials(store, "parscoders", password="pw2-different")
-    creds = site_credentials("parscoders", store)
-    assert creds.password == "pw2-different"
-    assert creds.verified is False and not creds.verified_ready
-
-
-def test_failed_login_password_is_discarded_not_kept(tmp_path):
-    store = make_store(tmp_path)
-    save_site_credentials(store, "karlancer", method="credentials", username="ali", password="wrong-pw")
-    assert discard_unverified_password(store, "karlancer") is True
-    creds = site_credentials("karlancer", store)
-    assert creds.password is None
-    assert creds.username == "ali"  # kept so the retry only re-asks the password
-    assert creds.ready is False
-
-
-def test_verified_password_survives_the_discard(tmp_path):
+def test_a_token_session_is_ready_without_a_cookie(tmp_path):
     store = make_store(tmp_path)
     save_verified_site_credentials(
-        store, "karlancer", method="credentials", username="ali", password="good-pw"
+        store,
+        "karlancer",
+        chat_id="200",
+        method="token",
+        token="header.payload.signature",
+        token_expires_at=4102444800,
     )
-    assert discard_unverified_password(store, "karlancer") is False
-    assert site_credentials("karlancer", store).password == "good-pw"
+    creds = site_credentials("karlancer", store, chat_id="200")
+    assert creds.method == "token"
+    assert creds.ready is True
+    assert creds.verified_ready is True
+
+
+def test_changing_the_session_invalidates_the_verification(tmp_path):
+    store = make_store(tmp_path)
+    save_verified_site_credentials(store, "parscoders", cookie="PHPSESSID=one")
+    assert site_credentials("parscoders", store).verified_ready
+
+    save_site_credentials(store, "parscoders", cookie="PHPSESSID=two")
+    creds = site_credentials("parscoders", store)
+    assert creds.cookie == "PHPSESSID=two"
+    assert creds.verified is False and not creds.verified_ready
 
 
 def test_mark_verified_for_a_per_user_account(tmp_path):
     store = make_store(tmp_path)
-    store.update(
-        {
-            "users.200.credentials.ponisha.method": "credentials",
-            "users.200.credentials.ponisha.username": "sara",
-            "users.200.credentials.ponisha.password": "pw",
-        }
-    )
+    store.update({"users.200.credentials.ponisha.cookie": "PHPSESSID=per-user"})
     assert not site_credentials("ponisha", store, chat_id="200").verified
-    mark_credentials_verified(store, "ponisha", chat_id="200", method="credentials")
+    mark_credentials_verified(store, "ponisha", chat_id="200", method="cookie")
     creds = site_credentials("ponisha", store, chat_id="200")
     assert creds.verified_ready and creds.verified_at
 
@@ -120,13 +106,11 @@ def test_env_vault_key_wins_and_no_key_file_is_created(tmp_path, monkeypatch):
 
     monkeypatch.setenv("BIDPILOT_VAULT_KEY", Fernet.generate_key().decode())
     store = make_store(tmp_path)
-    save_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw-env")
+    save_site_credentials(store, "parscoders", method="cookie", cookie="PHPSESSID=env")
 
     assert not (tmp_path / "data" / ".vault.key").exists()
-    assert (
-        site_credentials("parscoders", SettingsStore(tmp_path / "data" / "settings.json")).password
-        == "pw-env"
-    )
+    reopened = SettingsStore(tmp_path / "data" / "settings.json")
+    assert site_credentials("parscoders", reopened).cookie == "PHPSESSID=env"
 
 
 def test_wrong_vault_key_fails_loudly_instead_of_using_ciphertext(tmp_path, monkeypatch):
@@ -135,16 +119,16 @@ def test_wrong_vault_key_fails_loudly_instead_of_using_ciphertext(tmp_path, monk
     from bidpilot.settings_store import SettingsError
 
     store = make_store(tmp_path)
-    save_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw-x")
+    save_site_credentials(store, "parscoders", method="cookie", cookie="PHPSESSID=x")
 
     monkeypatch.setenv("BIDPILOT_VAULT_KEY", Fernet.generate_key().decode())
     with pytest.raises(SettingsError):
-        SettingsStore(tmp_path / "data" / "settings.json").get("credentials.parscoders.password")
+        SettingsStore(tmp_path / "data" / "settings.json").get("credentials.parscoders.cookie")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
 def test_vault_key_file_is_private(tmp_path):
     store = make_store(tmp_path)
-    save_site_credentials(store, "parscoders", method="credentials", username="ali", password="pw-mode")
+    save_site_credentials(store, "parscoders", method="cookie", cookie="PHPSESSID=mode")
     key_path = tmp_path / "data" / ".vault.key"
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600

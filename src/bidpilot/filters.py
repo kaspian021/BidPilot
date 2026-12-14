@@ -7,17 +7,25 @@ Two questions matter more than any keyword list:
 
 Both are on by default and the skill vocabulary comes from the user's own
 profile (``profile.stack`` + ``profile.role``), so «طراحی لوگو» or «تدوین ریلز»
-never reaches the proposal generator for a Flutter/.NET developer.
+never reaches the proposal generator for a developer of another craft.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
 from .config import FiltersConfig
 from .models import Project
 from .text import has_any
+
+log = logging.getLogger(__name__)
+
+#: project states that take no new proposal. The name is logged verbatim, so a
+#: site that reports its own state (for example a paid-bid site out of tokens)
+#: gets ``reason=<state>`` in the log without a code change here.
+_UNAVAILABLE_STATES = frozenset({"awarded", "closed", "no_tokens", "already_bid"})
 
 #: role words that are too generic to prove a project matches a skill
 _STOPWORDS = {
@@ -40,7 +48,7 @@ _STOPWORDS = {
     "و",
 }
 
-#: Persian equivalents that should also match, e.g. "موبایل" for "Flutter"
+#: Persian equivalents that should also match a saved English tool name
 _SKILL_ALIASES: dict[str, tuple[str, ...]] = {
     "flutter": ("فلاتر", "اپلیکیشن موبایل", "اپ موبایل"),
     "react native": ("ری‌اکت نیتیو", "اپلیکیشن موبایل"),
@@ -154,8 +162,8 @@ def derive_skill_keywords(stack: list[str], role: str = "") -> list[str]:
             add_keyword(chunk)
 
     # Roles often combine a generic job title with the actual technologies,
-    # e.g. "مهندس Flutter و .NET". Split conjunctions and strip leading/trailing
-    # role words so ".NET" and "Flutter" can match project skill tags directly.
+    # e.g. "مهندس موبایل و وب". Split conjunctions and strip leading/trailing
+    # role words so each saved tool can match project skill tags directly.
     for chunk in re.split(r"[,،/|+]", str(role or "")):
         for part in re.split(r"\s+(?:و|and)\s+", chunk, flags=re.IGNORECASE):
             tokens = normalise_keyword(part).split()
@@ -254,7 +262,13 @@ class ProjectFilter:
         # (or whose bidding window is over) takes no new bid. Skip it before any
         # proposal generation, exactly like every other skip reason.
         availability = str(raw.get("proposal_availability") or "").strip().lower()
-        if availability in ("awarded", "closed"):
+        if availability in _UNAVAILABLE_STATES:
+            log.info(
+                "[MARKET][AVAILABILITY] source=%s id=%s reason=%s",
+                project.source,
+                project.external_id,
+                availability,
+            )
             return FilterDecision(
                 False,
                 str(raw.get("proposal_availability_reason") or "") or "این پروژه پیشنهاد تازه نمی‌پذیرد.",
@@ -318,9 +332,9 @@ class ProjectFilter:
         skill_note = ""
         if cfg.require_skill_match:
             if trust_site_skill_filter:
-                # The list came from the site's own skills filter
-                # (`filterSkillsByUserId` and friends) for this same profile.
-                # The site is the authority: never drop the projects it picked.
+                # The list came from the site's own skills filter for this
+                # same profile. The site is the authority: never drop the
+                # projects it picked.
                 skill_note = "site_skill_filter"
             elif not self.skill_keywords:
                 return FilterDecision(

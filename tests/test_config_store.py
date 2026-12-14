@@ -83,8 +83,6 @@ def test_secrets_come_from_store(tmp_path):
             "telegram.chat_ids": ["42"],
             "llm.provider": "groq",
             "llm.api_key": "gsk_test_key",
-            "credentials.parscoders.username": "user",
-            "credentials.parscoders.password": "pass",
             "credentials.parscoders.cookie": "PHPSESSID=abc",
         }
     )
@@ -94,8 +92,6 @@ def test_secrets_come_from_store(tmp_path):
     assert secrets.chat_ids_list() == ["42"]
     assert secrets.llm_keys["groq"] == "gsk_test_key"
     assert secrets.llm_api_key == "gsk_test_key"
-    assert secrets.parscoders_username == "user"
-    assert secrets.parscoders_password == "pass"
     assert secrets.parscoders_cookie == "PHPSESSID=abc"
 
 
@@ -115,7 +111,7 @@ def test_get_secrets_reads_the_store(tmp_path, monkeypatch):
 def test_without_store_the_yaml_defaults_are_used(tmp_path):
     config = load_config(CONFIG, store=make_store(tmp_path))
     assert config.runtime.submit_mode in ("dry_run", "live")
-    assert config.profile.full_name
+    assert config.profile.full_name == ""  # shared default stays empty
     assert config.llm.provider in PRESETS
 
 
@@ -149,12 +145,9 @@ def test_env_aliases_for_parscoders_accept_both_spellings(monkeypatch):
     monkeypatch.delenv("PARSCODERS_USERNAME", raising=False)
     documented = Secrets(_env_file=None)
     assert documented.parscoders_cookie == "PHPSESSID=documented"
-    assert documented.parscoders_username == "ali"
 
     monkeypatch.delenv("PARSOCODERS_COOKIE")
-    monkeypatch.delenv("PARSOCODERS_USERNAME")
     monkeypatch.setenv("PARSCODERS_COOKIE", "PHPSESSID=field-name")
-    monkeypatch.setenv("PARSCODERS_PASSWORD", "pw")
     typed = Secrets(_env_file=None)
     assert typed.parscoders_cookie == "PHPSESSID=field-name"
-    assert typed.parscoders_password == "pw"
+    assert not hasattr(typed, "parscoders_password")

@@ -43,7 +43,7 @@ pricing:
   # (for 500,000–1,500,000 @ 0.5  ->  1,000,000)
   ratio: 0.5
   min_step: 5000                  # round to a human-friendly number
-  default_amount: 2000000         # used only when the employer gives no budget
+  default_amount: 0               # 0 = each user sets their own fallback price
   delivery_days: 14
   min_project_budget: 300000
   max_project_budget: null
@@ -146,3 +146,19 @@ sources:
     settings:
       latency: 0
       failure_rate: 0.0
+
+# ---------------------------------------------------------------------------
+# Job boards — read and match only, no résumé is sent from here.
+# Each entry is one folder under src/bidpilot/sources/<type>/ with its own
+# config.yaml. A board can be enabled or disabled on its own.
+# ---------------------------------------------------------------------------
+jobs:
+  - type: "jobvision"
+    enabled: true
+    settings: {}      # defaults: src/bidpilot/sources/jobvision/config.yaml
+  - type: "eestekhdam"
+    enabled: true
+    settings: {}      # defaults: src/bidpilot/sources/eestekhdam/config.yaml
+  - type: "jobinja"
+    enabled: true
+    settings: {}      # defaults: src/bidpilot/sources/jobinja/config.yaml

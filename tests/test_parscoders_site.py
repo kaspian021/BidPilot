@@ -178,9 +178,10 @@ async def test_submit_is_not_called_while_live_submit_is_false():
     assert result.payload_debug["reason_code"] == "submit_not_confirmed"
     assert calls == []
 
-    src.settings["bid"]["live_submit"] = True
-    await src.submit_bid(project, Proposal(text="متن", generated_by="test"), 1_000_000, 14)
-    assert calls == ["621237"]
+    src.settings["bid"]["live_submit"] = True  # stale runtime override is not trusted
+    again = await src.submit_bid(project, Proposal(text="متن", generated_by="test"), 1_000_000, 14)
+    assert again.status is SubmissionStatus.SKIPPED
+    assert calls == []
 
 
 # ----------------------------------------------------------------- check-form

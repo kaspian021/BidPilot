@@ -50,16 +50,17 @@ async def test_submit_bid_stops_before_any_builtin_or_browser_fallback_when_rout
     monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: False)
     source = bare_source(verified=True)
 
+    from bidpilot.models import SubmissionStatus
+
     result = await source.submit_bid(
-        project=SimpleNamespace(),
+        project=SimpleNamespace(external_id="1"),
         proposal=SimpleNamespace(text="test"),
         amount=100,
         delivery_days=3,
     )
 
-    assert isinstance(result, tuple)
-    assert result[0] == "blocked"
-    assert "مسیر ورود" in result[1]
+    assert result.status is SubmissionStatus.SKIPPED
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
     assert source._submit_called is False
 
 

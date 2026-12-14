@@ -147,7 +147,7 @@ async def test_a_new_site_runs_the_list_and_detail_flow_through_the_core(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_the_core_passes_this_site_form_spec_and_refuses_its_banned_text(monkeypatch):
+async def test_the_shared_core_never_opens_a_marketplace_form(monkeypatch):
     calls: list[dict] = []
 
     async def fake_modal(**kwargs):
@@ -157,44 +157,19 @@ async def test_the_core_passes_this_site_form_spec_and_refuses_its_banned_text(m
     monkeypatch.setattr(html_market, "submit_proposal_modal", fake_modal)
     monkeypatch.setattr(HtmlMarketSource, "get_html", _get_html)
     source = _source()
-    source.credentials_present = lambda: True
-    source._verified_login_gate = lambda: (True, "")
-
-    class _Cookies:
-        def set(self, *_args, **_kwargs):
-            pass
-
-    class _Client:
-        cookies = _Cookies()
-
-        async def get(self, *_args, **_kwargs):
-            return SimpleNamespace(
-                status_code=200,
-                text=DETAIL_HTML,
-                url="https://demo.test/project/9",
-                headers={"content-type": "text/html"},
-            )
-
-    async def _client():
-        return _Client()
-
-    source.client = _client
     project = (await source.fetch_projects())[0]
 
-    refused = await source.submit_bid(
-        project, Proposal(text=f"سلام، {CODEWORD} در متن.", generated_by="test"), 900_000, 10
+    result = await source.submit_bid(
+        project,
+        Proposal(text=f"سلام، {CODEWORD} در متن.", generated_by="test"),
+        900_000,
+        10,
     )
-    assert refused.status is SubmissionStatus.SKIPPED
-    assert any("اطلاعات تماس" in issue for issue in refused.payload_debug.get("errors", []))
-    assert calls == []  # a refused plan never opens the form
 
-    clean = "سلام و وقت بخیر. این پروژه را با یک برنامه‌ی روشن انجام می‌دهم و تحویل مرحله‌ای است."
-    result = await source.submit_bid(project, Proposal(text=clean, generated_by="test"), 900_000, 10)
-
-    assert result.status is SubmissionStatus.DRY_RUN
-    assert len(calls) == 1
-    assert calls[0]["form_spec"]["trigger_labels"] == ["Open proposal"]
-    assert calls[0]["form_spec"]["amount_names"] == ["bid_amount"]
+    assert result.status is SubmissionStatus.SKIPPED
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
+    assert calls == []
+    assert source.settings["bid"]["live_submit"] is False
     await source.aclose()
 
 

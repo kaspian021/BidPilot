@@ -1,6 +1,6 @@
 {{ greeting }} 🌱
 
-من {{ profile.first_name }} هستم، {{ profile.role }} با {{ years_fa }} سال تجربه در {{ profile.stack_short }}. {{ relevance }}
+من {{ profile.first_name }} هستم{% if profile.role %}، {{ profile.role }}{% endif %}{% if profile.years_experience > 0 %} با {{ years_fa }} سال تجربه{% endif %}{% if profile.skills_all_short %} در {{ profile.skills_all_short }}{% endif %}. {{ relevance }}
 
 درباره‌ی «{{ project.title }}» متن شما را دقیق خواندم. در بررسی همین پروژه، این نکته‌ها و مسیرهای پیشنهادی را می‌بینم:
 

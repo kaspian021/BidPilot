@@ -115,7 +115,7 @@ def test_missing_trigger_and_countdown_close_the_project():
 
 # ------------------------------------------------------- modal submit routing
 @pytest.mark.asyncio
-async def test_page_without_a_form_routes_to_the_modal_flow(monkeypatch):
+async def test_page_without_a_form_still_never_opens_a_submit_modal(monkeypatch):
     calls: list[dict] = []
 
     async def fake_modal(**kwargs):
@@ -162,11 +162,9 @@ async def test_page_without_a_form_routes_to_the_modal_flow(monkeypatch):
         source, _project(), Proposal(text="سلام، پیشنهاد من …", generated_by="test"), 12_000_000, 10
     )
 
-    assert result.status is SubmissionStatus.SUBMITTED
-    assert len(calls) == 1
-    assert calls[0]["amount"] == 12_000_000
-    assert calls[0]["days"] == 10
-    assert calls[0]["page_url"] == "https://ponisha.ir/project/765964"
+    assert result.status is SubmissionStatus.SKIPPED
+    assert result.payload_debug == {"reason_code": "live_submission_disabled", "request_sent": False}
+    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -209,7 +207,7 @@ async def test_awarded_page_never_reaches_the_modal_flow(monkeypatch):
     )
 
     assert result.status is SubmissionStatus.SKIPPED
-    assert "انتخاب کرده" in result.message
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
 
 
 # ------------------------------------------------------------ learner guards

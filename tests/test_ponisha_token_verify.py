@@ -158,6 +158,6 @@ async def test_a_plan_refusal_never_reaches_the_browser(monkeypatch):
     result = await source.submit_bid(_project(), Proposal(text="سلام"), 5_000_000, 14)
 
     assert result.status is SubmissionStatus.SKIPPED
-    assert "پیشنهاد فرستاده نشد" in result.message
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
     assert called["builtin"] is False
     await source.aclose()

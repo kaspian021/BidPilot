@@ -205,11 +205,10 @@ def test_market_config_is_declarative_and_contains_no_credentials():
 
     verified = good_analysis(bid_ready=True, bid_validation_note="فرم بررسی شد.")
     verified_config = verified.market_config("https://marketplace.example.org", bid_enabled=True)
-    assert verified_config["bid"]["enabled"] is True
-    assert verified_config["bid"]["browser_submit"] is True
-    # Form verification alone is not permission to submit live bids.
-    assert verified.market_config("https://marketplace.example.org")["bid"]["enabled"] is False
-    assert verified_config["bid"]["form_selectors"] == ["form#bid"]
+    # Registry validation is metadata only; this build can never submit.
+    assert verified_config["bid"]["enabled"] is False
+    assert verified_config["bid"]["browser_submit"] is False
+    assert verified_config["bid"]["form_selectors"] == []
     assert "password" not in str(config).lower()
     assert "cookie=" not in str(config).lower()
 
@@ -290,23 +289,22 @@ async def test_approved_site_is_loaded_as_a_dynamic_market_adapter(tmp_path, mon
     # Enabling bidding updates the already-registered class without a restart.
     registry.enable_bidding(record["site_id"], admin_id="second-admin")
     available_sources()
-    assert get_source_class(record["site_id"]).default_settings["bid"]["enabled"] is True
+    assert get_source_class(record["site_id"]).default_settings["bid"]["enabled"] is False
+    assert get_source_class(record["site_id"]).default_settings["bid"]["browser_submit"] is False
 
     # An already-created source instance picks up the server-approved change too.
     source._playbook_mode = lambda: "off"
     source._submit_bid_builtin = AsyncMock(return_value="submitted")
     result = await source.submit_bid(None, None, 100, 3)
-    assert result == "submitted"
-    source._submit_bid_builtin.assert_awaited_once()
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
+    source._submit_bid_builtin.assert_not_awaited()
 
-    # The emergency stop also reaches already-created source instances.
+    # Registry approval may enable inspection metadata, never live submission.
     registry.disable_bidding(record["site_id"], admin_id="owner")
     available_sources()
-    sentinel = object()
-    source.fail = lambda _message: sentinel
     stopped = await source.submit_bid(None, None, 100, 3)
-    assert stopped is sentinel
-    assert source._submit_bid_builtin.await_count == 1
+    assert stopped.payload_debug["request_sent"] is False
+    assert source._submit_bid_builtin.await_count == 0
     reset_site_registry_cache()
 
 
@@ -423,8 +421,9 @@ def test_live_bidding_requires_publication_and_a_second_admin_approval(tmp_path)
     enabled = registry.enable_bidding(pending["site_id"], admin_id="admin-2")
     assert enabled["bid_enabled"] is True
     assert enabled["bid_enabled_by"] == "admin-2"
-    assert enabled["config"]["bid"]["enabled"] is True
-    assert registry.approved()[0]["config"]["bid"]["enabled"] is True
+    # Admin validation metadata may be true, but runtime submission stays locked.
+    assert enabled["config"]["bid"]["enabled"] is False
+    assert registry.approved()[0]["config"]["bid"]["enabled"] is False
 
     disabled = registry.disable_bidding(pending["site_id"], admin_id="admin-3")
     assert disabled["bid_enabled"] is False
@@ -454,11 +453,8 @@ async def test_html_market_source_never_submits_when_bidding_is_disabled():
             "disabled_reason": "فرم ارسال هنوز بررسی نشده است.",
         }
     }
-    sentinel = object()
-    source.fail = lambda _message: sentinel
-
     result = await HtmlMarketSource.submit_bid(source, None, None, 100, 3)
-    assert result is sentinel
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
 
 
 def test_legacy_approved_site_is_migrated_to_read_only(tmp_path):
@@ -508,11 +504,8 @@ async def test_custom_marketplace_user_override_cannot_unlock_live_bidding():
     )
     source = object.__new__(custom_cls)
     source.settings = {"bid": {"enabled": True}}
-    sentinel = object()
-    source.fail = lambda _message: sentinel
-
     result = await HtmlMarketSource.submit_bid(source, None, None, 100, 3)
-    assert result is sentinel
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
 
 
 def test_registry_corruption_fails_closed_without_overwriting_existing_file(tmp_path):

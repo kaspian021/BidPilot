@@ -108,7 +108,7 @@ def _source(client: _Client) -> PonishaSource:
 
 
 @pytest.mark.asyncio
-async def test_a_logged_out_page_fails_fast_and_never_opens_the_modal(monkeypatch, caplog):
+async def test_builtin_submit_path_is_locked_even_for_a_logged_out_page(monkeypatch, caplog):
     async def boom(**_kwargs):  # pragma: no cover - must not run
         raise AssertionError("the modal must not open for a guest page")
 
@@ -120,13 +120,9 @@ async def test_a_logged_out_page_fails_fast_and_never_opens_the_modal(monkeypatc
         _source(client), _project(), Proposal(text=DESCRIPTION, generated_by="test"), 12_000_000, 10
     )
 
-    assert result.status is SubmissionStatus.FAILED
-    assert result.payload_debug["reason_code"] == "not_logged_in"
-    assert result.payload_debug["auth_state"] == "logged_out"
-    assert result.payload_debug["path_problem"] is False
-    assert client.gets == 2  # one load, exactly one reload
-    assert "[BID][AUTH] source=ponisha id=765964 state=logged_out" in caplog.text
-    assert "where=reload" in caplog.text
+    assert result.status is SubmissionStatus.SKIPPED
+    assert result.payload_debug == {"reason_code": "live_submission_disabled", "request_sent": False}
+    assert client.gets == 0
     assert "FORM-FIELDS-MISSING" not in caplog.text
 
 

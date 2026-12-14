@@ -516,8 +516,8 @@ def _profile_field(name: str) -> Any:
     defaults = {
         "first_name": "",
         "full_name": "",
-        "role": "برنامه‌نویس",
-        "years_experience": 5,
+        "role": "",
+        "years_experience": 0,
         "stack": [],
         "highlights": [],
         "portfolio_url": "",
@@ -696,11 +696,17 @@ def profile_questions(store: SettingsStore) -> list[Question]:
 DEFAULT_BID_PERCENT = 60
 
 
-def bid_percent(store: SettingsStore) -> int:
-    """How much of the employer's budget we bid (percent), 10‑100."""
-    stored = store.get("pricing.bid_percent")
-    if stored is None:
+def bid_percent(store: SettingsStore, chat_id: str | int | None = None) -> int:
+    """How much of the employer's budget this user bids (percent), 10‑100."""
+    if chat_id is None:
+        stored = store.get("pricing.bid_percent")
         ratio = store.get("pricing.ratio")
+    else:
+        from .per_user import get_user
+
+        stored = get_user(store, chat_id, "pricing.bid_percent")
+        ratio = get_user(store, chat_id, "pricing.ratio")
+    if stored is None:
         try:
             stored = round(float(ratio) * 100) if ratio is not None else None
         except (TypeError, ValueError):
@@ -784,7 +790,7 @@ def user_pricing_questions(store: SettingsStore, chat_id: str | int) -> list[Que
                 return int(v)
             except Exception:
                 pass
-        return bid_percent(s)
+        return DEFAULT_BID_PERCENT
 
     def _strategy_default(s: SettingsStore):
         from .per_user import get_user
@@ -850,11 +856,12 @@ def marketplace_login_site_questions(store: SettingsStore, chat_id: str | int) -
     from .per_user import get_user, user_key
 
     def _default(s: SettingsStore) -> str:
+        from .user_sites import user_sites
+
         return str(
             get_user(s, chat_id, "marketplace.login_site")
             or get_user(s, chat_id, "marketplace.name")
-            or s.get("marketplace.name")
-            or DEFAULT_SITE
+            or user_sites(s, chat_id)[0]
         )
 
     return [
@@ -918,9 +925,7 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             choices=list(TONE_CHOICES),
             allow_custom=True,
             help="می‌توانی شماره یکی از گزینه‌ها را بفرستی، یا لحن دلخواهت را با جمله‌ی خودت بنویسی.",
-            dynamic_default=lambda s: (
-                get_user(s, chat_id, "proposal.tone") or s.get("proposal.tone") or TONE_CHOICES[0].value
-            ),
+            dynamic_default=lambda s: get_user(s, chat_id, "proposal.tone") or TONE_CHOICES[0].value,
         ),
         Question(
             key="proposal.style_instructions",
@@ -929,11 +934,7 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             key_fn=_ukey("proposal.style_instructions"),
             optional=True,
             help="مثال: «همیشه اول یک سؤال درباره‌ی ددلاین بپرس، روی تحویل مرحله‌ای تأکید کن، از تعریف‌کردن از کارفرما پرهیز کن، جمله‌ها کوتاه باشند.» — با /skip رد می‌شوی.",
-            dynamic_default=lambda s: (
-                get_user(s, chat_id, "proposal.style_instructions")
-                or s.get("proposal.style_instructions")
-                or ""
-            ),
+            dynamic_default=lambda s: get_user(s, chat_id, "proposal.style_instructions") or "",
         ),
         Question(
             key="proposal.max_chars",
@@ -944,9 +945,7 @@ def user_style_questions(store: SettingsStore, chat_id: str | int) -> list[Quest
             default=1500,
             help="بین ۴۰۰ تا ۳۰۰۰. کوتاه‌تر = خواناتر.",
             validator=lambda value: None if 400 <= int(value) <= 3000 else "عدد بین ۴۰۰ تا ۳۰۰۰ بنویس.",
-            dynamic_default=lambda s: (
-                get_user(s, chat_id, "proposal.max_chars") or s.get("proposal.max_chars") or 1500
-            ),
+            dynamic_default=lambda s: get_user(s, chat_id, "proposal.max_chars") or 1500,
         ),
     ]
 
@@ -1330,12 +1329,15 @@ def sites_overview(store: SettingsStore, chat_id: str | int | None = None) -> li
     return rows
 
 
-def mark_setup_complete(store: SettingsStore, *, complete: bool = True) -> None:
-    store.set("setup.completed", bool(complete))
+def mark_setup_complete(
+    store: SettingsStore, *, complete: bool = True, chat_id: str | int | None = None
+) -> None:
+    prefix = f"users.{str(chat_id)}.setup" if chat_id is not None else "setup"
+    store.set(f"{prefix}.completed", bool(complete))
     if complete:
         from datetime import datetime, timezone
 
-        store.set("setup.completed_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        store.set(f"{prefix}.completed_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 
 # ---------------------------------------------------------------------------
@@ -1455,16 +1457,13 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
     """Per-user readiness — for gating /status and /preview."""
     from .per_user import get_user, get_user_llm_model, get_user_llm_provider_id, is_user_llm_verified
 
-    provider = get_user_llm_provider_id(store, chat_id) or _current_provider(store)
+    provider = get_user_llm_provider_id(store, chat_id) or DEFAULT_PROVIDER
     try:
         preset = get_preset(provider)
     except KeyError:
         preset = get_preset(DEFAULT_PROVIDER)
         provider = DEFAULT_PROVIDER
     has_key = bool(is_user_llm_verified(store, chat_id) and get_user_llm_model(store, chat_id))
-    # Fallback to global if per-user not set (old installs)
-    if not has_key:
-        has_key = bool(store.get("llm.api_key") or store.get(f"llm.keys.{provider}"))
     from .user_sites import user_sites
 
     selected_sites = user_sites(store, chat_id)
@@ -1480,38 +1479,28 @@ def user_readiness(store: SettingsStore, chat_id: str | int) -> dict[str, Any]:
             auth_mode == "none"
             or site_credentials(marketplace, store, chat_id=chat_id, method_default=auth_mode).ready
         )
-    # Per-user profile name
-    full_name = get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
+    # Personal profile metadata is scoped to the requesting Telegram user.
+    full_name = get_user(store, chat_id, "profile.full_name") or ""
     return {
         "site": marketplace,
         "telegram": bool(store.get("telegram.bot_token") and store.get("telegram.chat_ids")),
         "llm": bool(has_key or not preset.requires_key),
         "llm_provider": provider,
         "llm_title": preset.title,
-        "llm_model": get_user_llm_model(store, chat_id) or (store.get("llm.model") or preset.model),
+        "llm_model": get_user_llm_model(store, chat_id) or preset.model,
         "llm_verified": bool(is_user_llm_verified(store, chat_id)),
         "marketplace": marketplace,
         "credentials": creds_ok,
-        "tone": get_user(store, chat_id, "proposal.tone") or store.get("proposal.tone") or "",
-        "style": bool(
-            get_user(store, chat_id, "proposal.style_instructions")
-            or store.get("proposal.style_instructions")
-        ),
+        "tone": get_user(store, chat_id, "proposal.tone") or "",
+        "style": bool(get_user(store, chat_id, "proposal.style_instructions")),
         "mode": store.get("runtime.submit_mode") or "dry_run",
-        "profile_source": str(
-            get_user(store, chat_id, "profile.source") or store.get("profile.source") or ""
-        ),
-        "profile_imported_at": get_user(store, chat_id, "profile.imported_at")
-        or store.get("profile.imported_at"),
-        "profile_imported": bool(
-            get_user(store, chat_id, "profile.imported_at") or store.get("profile.imported_at")
-        ),
-        "profile_error": str(
-            get_user(store, chat_id, "profile.import_error") or store.get("profile.import_error") or ""
-        ),
-        "bid_percent": bid_percent(store),  # TODO per-user
+        "profile_source": str(get_user(store, chat_id, "profile.source") or ""),
+        "profile_imported_at": get_user(store, chat_id, "profile.imported_at"),
+        "profile_imported": bool(get_user(store, chat_id, "profile.imported_at")),
+        "profile_error": str(get_user(store, chat_id, "profile.import_error") or ""),
+        "bid_percent": bid_percent(store, chat_id),
         "preview": preview_is_fresh(store, chat_id=chat_id),
-        "setup_completed": bool(store.get("setup.completed")),
+        "setup_completed": bool(get_user(store, chat_id, "setup.completed")),
         "full_name": full_name,
     }
 
@@ -1534,8 +1523,8 @@ def missing_steps(
         from .profile_store import has_skills, user_profile
 
         profile = user_profile(store, chat_id)
-        if not (profile.full_name or profile.first_name) or not has_skills(profile):
-            missing.append("نام و پروفایل (از «⚙️ تنظیمات پروفایل»)")
+        if not has_skills(profile):
+            missing.append("مهارت‌ها (از «⚙️ تنظیمات پروفایل»)")
     elif not store.get("profile.full_name"):
         missing.append("نام و پروفایل")
     if include_recommended and not state["llm"]:
@@ -1576,9 +1565,7 @@ def _profile_status_line(
     if chat_id is not None:
         from .per_user import get_user
 
-        name = str(
-            get_user(store, chat_id, "profile.full_name") or store.get("profile.full_name") or ""
-        ).strip()
+        name = str(get_user(store, chat_id, "profile.full_name") or "").strip()
     else:
         name = str(store.get("profile.full_name") or "").strip()
     if not name:
@@ -1605,9 +1592,17 @@ def _profile_source_label(source: str) -> str:
     }.get(str(source or ""), str(source or ""))
 
 
-def tone_summary(store: SettingsStore) -> str:
-    tone = store.get("proposal.tone") or "حرفه‌ای و صمیمی"
-    style = (store.get("proposal.style_instructions") or "").strip()
+def tone_summary(store: SettingsStore, chat_id: str | int | None = None) -> str:
+    if chat_id is None:
+        tone_value = store.get("proposal.tone")
+        style_value = store.get("proposal.style_instructions")
+    else:
+        from .per_user import get_user
+
+        tone_value = get_user(store, chat_id, "proposal.tone")
+        style_value = get_user(store, chat_id, "proposal.style_instructions")
+    tone = tone_value or "حرفه‌ای و صمیمی"
+    style = (style_value or "").strip()
     text = f"🎭 لحن فعلی: {tone}"
     if style:
         text += f"\n📝 دستورها: {style}"

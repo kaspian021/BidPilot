@@ -125,6 +125,64 @@ async def test_a_new_user_is_told_to_register_skills_before_matching(tmp_path, m
     _ = api.answered
 
 
+def test_new_user_cannot_fetch_marketplace_projects_before_registering_skills(tmp_path, monkeypatch):
+    service, api, store = make_service(tmp_path, monkeypatch)
+    store.delete("users.777.profile.skills")
+    store.delete("users.777.profile.stack")
+
+    def unexpected_source(*args, **kwargs):
+        raise AssertionError("a source must not be created before this user registers skills")
+
+    monkeypatch.setattr("bidpilot.sources.create_source", unexpected_source)
+    asyncio.run(service.handle_update(callback("projects:site:parscoders")))
+
+    assert "اول مهارت‌هات رو ثبت کن" in "\n".join(api.edited)
+    assert "profile:setup" in str(api.edited_markup[-1])
+
+
+def test_marketplace_source_and_project_filter_use_the_active_user(tmp_path, monkeypatch):
+    service, api, store = make_service(tmp_path, monkeypatch)
+    from bidpilot.per_user import current_chat_id
+
+    class Source:
+        async def fetch_projects(self):
+            assert current_chat_id.get() == "777"
+            return [
+                Project(
+                    source="parscoders",
+                    external_id="match",
+                    title="ساخت API با Django",
+                    url="https://parscoders.com/project/match",
+                    skills=["Django"],
+                    budget=Budget(min=1_000_000, max=2_000_000),
+                ),
+                Project(
+                    source="parscoders",
+                    external_id="other",
+                    title="طراحی لوگو",
+                    url="https://parscoders.com/project/other",
+                    skills=["Photoshop"],
+                    budget=Budget(min=1_000_000, max=2_000_000),
+                ),
+            ]
+
+        async def aclose(self):
+            assert current_chat_id.get() == "777"
+
+    def create_source(*args, **kwargs):
+        assert current_chat_id.get() == "777"
+        return Source()
+
+    monkeypatch.setattr("bidpilot.sources.create_source", create_source)
+    asyncio.run(service.handle_update(callback("projects:site:parscoders")))
+
+    project_buttons = str(api.sent[-1][2])
+    assert "ساخت API با Django" in project_buttons
+    assert "طراحی لوگو" not in project_buttons
+    assert "draft:open:0" in project_buttons
+    assert current_chat_id.get() is None
+
+
 def test_start_shows_three_short_doors(tmp_path, monkeypatch):
     service, api, _store = make_service(tmp_path, monkeypatch)
 
@@ -259,6 +317,7 @@ def test_projects_then_a_draft_with_every_field(tmp_path, monkeypatch):
                     title="ساخت ربات فروشگاهی",
                     url="https://parscoders.com/project/621237",
                     budget=Budget(min=10_000_000, max=20_000_000),
+                    skills=["Python", "Django"],
                 )
             ]
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from bidpilot.config import Profile, load_config
@@ -117,15 +118,6 @@ def test_shared_default_profile_is_empty(monkeypatch, tmp_path):
 
 
 def test_shared_files_have_no_personal_values():
-    files = [
-        "config/profile.yaml",
-        "config/config.yaml",
-        "src/bidpilot/config.py",
-        "src/bidpilot/bot.py",
-        "src/bidpilot/bot_menu.py",
-        "src/bidpilot/profile_store.py",
-        "src/bidpilot/proposals/writer.py",
-    ]
     personal = (
         "Ali Kaspian",
         "MobileFaceNet",
@@ -135,10 +127,30 @@ def test_shared_files_have_no_personal_values():
         "TFLite",
         "علی اقبالی",
     )
-    for name in files:
-        text = (ROOT / name).read_text(encoding="utf-8")
+    shared_files = [
+        *(ROOT / "src" / "bidpilot").rglob("*.py"),
+        *(ROOT / "config").rglob("*.yaml"),
+        *(ROOT / "config").rglob("*.yml"),
+    ]
+    for path in shared_files:
+        text = path.read_text(encoding="utf-8")
         for word in personal:
-            assert word.casefold() not in text.casefold(), f"{word} in {name}"
+            assert word.casefold() not in text.casefold(), f"{word} in {path.relative_to(ROOT)}"
+
+
+
+def test_new_telegram_user_cannot_consume_legacy_global_profile_import(tmp_path):
+    from bidpilot.profile_import import pending_import, run_pending_import
+
+    store = SettingsStore(tmp_path / "settings.json")
+    legacy_pending = {"type": "url", "value": "https://github.com/legacy-owner"}
+    store.set("profile.import_pending", legacy_pending)
+
+    result = asyncio.run(run_pending_import(store, chat_id="new-user"))
+
+    assert result is None
+    assert store.get("profile.import_pending") == legacy_pending
+    assert pending_import(store, chat_id="new-user", include_global=False) is None
 
 
 def test_owner_profile_migrates_once(tmp_path):
@@ -161,3 +173,91 @@ def test_owner_profile_migrates_once(tmp_path):
     save_user_profile(store, "777", skills=["فقط مهارت تازه"])
     assert migrate_owner_profile(store) is False
     assert user_profile(store, "777").skills == ["فقط مهارت تازه"]
+
+
+def test_legacy_yaml_profile_moves_only_to_the_owner_and_is_removed_from_shared_config(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_path = config_dir / "config.yaml"
+    config_path.write_text(
+        "pricing:\n  default_amount: 2500000\nfilters:\n  skill_keywords: [Python, Django]\n",
+        encoding="utf-8",
+    )
+    (config_dir / "profile.yaml").write_text(
+        "first_name: مالک\n"
+        "full_name: مالک قدیمی\n"
+        "role: توسعه‌دهنده وب\n"
+        "years_experience: 7\n"
+        "skills: [Python, Django]\n"
+        "stack: [PostgreSQL, Docker]\n"
+        "intro: معرفی قدیمی\n"
+        "proof: نمونه‌کار قدیمی\n",
+        encoding="utf-8",
+    )
+    store = SettingsStore(tmp_path / "settings.json")
+    store.set("telegram.chat_ids", ["7001"])
+
+    cfg = load_config(config_path, store=store)
+    owner = user_profile(store, "7001")
+    other = user_profile(store, "7002")
+
+    assert owner.full_name == "مالک قدیمی"
+    assert owner.skills == ["Python", "Django"]
+    assert owner.stack == ["PostgreSQL", "Docker"]
+    assert owner.default_amount == 2_500_000
+    assert owner.intro == "معرفی قدیمی"
+    assert owner.proof == "نمونه‌کار قدیمی"
+    assert other.skills_all == []
+    assert cfg.profile.skills_all == []
+    assert store.get("profile.skills") is None
+    assert store.get("profile.stack") is None
+    assert store.get("pricing.default_amount") is None
+    assert store.get("filters.skill_keywords") is None
+    assert store.get("users.7001.filters.skill_keywords") == ["Python", "Django"]
+
+
+def test_applying_a_new_user_config_discards_a_preexisting_profile(tmp_path):
+    from bidpilot.config import AppConfig
+    from bidpilot.per_user import apply_per_user_config
+
+    store = SettingsStore(tmp_path / "settings.json")
+    cfg = AppConfig()
+    cfg.profile = Profile(
+        first_name="نام قبلی",
+        full_name="پروفایل قبلی",
+        role="برنامه‌نویس",
+        skills=["Python"],
+        stack=["Django"],
+    )
+
+    apply_per_user_config(store, "new-user", cfg)
+
+    assert cfg.profile.full_name == ""
+    assert cfg.profile.skills_all == []
+    assert cfg.pricing["default_amount"] == 0
+    assert cfg.filters.skill_keywords == []
+
+
+def test_per_user_pricing_and_tone_apply_even_without_an_llm_provider(tmp_path):
+    from bidpilot.config import AppConfig
+    from bidpilot.per_user import apply_per_user_config
+
+    store = SettingsStore(tmp_path / "settings.json")
+    save_user_profile(store, "alice", skills=["Python"], default_amount=1_250_000)
+    store.set("users.alice.pricing.bid_percent", 45)
+    store.set("users.alice.pricing.strategy", "budget_ratio")
+    store.set("users.alice.proposal.tone", "رسمی و کوتاه")
+    store.set("users.alice.proposal.style_instructions", "از ادعاهای اضافه پرهیز کن")
+    cfg = AppConfig()
+    cfg.profile = Profile(first_name="پروفایل اشتراکی", skills=["React"])
+    cfg.pricing["ratio"] = 0.9
+    cfg.proposal.tone = "لحن اشتراکی"
+
+    apply_per_user_config(store, "alice", cfg)
+
+    assert cfg.profile.skills_all == ["Python"]
+    assert cfg.profile.default_amount == 1_250_000
+    assert cfg.pricing["ratio"] == 0.45
+    assert cfg.pricing["strategy"] == "budget_ratio"
+    assert cfg.proposal.tone == "رسمی و کوتاه"
+    assert cfg.proposal.style_instructions == "از ادعاهای اضافه پرهیز کن"

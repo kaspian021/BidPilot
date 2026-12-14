@@ -326,25 +326,16 @@ class SiteAnalysis(BaseModel):
             },
             "bid": {
                 "mode": "form",
-                # Custom-site bidding stays disabled until the real detail-page
-                # form and its required controls have been validated.
-                "enabled": bid_enabled,
-                "disabled_reason": ""
-                if bid_enabled
-                else (
-                    self.bid_validation_note
-                    if not self.bid_ready
-                    else "فعال‌سازی ارسال زنده هنوز توسط مدیر انجام نشده است."
-                ),
-                "browser_submit": bid_enabled,
-                "form_selectors": [self.bid_form_selector] if bid_enabled else [],
-                "fields": {
-                    "amount": [self.amount_selector] if bid_enabled else [],
-                    "description": [self.proposal_selector] if bid_enabled else [],
-                    "days": [self.days_selector] if bid_enabled and self.days_selector else [],
-                },
+                # The registry may record an admin validation decision, but
+                # this build is read-only: no config can enable a submit click.
+                "enabled": False,
+                "disabled_reason": "ارسال مستقیم در این نسخه به‌طور کامل غیرفعال است.",
+                "live_submit": False,
+                "browser_submit": False,
+                "form_selectors": [],
+                "fields": {"amount": [], "description": [], "days": []},
                 "include_hidden": True,
-                "success_text_contains": self.success_markers if bid_enabled else [],
+                "success_text_contains": [],
                 "failure_text_contains": ["قبلاً پیشنهاد", "قبلا پیشنهاد", "وارد شوید", "اعتبار کافی", "خطا"],
             },
             "auth": {

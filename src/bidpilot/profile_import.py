@@ -804,10 +804,14 @@ async def run_pending_import(
     chat_id: str | int | None = None,
 ) -> ImportedProfile | None:
     """Analyse the queued resume/URL, store the fields, clear the queue."""
-    scoped_pending = (
-        pending_import(store, chat_id=chat_id, include_global=False) if chat_id is not None else None
+    # Telegram imports must never consume the machine-wide legacy queue: it
+    # may belong to a different person. The CLI (chat_id=None) keeps its old
+    # standalone queue.
+    pending = (
+        pending_import(store, chat_id=chat_id, include_global=False)
+        if chat_id is not None
+        else pending_import(store)
     )
-    pending = scoped_pending or pending_import(store, chat_id=chat_id)
     if pending is None:
         return None
 
@@ -822,7 +826,7 @@ async def run_pending_import(
         result = await import_from_url(pending["value"], store=store, chat_id=chat_id)
 
     save_profile_fields(store, result.fields, source=result.kind, chat_id=chat_id)
-    clear_pending_import(store, chat_id=chat_id, include_global=scoped_pending is None)
+    clear_pending_import(store, chat_id=chat_id, include_global=chat_id is None)
     return result
 
 

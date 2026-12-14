@@ -15,7 +15,12 @@ from typing import Any
 
 from .config import AppConfig, Secrets
 from .credentials import DEFAULT_COOKIE_NAME
-from .login_broker import DEFAULT_POLL_SECONDS, DEFAULT_TIMEOUT_SECONDS, LoginBroker
+from .login_broker import (
+    DEFAULT_POLL_SECONDS,
+    DEFAULT_TIMEOUT_SECONDS,
+    LoginBroker,
+    LoginWindowClosedError,
+)
 from .sessions import DEFAULT_USER_ID, user_key
 
 log = logging.getLogger(__name__)
@@ -130,6 +135,15 @@ async def login_and_save(
         )
         try:
             session = await broker.open_and_wait(page=page)
+        except LoginWindowClosedError:
+            log.info("[LOGIN] site=%s user=%s result=window_closed", site, who)
+            return LoginOutcome(
+                site=site,
+                user_id=who,
+                ok=False,
+                message="پنجرهٔ ورود بسته شد؛ چون ورود تأیید نشد، هیچ نشست یا اطلاعاتی ذخیره نشد.",
+                auth_mode=broker.auth_mode,
+            )
         except RuntimeError as exc:
             log.warning("[LOGIN] site=%s result=unavailable", site)
             return LoginOutcome(
@@ -146,7 +160,7 @@ async def login_and_save(
                 user_id=who,
                 ok=False,
                 message=(
-                    "⏳ زمان ورود تمام شد. مرورگر بسته شد و هیچ چیزی ذخیره نشد.\n"
+                    "⏳ زمان ورود تمام شد؛ ورود تأیید نشد و هیچ چیزی ذخیره نشد.\n"
                     "هر وقت خواستی دوباره تلاش کن."
                 ),
                 auth_mode=broker.auth_mode,

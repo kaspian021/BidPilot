@@ -87,12 +87,18 @@ class Profile(BaseModel):
     def stack_short(self) -> str:
         return "، ".join(self.stack[:4])
 
+    @property
+    def skills_all_short(self) -> str:
+        return "، ".join(self.skills_all[:4])
+
     def intro_line(self) -> str:
-        if not (self.first_name or self.role or self.stack):
+        if not (self.first_name or self.role or self.stack or self.skills):
             return ""
         years = f"{self.years_experience} سال تجربه" if self.years_experience else ""
-        parts = [part for part in (self.role, years, self.stack_short) if part]
-        return f"من {self.first_name or 'برنامه‌نویس'} هستم، {'، '.join(parts)}."
+        skills = "، ".join(self.skills[:4])
+        parts = [part for part in (self.role, years, self.stack_short, skills) if part]
+        identity = self.first_name or self.role or ""
+        return f"من {identity} هستم، {'، '.join(parts)}." if identity else "، ".join(parts) + "."
 
 
 class RuntimeConfig(BaseModel):
@@ -317,17 +323,6 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
 
 #: Store sections whose values are plain (non-secret) configuration.
 STORE_CONFIG_SECTIONS: dict[str, tuple[str, ...]] = {
-    "profile": (
-        "first_name",
-        "full_name",
-        "role",
-        "years_experience",
-        "stack",
-        "highlights",
-        "portfolio_url",
-        "signature",
-        "tone",
-    ),
     "proposal": (
         "language",
         "tone",
@@ -354,7 +349,6 @@ STORE_CONFIG_SECTIONS: dict[str, tuple[str, ...]] = {
         "max_budget",
         "require_budget",
         "require_skill_match",
-        "skill_keywords",
     ),
     "runtime": (
         "submit_mode",
@@ -377,20 +371,12 @@ def _stored_section(store: SettingsStore, section: str) -> dict[str, Any]:
 
 
 def apply_store_to_raw(raw: dict[str, Any], store: SettingsStore) -> dict[str, Any]:
-    """Overlay persisted user settings on top of the YAML configuration."""
+    """Overlay shared application settings, never a person's profile."""
     raw = dict(raw or {})
-    for section in ("profile", "proposal", "llm", "runtime", "filters"):
+    for section in ("proposal", "llm", "runtime", "filters"):
         stored = _stored_section(store, section)
         if stored:
             raw[section] = deep_merge(raw.get(section) or {}, stored)
-
-    # If the user gave a new name but no signature, never keep the placeholder
-    # signature from profile.yaml (it would sign the bid with someone else's name).
-    stored_profile = _stored_section(store, "profile")
-    if stored_profile.get("full_name") and not stored_profile.get("signature"):
-        profile = dict(raw.get("profile") or {})
-        profile["signature"] = ""
-        raw["profile"] = profile
 
     chat_ids = store.get("telegram.chat_ids")
     if chat_ids:
@@ -474,8 +460,31 @@ def load_config(
         raw = deep_merge(raw, load_yaml(local_path))
 
     profile_path = Path(raw.get("profile_path") or Path(config_path).parent / "profile.yaml")
+    legacy_profile: dict[str, Any] = {}
     if profile_path.exists():
-        raw["profile"] = deep_merge(load_yaml(profile_path), raw.get("profile", {}) or {})
+        legacy_profile = deep_merge(load_yaml(profile_path), raw.get("profile", {}) or {})
+    else:
+        legacy_profile = dict(raw.get("profile") or {})
+
+    # Old versions placed personal values in profile.yaml or profile.* in the
+    # shared settings store. Migrate those values once to the configured owner;
+    # after that, shared AppConfig instances retain only generic policy fields.
+    from .profile_store import migrate_owner_profile
+
+    legacy_filters = dict(raw.get("filters") or {})
+    migrate_owner_profile(
+        store,
+        legacy_profile=legacy_profile,
+        legacy_pricing=dict(raw.get("pricing") or {}),
+        legacy_skill_keywords=legacy_filters.get("skill_keywords") or [],
+    )
+    raw["profile"] = {
+        key: value for key, value in legacy_profile.items() if key == "forbidden_claims"
+    }
+    # A user-entered skill override is no more shared than the profile itself.
+    if "skill_keywords" in legacy_filters:
+        legacy_filters["skill_keywords"] = []
+        raw["filters"] = legacy_filters
 
     raw = apply_store_to_raw(raw, store)
     cfg = AppConfig(**raw)

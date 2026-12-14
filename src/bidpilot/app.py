@@ -61,10 +61,22 @@ class Application:
         from .settings_store import get_store
 
         chat = current_chat_id.get()
+        # An Application is a runtime boundary. Give it a private config copy
+        # and a profile loaded for the current Telegram identity; never reuse
+        # the caller's (possibly shared/legacy) profile object.
+        config = config.model_copy(deep=True)
         if chat:
+            from .profile_store import user_profile
+
+            config.profile = user_profile(get_store(), chat)
             # Work done for a user may only ever use that user's own AI key.
             secrets = enforce_user_llm(config, secrets, get_store(), chat)
-        app = cls(config=config, secrets=secrets, db=Database(config.database_url))
+        app = cls(
+            config=config,
+            secrets=secrets,
+            db=Database(config.database_url),
+            user_chat_id=str(chat) if chat else None,
+        )
         app.generator = ProposalGenerator(
             config,
             llm_api_key=secrets.llm_api_key,
@@ -448,7 +460,7 @@ class Application:
         config = without_detail_constraints(self.config.filters) if defer_budget else self.config.filters
         return ProjectFilter(
             config,
-            profile_skills=list(self.config.profile.stack),
+            profile_skills=list(self.config.profile.skills_all),
             profile_role=self.config.profile.role,
         )
 

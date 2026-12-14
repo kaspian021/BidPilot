@@ -123,7 +123,8 @@ class KarlancerSource(HtmlMarketSource):
 
     # --------------------------------------------------------------- bidding
     def live_submit_enabled(self) -> bool:
-        return (self.settings.get("bid") or {}).get("live_submit") is True
+        """Live submissions are deliberately unavailable in this build."""
+        return False
 
     async def submit_bid(
         self,
@@ -132,7 +133,7 @@ class KarlancerSource(HtmlMarketSource):
         amount: int,
         delivery_days: int | None,
     ) -> SubmissionResult:
-        """Refuse by default; one explicit flag enables the single real call."""
+        """Refuse every live submission; no config flag may enable it."""
         if not self.live_submit_enabled():
             log.info(
                 "[BID][DISABLED] source=%s id=%s reason=submit_not_confirmed",
@@ -166,8 +167,7 @@ class KarlancerSource(HtmlMarketSource):
         return SubmissionResult(
             status=SubmissionStatus.FAILED,
             message=(
-                "آدرس دقیق ارسال پیشنهاد کارلنسر هنوز تأیید نشده است؛ با live_submit=true "
-                "هیچ درخواستی به سایت فرستاده نشد."
+                "ارسال مستقیم پیشنهاد در این نسخه غیرفعال است؛ هیچ درخواستی به سایت فرستاده نشد."
             ),
             payload_debug={
                 "reason_code": "endpoint_unconfirmed",

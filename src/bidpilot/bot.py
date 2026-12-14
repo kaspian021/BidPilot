@@ -41,7 +41,6 @@ from .onboarding import (
     STAGE_TITLES,
     Question,
     QuestionError,
-    all_questions,
     apply_answer,
     bid_percent,
     invalidate_preview_proof,
@@ -51,13 +50,11 @@ from .onboarding import (
     mode_questions,
     parse_answer,
     preview_is_fresh,
-    pricing_questions,
     readiness,
     save_chat_id,
     site_label,
     sites_overview,
     status_text,
-    style_questions,
     tone_summary,
     user_llm_questions,
     user_pricing_questions,
@@ -1018,10 +1015,9 @@ class BotService:
             await self._retry_profile_import(chat)
             return
         if data == "profile:restart":
-            from .profile_import import clear_pending_import, pending_import
+            from .profile_import import clear_pending_import
 
-            scoped_pending = pending_import(self.store, chat_id=chat, include_global=False)
-            clear_pending_import(self.store, chat_id=chat, include_global=scoped_pending is None)
+            clear_pending_import(self.store, chat_id=chat, include_global=False)
             await self._start_profile_onboarding(chat)
             return
         if data == "cmd:check":
@@ -1165,11 +1161,16 @@ class BotService:
             text, markup = help_menu()
             await self.send(chat_id, text, markup)
         elif command == "/setup":
-            await self._start_flow(chat_id, "setup", all_questions(self.store), mark_complete=True)
+            await self._enforce_onboarding(chat_id)
         elif command in {"/style", "/tone"}:
-            # tone + writing instructions + the share of the budget we bid
+            # Tone and pricing are private preferences, never shared defaults.
+            from .onboarding import user_style_questions, user_pricing_questions
+
             await self._start_flow(
-                chat_id, "style", [*style_questions(self.store), *pricing_questions(self.store)]
+                chat_id,
+                "style",
+                [*user_style_questions(self.store, chat_id), *user_pricing_questions(self.store, chat_id)],
+                mark_complete=False,
             )
         elif command == "/profile":
             if is_llm_onboarding_done(self.store, chat_id):
@@ -1357,15 +1358,10 @@ class BotService:
     def _note_import_error(self, message: str, chat_id: str | int | None = None) -> None:
         try:
             if chat_id is not None:
-                try:
-                    from .per_user import set_user
+                from .per_user import set_user
 
-                    set_user(
-                        self.store, str(chat_id), "profile.import_error", (message or "خوانده نشد")[:300]
-                    )
-                    return
-                except Exception:
-                    pass
+                set_user(self.store, str(chat_id), "profile.import_error", (message or "خوانده نشد")[:300])
+                return
             self.store.set("profile.import_error", (message or "خوانده نشد")[:300])
         except Exception:
             log.warning("Could not store the profile import error")
@@ -1386,8 +1382,7 @@ class BotService:
             summary_text,
         )
 
-        scoped_pending = pending_import(self.store, chat_id=chat_id, include_global=False)
-        pending = scoped_pending or pending_import(self.store)
+        pending = pending_import(self.store, chat_id=chat_id, include_global=False)
         if not pending:
             return
         # Keep path for cleanup before we clear pending
@@ -1397,9 +1392,6 @@ class BotService:
         await self.send(chat_id, "🤖 دارم متن را با هوش مصنوعی شخصی تو تحلیل می‌کنم…")
         try:
             result = await run_pending_import(self.store, save_dir=self._uploads_dir(), chat_id=chat_id)
-            if result is None:
-                # fallback global
-                result = await run_pending_import(self.store, save_dir=self._uploads_dir())
         except ProfileImportError as exc:
             self._note_import_error(str(exc), chat_id)
             await self.send(
@@ -1427,8 +1419,6 @@ class BotService:
         from .profile_import import clear_import_error
 
         clear_import_error(self.store, chat_id=chat_id)
-        if scoped_pending is None:
-            clear_import_error(self.store)
         body = summary_text(result.fields)
         footer = (
             "🤖 استخراج با هوش مصنوعی انجام شد."
@@ -1446,22 +1436,16 @@ class BotService:
         )
         # Cleanup: delete the uploaded PDF after successful extraction (privacy + disk)
         self._cleanup_upload_file(pending_path)
-        # Clean only the resume path belonging to the queue that was imported.
+        # Clean only this user's resume path; never sweep another user's queue.
         try:
-            if scoped_pending is not None:
-                old_path = self.store.get(f"users.{chat_id}.profile.resume_path")
-                if old_path:
-                    self._cleanup_upload_file(str(old_path))
-                    from .per_user import delete_user
+            old_path = self.store.get(f"users.{chat_id}.profile.resume_path")
+            if old_path:
+                self._cleanup_upload_file(str(old_path))
+                from .per_user import delete_user
 
-                    delete_user(self.store, chat_id, "profile.resume_path")
-            else:
-                old_path = self.store.get("profile.resume_path")
-                if old_path:
-                    self._cleanup_upload_file(str(old_path))
-                    self.store.delete("profile.resume_path")
+                delete_user(self.store, chat_id, "profile.resume_path")
         except Exception:
-            log.debug("Legacy resume cleanup skipped", exc_info=True)
+            log.debug("User resume cleanup skipped", exc_info=True)
         # Do not sweep the shared uploads directory here: it may contain another
         # user's queued file. The file just imported is already deleted above.
 
@@ -1666,7 +1650,7 @@ class BotService:
             chat_id,
             "<b>آماده‌ی شروع</b>\n\n"
             f"{site_block}\n"
-            f"💰 قیمت: {bid_percent(self.store)}٪ بودجه‌ی کارفرما\n"
+            f"💰 قیمت: {bid_percent(self.store, chat_id)}٪ بودجه‌ی کارفرما\n"
             f"🎭 لحن: {escape(str(state['tone'] or 'پیش‌فرض'))}\n"
             f"⏱ فاصله‌ی بررسی: هر {limits['interval']} ثانیه\n"
             f"{ent.plan_badge} پلن «{escape(ent.plan_title)}»: {ent.per_hour} پیشنهاد در ساعت، "
@@ -1829,15 +1813,21 @@ class BotService:
         await self.send(chat_id, self._deps_text(), self._deps_keyboard())
 
     # ---------------------------------------------------------------- filters
-    def _filter_view(self) -> tuple[Any, Any]:
+    def _filter_view(self, chat_id: str | None = None) -> tuple[Any, Any]:
         """(config.filters, ProjectFilter) built exactly like the pipeline does."""
         from .config import load_config
         from .filters import ProjectFilter
+        from .profile_store import user_profile
 
         cfg = load_config(self.config_path, store=self.store)
+        if chat_id is not None:
+            cfg.profile = user_profile(self.store, chat_id)
+            from .per_user import get_user
+
+            cfg.filters.skill_keywords = list(get_user(self.store, chat_id, "filters.skill_keywords") or [])
         flt = ProjectFilter(
             cfg.filters,
-            profile_skills=list(cfg.profile.stack),
+            profile_skills=list(cfg.profile.skills_all),
             profile_role=cfg.profile.role,
         )
         return cfg.filters, flt
@@ -1846,9 +1836,9 @@ class BotService:
     def _rule_line(enabled: bool, title: str, why: str) -> str:
         return f"{'✅' if enabled else '⬜️'} <b>{escape(title)}</b>\n<i>{escape(why)}</i>"
 
-    def _filters_text(self) -> str:
+    def _filters_text(self, chat_id: str | None = None) -> str:
         try:
-            cfg, flt = self._filter_view()
+            cfg, flt = self._filter_view(chat_id)
         except Exception as exc:  # broken config must not look like a crash
             return f"❌ فیلترها خوانده نشد: {escape(str(exc))}"
         lines = [
@@ -1878,7 +1868,7 @@ class BotService:
         if not flt.skill_keywords:
             lines += [
                 "",
-                "⚠️ پروفایل مهارتی خالی است؛ تا وقتی /profile را کامل نکنی هیچ پروژه‌ای قبول نمی‌شود.",
+                "⚠️ اول مهارت‌هات رو ثبت کن؛ از «⚙️ تنظیمات پروفایل» شروع کن.",
             ]
         lines += [
             "",
@@ -1898,11 +1888,13 @@ class BotService:
         }
 
     async def _cmd_filters(self, chat_id: str) -> None:
-        await self.send(chat_id, self._filters_text(), self._filters_keyboard())
+        await self.send(chat_id, self._filters_text(chat_id), self._filters_keyboard())
 
     async def _toggle_filter(self, chat_id: str, name: str) -> None:
         if name == "derive":
-            self.store.set("filters.skill_keywords", [])
+            from .per_user import set_user
+
+            set_user(self.store, chat_id, "filters.skill_keywords", [])
             await self.send(chat_id, "♻️ کلیدواژه‌ها دوباره از پروفایل ساخته شد.")
         elif name in {"budget", "skill"}:
             key = "filters.require_budget" if name == "budget" else "filters.require_skill_match"
@@ -1917,7 +1909,7 @@ class BotService:
         else:
             await self.send(chat_id, "این گزینه را نمی‌شناسم.")
             return
-        await self.send(chat_id, self._filters_text(), self._filters_keyboard())
+        await self.send(chat_id, self._filters_text(chat_id), self._filters_keyboard())
 
     async def _cmd_check(self, chat_id: str) -> None:
         await self.send(chat_id, "🔐 دارم ورود به حساب سایت را بررسی می‌کنم…")
@@ -2156,43 +2148,62 @@ class BotService:
                     orig_key = q.key
                     orig_when = q.when
 
-                    # Make when per-user aware: check users.{chat}.profile.source
-                    def _make_when(orig, ok=orig_key):
-                        if orig is None:
+                    # Never consult shared profile fields while preparing another
+                    # Telegram user's onboarding questions.
+                    def _make_when(ok=orig_key):
+                        if orig_when is None:
                             return None
 
-                        def _wrapped(s, ok=ok):
-                            per_src = get_user(s, chat_id, "profile.source")
-                            if per_src is not None:
-                                try:
-                                    if ok == "profile.source":
-                                        return True
-                                    if ok == "profile.resume_path":
-                                        return str(per_src).lower() == "resume"
-                                    if ok == "profile.source_url":
-                                        return str(per_src).lower() in {"github", "portfolio"}
-                                    if ok in {
-                                        "profile.first_name",
-                                        "profile.full_name",
-                                        "profile.role",
-                                        "profile.years_experience",
-                                        "profile.stack",
-                                        "profile.highlights",
-                                        "profile.portfolio_url",
-                                        "profile.signature",
-                                    }:
-                                        return str(per_src).lower() == "manual"
-                                except Exception:
-                                    pass
-                            # Fallback to original global check
-                            try:
-                                return orig(s)
-                            except Exception:
-                                return True
+                        def _wrapped(s):
+                            per_src = str(get_user(s, chat_id, "profile.source") or "").lower()
+                            if ok == "profile.resume_path":
+                                return per_src == "resume"
+                            if ok == "profile.source_url":
+                                return per_src in {"github", "portfolio"}
+                            if ok in {
+                                "profile.first_name",
+                                "profile.full_name",
+                                "profile.role",
+                                "profile.years_experience",
+                                "profile.stack",
+                                "profile.highlights",
+                                "profile.portfolio_url",
+                                "profile.signature",
+                            }:
+                                return per_src == "manual"
+                            return False
 
                         return _wrapped
 
-                    new_when = _make_when(orig_when) if orig_key != "profile.source" else None
+                    def _make_default(ok=orig_key):
+                        field = ok.removeprefix("profile.")
+                        return lambda s: get_user(s, chat_id, f"profile.{field}")
+
+                    def _make_prompt(ok=orig_key):
+                        def _wrapped(s):
+                            source = str(get_user(s, chat_id, "profile.source") or "").lower()
+                            if ok == "profile.source_url":
+                                return (
+                                    "لینک پروفایل گیت‌هابت را بفرست"
+                                    if source == "github"
+                                    else "لینک سایت شخصی یا پورتفولیوت را بفرست"
+                                )
+                            return q.dynamic_prompt(s)
+
+                        return _wrapped
+
+                    def _make_help(ok=orig_key):
+                        def _wrapped(s):
+                            source = str(get_user(s, chat_id, "profile.source") or "").lower()
+                            if ok == "profile.source_url" and source == "github":
+                                return "مثال: https://github.com/username — مخزن‌ها و توضیحات عمومی خوانده می‌شوند."
+                            if ok == "profile.source_url":
+                                return "لینک سایت شخصی یا نمونه‌کارت را بفرست."
+                            return q.dynamic_help(s)
+
+                        return _wrapped
+
+                    new_when = _make_when() if orig_key != "profile.source" else None
                     new_q = Question(
                         key=q.key,
                         prompt=q.prompt,
@@ -2205,9 +2216,9 @@ class BotService:
                         allow_custom=q.allow_custom,
                         when=new_when,
                         validator=q.validator,
-                        dynamic_prompt=q.dynamic_prompt,
-                        dynamic_help=q.dynamic_help,
-                        dynamic_default=q.dynamic_default,
+                        dynamic_prompt=_make_prompt() if q.dynamic_prompt is not None else None,
+                        dynamic_help=_make_help() if q.dynamic_help is not None else None,
+                        dynamic_default=_make_default() if q.dynamic_default is not None else None,
                         dynamic_choices=q.dynamic_choices,
                         key_fn=lambda s, ok=orig_key: user_key(chat_id, ok),
                     )
@@ -2268,80 +2279,8 @@ class BotService:
                 await self.send(chat_id, self._menu_hint(), self._menu_keyboard())
 
     async def _cmd_start_old(self, chat_id: str) -> None:
-        save_chat_id(self.store, chat_id)
-        try:
-            await self._ensure_account(chat_id)
-        except Exception:
-            pass
-        # ── New gated onboarding: LLM (verified) -> Profile -> dashboard ──
-        if is_onboarding_blocked(self.store, chat_id):
-            await self._enforce_onboarding(chat_id)
-            return
-        # fallback to legacy global readiness check for old installs
-        state = readiness(self.store)
-        if not state["setup_completed"] or missing_steps(
-            self.store, chat_id=chat_id, include_recommended=False
-        ):
-            # If per-user done but global missing, skip legacy setup and show dashboard
-            if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
-                self.store, chat_id
-            ):
-                await self._show_dashboard(chat_id)
-                return
-            await self.send(
-                chat_id,
-                "✨ <b>به BidPilot خوش آمدی 👋</b>\n"
-                "<i>دستیار هوشمند پیشنهاددهی — بدون .env، همه در تلگرام</i>\n"
-                "─" * 28 + "\n"
-                "بیا در چند سؤال همه‌چیز را تنظیم کنیم — حساب شخصی تو ساخته می‌شود و سقف‌هات فعال می‌شود.\n"
-                "هر وقت خواستی با /cancel متوقف شوی.",
-            )
-            await self._start_flow(chat_id, "setup", all_questions(self.store), mark_complete=True)
-            return
-        # Premium welcome with professional menu
-        try:
-            from .bot_ui import main_menu_keyboard, main_menu_text
-
-            # try to resolve user's plan title
-            plan_title = None
-            try:
-                from .db import Database
-                from .subscriptions.manager import SubscriptionManager
-                from .subscriptions.zarinpal import ZarinpalConfig
-
-                db = Database(
-                    str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
-                )
-                await db.init()
-                async with db.session_factory() as s:
-                    mgr = SubscriptionManager(
-                        s,
-                        zarinpal_config=ZarinpalConfig(
-                            merchant_id=str(self.store.get("zarinpal.merchant_id") or "")
-                        ),
-                    )
-                    _, plan = await mgr.effective_plan(chat_id)
-                    plan_title = plan.title
-                await db.dispose()
-            except Exception:
-                pass
-            first = (
-                str(
-                    self.store.get("profile.first_name") or self.store.get("profile.full_name") or ""
-                ).split()[0]
-                if self.store.get("profile.full_name")
-                else None
-            )
-            await self.send(
-                chat_id,
-                main_menu_text(first_name=first, plan_title=plan_title) + "\n\n" + status_text(self.store),
-                main_menu_keyboard(),
-            )
-            return
-        except Exception:
-            await self.send(
-                chat_id, status_text(self.store) + "\n\n" + self._menu_hint(), self._menu_keyboard()
-            )
+        """Compatibility alias; all start flows must use per-user onboarding."""
+        await self._cmd_start(chat_id)
 
     async def _cmd_status(self, chat_id: str) -> None:
         text = status_text(self.store, chat_id=chat_id)
@@ -2356,7 +2295,7 @@ class BotService:
         steps = missing_steps(self.store, chat_id=chat_id)
         if steps:
             text += "\n\n<b>باقی‌مانده:</b>\n" + "\n".join(f"• {escape(s)}" for s in steps)
-        text += "\n\n" + tone_summary(self.store)
+        text += "\n\n" + tone_summary(self.store, chat_id)
 
         from .network import proxy_from_store
 
@@ -3453,13 +3392,8 @@ class BotService:
         from .per_user import get_user
         from .profile_import import pending_import
 
-        user_pending = pending_import(self.store, chat_id=chat_id, include_global=False)
-        if user_pending is not None:
-            pending = user_pending
-            error = str(get_user(self.store, chat_id, "profile.import_error") or "")
-        else:
-            pending = pending_import(self.store)
-            error = str(self.store.get("profile.import_error") or "") if pending else ""
+        pending = pending_import(self.store, chat_id=chat_id, include_global=False)
+        error = str(get_user(self.store, chat_id, "profile.import_error") or "")
 
         if pending is not None:
             kind = "فایل PDF" if pending["type"] == "file" else "همان لینک"
@@ -3857,25 +3791,50 @@ class BotService:
     async def _show_site_projects(self, chat_id: str, site: str) -> None:
         from .bot_menu import error_line
         from .onboarding import site_label
+        from .profile_store import has_skills, user_profile
 
         site = str(site or "").strip().lower()
         message_id = await self._send_status(chat_id, f"⏳ پروژه‌های {escape(site_label(site))} را می‌خوانم…")
+        profile = user_profile(self.store, chat_id)
+        if not has_skills(profile):
+            await self._edit_status(
+                chat_id,
+                message_id,
+                "اول مهارت‌هات رو ثبت کن تا پروژهٔ هم‌خوان پیدا کنم.",
+                {"inline_keyboard": [[{"text": "⚙️ تنظیمات پروفایل", "callback_data": "profile:setup"}]]},
+            )
+            return
         try:
             from .config import get_secrets, load_config
+            from .filters import ProjectFilter
+            from .per_user import get_user, user_scope
             from .sources import create_source
 
-            cfg = load_config(self.config_path, store=self.store)
-            source = create_source(site, {}, cfg, get_secrets())
-            try:
-                projects = await source.fetch_projects()
-            finally:
-                await source.aclose()
+            # Both credentials and filtering must be bound to the Telegram user
+            # who initiated this callback. The context is reset even on failure.
+            with user_scope(chat_id):
+                cfg = load_config(self.config_path, store=self.store)
+                cfg.profile = profile
+                cfg.filters.skill_keywords = list(get_user(self.store, chat_id, "filters.skill_keywords") or [])
+                project_filter = ProjectFilter(
+                    cfg.filters,
+                    profile_skills=list(profile.skills_all),
+                    profile_role=profile.role,
+                )
+                source = create_source(site, {}, cfg, get_secrets())
+                try:
+                    fetched = await source.fetch_projects()
+                finally:
+                    await source.aclose()
+            # This preview is read-only. Defer the unknown-budget rule, but keep
+            # this user's skill and other configured project filters in force.
+            projects = [project for project in fetched if project_filter.evaluate(project, defer_budget=True)]
         except Exception as exc:  # noqa: BLE001
             log.warning("[PROJECTS][BOT] site=%s failed=%s", site, type(exc).__name__)
             await self._edit_status(chat_id, message_id, error_line("بعداً دوباره تلاش کن."))
             return
         if not projects:
-            await self._edit_status(chat_id, message_id, "پروژه‌ای پیدا نشد. بعداً دوباره سر بزن.")
+            await self._edit_status(chat_id, message_id, "پروژهٔ هم‌خوانی با مهارت‌های پروفایلت پیدا نشد.")
             return
         selected = projects[:3]
         self._project_cache[chat_id] = selected
@@ -4000,7 +3959,7 @@ class BotService:
             await self.send(chat_id, "اول یک پروژه را انتخاب کن.")
             return
         settings = self._marketplace_settings(str(draft.get("site") or ""))
-        live = bool((settings.get("bid") or {}).get("live_submit"))
+        live = False
         if live:
             await self.send(
                 chat_id,
@@ -4046,7 +4005,8 @@ class BotService:
                 return
             from .profile_store import save_user_profile
 
-            save_user_profile(self.store, chat_id, fields=[label])
+            role = label.split(" ", 1)[-1].strip()
+            save_user_profile(self.store, chat_id, fields=[label], role=role)
             await self._profile_question(chat_id, "skills", note="حوزه ذخیره شد.")
             return
         if data == "profile:edit":
@@ -4228,17 +4188,14 @@ class BotService:
 
         reset_secret_cache()
         cfg = load_config(self.config_path)
-        # ── Per-user profile: never the shared default ──
+        # Apply the active Telegram user's complete settings even when they
+        # have not configured an LLM provider. Never fall back to shared
+        # profile, pricing, tone, or marketplace preferences on this path.
         if chat_id is not None:
-            from .profile_store import user_profile
+            from .per_user import apply_per_user_config, build_user_llm_provider, get_user
 
-            cfg.profile = user_profile(self.store, chat_id)
-            cfg.pricing["default_amount"] = int(cfg.profile.default_amount or 0)
-        # ── Per-user overrides: LLM key/model isolation ──
-        if chat_id is not None:
+            cfg, _ = apply_per_user_config(self.store, chat_id, cfg)
             try:
-                from .per_user import build_user_llm_provider, get_user
-
                 provider = build_user_llm_provider(self.store, chat_id)
                 if provider is not None:
                     cfg.llm.provider = provider.id
@@ -4250,7 +4207,6 @@ class BotService:
                         cfg.pricing["strategy"] = str(strat)
                     hide = get_user(self.store, chat_id, "pricing.hide_price_in_text")
                     if hide is not None:
-                        cfg.pricing["hide_price_in_text"] = bool(hide)
                         cfg.pricing["hide_price_in_text"] = bool(hide)
                     # bid_percent per-user
                     bp = get_user(self.store, chat_id, "pricing.bid_percent")
@@ -4282,11 +4238,7 @@ class BotService:
                     secrets.llm_keys[pid] = provider.api_key or ""
                     secrets.llm_api_key = provider.api_key
                     # Build app with per-user secrets
-                    config_name = str(
-                        get_user(self.store, chat_id, "marketplace.name")
-                        or self.store.get("marketplace.name")
-                        or ""
-                    )
+                    config_name = str(get_user(self.store, chat_id, "marketplace.name") or "")
                     if config_name and not cfg.source(config_name):
                         from .config import SourceConfig
 
@@ -4433,9 +4385,7 @@ class BotService:
             from .per_user import user_scope as _user_scope
 
             user_scope = _user_scope
-            config_name = str(
-                get_user(self.store, chat_id, "marketplace.name") or self.store.get("marketplace.name") or ""
-            )
+            config_name = str(get_user(self.store, chat_id, "marketplace.name") or "")
         else:
             config_name = str(self.store.get("marketplace.name") or "")
         if config_name and not cfg.source(config_name):
@@ -4838,9 +4788,7 @@ class BotService:
             return
         if flow.name == "user_profile":
             err = str(
-                self.store.get(f"users.{chat_id}.profile.import_error")
-                or self.store.get("profile.import_error")
-                or ""
+                self.store.get(f"users.{chat_id}.profile.import_error") or ""
             )
             if err:
                 await self.send(
@@ -4903,6 +4851,7 @@ class BotService:
                 complete=not missing_steps(
                     self.store, chat_id=chat_id, include_recommended=False, include_credentials=False
                 ),
+                chat_id=chat_id,
             )
             # referral qualification happens async
             try:
@@ -4912,16 +4861,20 @@ class BotService:
             await self.send(
                 chat_id,
                 "✅ تنظیمات ذخیره شد. از این به بعد همه‌چیز از همین تلگرام قابل تغییر است.\n\n"
-                + status_text(self.store)
+                + status_text(self.store, chat_id=chat_id)
                 + "\n\n"
                 + self._menu_hint(),
                 self._menu_keyboard(),
             )
-            selected_site = str(self.store.get("marketplace.name") or "parscoders").strip().lower()
+            from .per_user import get_user
+
+            selected_site = str(get_user(self.store, chat_id, "marketplace.name") or "parscoders").strip().lower()
             await self._connect_marketplace_site(chat_id, selected_site)
             return
         if flow.name == "profile":
-            error = str(self.store.get("profile.import_error") or "")
+            from .per_user import get_user
+
+            error = str(get_user(self.store, chat_id, "profile.import_error") or "")
             if error:
                 await self.send(
                     chat_id,
@@ -4931,14 +4884,14 @@ class BotService:
                     "• یا دستی وارد کن: /profile → «ورود دستی»",
                 )
                 return
-            await self.send(chat_id, "✅ پروفایل به‌روز شد.\n\n" + status_text(self.store))
+            await self.send(chat_id, "✅ پروفایل به‌روز شد.\n\n" + status_text(self.store, chat_id=chat_id))
             return
         if flow.name == "style":
             await self.send(
                 chat_id,
                 "🎭 به‌روز شد.\n"
-                + escape(tone_summary(self.store))
-                + f"\n💰 قیمت: {bid_percent(self.store)}٪ بودجه‌ی کارفرما"
+                + escape(tone_summary(self.store, chat_id))
+                + f"\n💰 قیمت: {bid_percent(self.store, chat_id)}٪ بودجه‌ی کارفرما"
                 + "\n\nبرای دیدن نتیجه: /preview",
             )
             return
@@ -4995,7 +4948,7 @@ class BotService:
             await self._maybe_qualify_referral(chat_id)
             await self._post_setup(chat_id)
             return
-        await self.send(chat_id, "✅ ذخیره شد.\n\n" + status_text(self.store))
+        await self.send(chat_id, "✅ ذخیره شد.\n\n" + status_text(self.store, chat_id=chat_id))
 
     # ---------------------------------------------------- custom marketplace discovery
     async def _begin_site_add(self, chat_id: str) -> None:
@@ -5780,32 +5733,6 @@ class BotService:
         if is_onboarding_blocked(self.store, chat_id):
             await self._enforce_onboarding(chat_id)
             return
-        # Fallback to legacy global readiness check for old installs (e.g. tests expecting token question)
-        try:
-            from .onboarding import missing_steps, readiness
-
-            state = readiness(self.store)
-            if not state["setup_completed"] or missing_steps(
-                self.store, chat_id=chat_id, include_recommended=False
-            ):
-                # If per-user done but global missing, skip legacy setup and show dashboard
-                if is_llm_onboarding_done(self.store, chat_id) and is_profile_onboarding_done(
-                    self.store, chat_id
-                ):
-                    pass
-                else:
-                    await self.send(
-                        chat_id,
-                        "✨ <b>به BidPilot خوش آمدی 👋</b>\n"
-                        "<i>دستیار هوشمند پیشنهاددهی — بدون .env، همه در تلگرام</i>\n"
-                        "─" * 28 + "\n"
-                        "بیا در چند سؤال همه‌چیز را تنظیم کنیم — حساب شخصی تو ساخته می‌شود و سقف‌هات فعال می‌شود.\n"
-                        "هر وقت خواستی با /cancel متوقف شوی.",
-                    )
-                    await self._start_flow(chat_id, "setup", all_questions(self.store), mark_complete=True)
-                    return
-        except Exception:
-            pass
         try:
             from .db import Database
             from .subscriptions.manager import SubscriptionManager

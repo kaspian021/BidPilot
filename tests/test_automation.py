@@ -10,7 +10,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from pdf_fixtures import make_pdf
+from tests.pdf_fixtures import make_pdf
 
 from bidpilot.automation import Automation
 from bidpilot.bot import BotService

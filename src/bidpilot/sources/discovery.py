@@ -569,7 +569,7 @@ def profile_brief(profile: Profile) -> str:
         f"نام: {profile.full_name or '—'}",
         f"نقش: {profile.role or '—'}",
         f"سابقه: {profile.years_experience} سال",
-        f"مهارت‌ها: {'، '.join(profile.stack) or '—'}",
+        f"مهارت‌ها و ابزارها: {'، '.join(profile.skills_all) or '—'}",
     ]
     if profile.highlights:
         parts.append("نمونه‌کارها: " + "؛ ".join(profile.highlights[:4]))
@@ -648,7 +648,7 @@ class DiscoveryAgent:
             self.source_name,
             self.base_url,
             list(queue),
-            self.profile.stack,
+            self.profile.skills_all,
             self.max_steps,
             self.max_detail_pages,
             self.max_projects,

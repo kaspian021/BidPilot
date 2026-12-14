@@ -2,9 +2,14 @@
 
 The bot never reads, types or stores a password, a one-time code or a phone
 number. It opens the site's own login page in a real browser on the host
-machine; the user signs in himself. The broker only watches for the evidence
-each site already defines in ``session.py`` (or, for a token site, the token in
-``localStorage``), then saves the browser storage state and closes the browser.
+machine; the user signs in himself. The broker polls that same live page about
+every two seconds and decides only from its own evidence: the DOM markers each
+site already defines in ``session.py`` and, for a token site, the token read
+out of the page's own ``localStorage`` through ``page.evaluate``. The moment
+the evidence appears the browser storage state is saved for this user and
+site, the window is closed in a ``finally`` and the flow continues. On
+timeout — or when the user closes the window himself — everything is closed
+and nothing at all is saved.
 
 This is the v1: a window on the host. A later version can stream the same
 browser to the user's phone; the interface stays ``LoginBroker.open_and_wait``
@@ -30,9 +35,20 @@ log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_SECONDS = 300
 DEFAULT_POLL_SECONDS = 2.0
 
+#: secret-free reasons for why the wait ended (``LoginBroker.reason``)
+WAIT_SIGNED_IN = "signed_in"
+WAIT_TIMEOUT = "timeout"
+WAIT_WINDOW_CLOSED = "window_closed"
+
 
 class LoginPage(Protocol):
-    """The small part of a browser page this broker needs."""
+    """The small part of a browser page this broker needs.
+
+    Two optional methods are used when the page provides them: ``is_closed``
+    (the user closed the window) and ``local_storage(key)`` (the site's token
+    read from the live page itself). Neither a cookie value nor a token is
+    ever logged, whatever happens here.
+    """
 
     async def goto(self, url: str) -> None: ...
 
@@ -75,12 +91,21 @@ def _absolute(base_url: str, path: str) -> str:
 
 
 class PlaywrightLoginPage:
-    """A headed Chromium window on the host machine (v1)."""
+    """A headed Chromium window on the host machine (v1).
 
-    def __init__(self, chromium: Any, *, base_url: str, headed: bool) -> None:
+    Every read goes through the *newest open page* of the context, so a popup
+    or an OAuth tab that the site opened is checked too, and a page that died
+    mid-navigation is skipped instead of crashing the wait.
+    """
+
+    def __init__(self, chromium: Any, *, base_url: str, headed: bool, playwright: Any = None) -> None:
         self._chromium = chromium
+        self._playwright = playwright
         self._base_url = base_url
         self._headed = headed
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
 
     async def goto(self, url: str) -> None:
         self._browser = await self._chromium.launch(headless=not self._headed)
@@ -88,20 +113,76 @@ class PlaywrightLoginPage:
         self._page = await self._context.new_page()
         await self._page.goto(url, wait_until="domcontentloaded")
 
+    def _active_page(self) -> Any:
+        """The newest still-open page; ``None`` when the window is gone."""
+        pages = [p for p in (getattr(self._context, "pages", None) or []) if not p.is_closed()]
+        if pages:
+            return pages[-1]
+        if self._page is None or self._page.is_closed():
+            return None
+        return self._page
+
+    def is_closed(self) -> bool:
+        """True once the user (or the site) closed every page of this window."""
+        try:
+            if self._browser is not None and not self._browser.is_connected():
+                return True
+            return self._active_page() is None
+        except Exception:  # noqa: BLE001 - a dead handle counts as closed
+            return True
+
     async def content(self) -> str:
-        return await self._page.content()
+        page = self._active_page()
+        if page is None:
+            raise RuntimeError("the login window is closed")
+        return await page.content()
 
     async def storage_state(self) -> dict[str, Any]:
+        if self._context is None:
+            raise RuntimeError("the login window is closed")
         return await self._context.storage_state()
+
+    async def local_storage(self, key: str) -> str | None:
+        """The site's own token from this live page's ``localStorage``.
+
+        Read through ``page.evaluate`` on the same page the user signed in
+        on. The value is returned to the broker and never logged here.
+        """
+        page = self._active_page()
+        if page is None or not key:
+            return None
+        try:
+            value = await page.evaluate(
+                "key => { try { return window.localStorage.getItem(key); } catch (err) { return null; } }",
+                key,
+            )
+        except Exception:  # noqa: BLE001 - a navigating page retries next poll
+            return None
+        return str(value) if value is not None else None
 
     async def wait(self, seconds: float) -> None:
         await asyncio.sleep(max(0.0, seconds))
 
     async def close(self) -> None:
-        try:
-            await self._context.close()
-        finally:
-            await self._browser.close()
+        """Close the context and the browser, stop the driver — always safe."""
+        if self._context is not None:
+            try:
+                await self._context.close()
+            except Exception:  # noqa: BLE001 - closing must never hide the result
+                log.debug("[LOGIN] context close failed", exc_info=True)
+            self._context = None
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:  # noqa: BLE001
+                log.debug("[LOGIN] browser close failed", exc_info=True)
+            self._browser = None
+        if self._playwright is not None:
+            try:
+                await self._playwright.stop()
+            except Exception:  # noqa: BLE001
+                log.debug("[LOGIN] playwright stop failed", exc_info=True)
+            self._playwright = None
 
 
 async def _playwright_page(url: str, headed: bool) -> PlaywrightLoginPage:
@@ -113,8 +194,13 @@ async def _playwright_page(url: str, headed: bool) -> PlaywrightLoginPage:
             "و سپس python -m playwright install chromium"
         ) from exc
     playwright = await async_playwright().start()
-    page = PlaywrightLoginPage(playwright.chromium, base_url=url, headed=headed)
-    await page.goto(url)
+    page = PlaywrightLoginPage(playwright.chromium, base_url=url, headed=headed, playwright=playwright)
+    try:
+        await page.goto(url)
+    except BaseException:
+        # Never leave an orphan window behind when the login page won't open.
+        await page.close()
+        raise
     return page
 
 
@@ -135,6 +221,8 @@ class LoginBroker:
     user_id: str = sessions.DEFAULT_USER_ID
     session_root: Path | None = None
     page_factory: PageFactory | None = None
+    #: set by ``open_and_wait``: signed_in | timeout | window_closed
+    reason: str = WAIT_TIMEOUT
 
     @property
     def site(self) -> str:
@@ -147,9 +235,11 @@ class LoginBroker:
     def login_target(self) -> str:
         return _absolute(self.base_url, self.login_url)
 
-    def signed_in(self, html: str, state: dict[str, Any]) -> bool:
-        """The site's own evidence: token in localStorage, or its session.py markers."""
+    def signed_in(self, html: str, state: dict[str, Any], token: str | None = None) -> bool:
+        """The site's own evidence: token on the live page, or its session.py markers."""
         if self.auth_mode == "bearer_local_storage":
+            if token:
+                return True
             key = self.profile.auth.local_storage_key
             return bool(key) and bool(sessions.local_storage_value(state, key))
         try:
@@ -159,21 +249,86 @@ class LoginBroker:
             return False
         return str(verdict.get("state") or "") == "logged_in"
 
+    def _window_closed(self, page: Any) -> bool:
+        checker = getattr(page, "is_closed", None)
+        if checker is None:
+            return False
+        try:
+            return bool(checker())
+        except Exception:  # noqa: BLE001 - a dead handle counts as closed
+            return True
+
+    async def _live_token(self, page: Any) -> str | None:
+        """The site's token from the live page itself; never logged."""
+        reader = getattr(page, "local_storage", None)
+        key = self.profile.auth.local_storage_key
+        if reader is None or not key:
+            return None
+        try:
+            value = await reader(key)
+        except Exception:  # noqa: BLE001 - next poll tries again
+            return None
+        text = str(value or "").strip()
+        return text or None
+
+    async def _sleep_a_bit(self, page: Any, elapsed: float) -> None:
+        remaining = self.timeout_seconds - elapsed
+        if remaining <= 0:
+            return
+        try:
+            await page.wait(min(self.poll_seconds, remaining))
+        except Exception:  # noqa: BLE001 - the closed-window check decides next pass
+            log.debug("[LOGIN] wait failed", exc_info=True)
+
     async def open_and_wait(
         self, *, page: LoginPage | None = None, clock: Callable[[], float] = time.monotonic
     ) -> LoginSession | None:
-        """Open the login page and poll until signed in or the time is up."""
+        """Poll the live page until signed in, the time is up, or the window dies.
+
+        The window is closed in the ``finally`` on every path — success,
+        timeout, a navigation that invalidates a handle, or the user closing
+        the window himself. The storage state is saved only when this page
+        itself showed the signed-in evidence; a timeout or a closed window
+        saves nothing at all.
+        """
         login_page = page
-        if login_page is None:
-            factory: PageFactory = self.page_factory or _playwright_page
-            login_page = await factory(self.login_target(), self.headed)
-        started = clock()
+        self.reason = WAIT_TIMEOUT
         try:
+            if login_page is None:
+                factory: PageFactory = self.page_factory or _playwright_page
+                login_page = await factory(self.login_target(), self.headed)
+            started = clock()
             while True:
-                state = await login_page.storage_state()
-                html = await login_page.content()
-                if self.signed_in(html, state):
+                elapsed = clock() - started
+                if elapsed >= self.timeout_seconds:
+                    self.reason = WAIT_TIMEOUT
+                    log.info(
+                        "[LOGIN] site=%s user=%s result=timeout after=%.0fs",
+                        self.site,
+                        sessions.user_key(self.user_id),
+                        elapsed,
+                    )
+                    return None
+                if self._window_closed(login_page):
+                    self.reason = WAIT_WINDOW_CLOSED
+                    log.info(
+                        "[LOGIN] site=%s user=%s result=window_closed after=%.0fs",
+                        self.site,
+                        sessions.user_key(self.user_id),
+                        elapsed,
+                    )
+                    return None
+                try:
+                    html = await login_page.content()
+                    state = await login_page.storage_state()
+                    token = await self._live_token(login_page)
+                except Exception:  # noqa: BLE001 - navigation/stale handle: retry
+                    log.debug("[LOGIN] site=%s poll skipped", self.site, exc_info=True)
+                    await self._sleep_a_bit(login_page, clock() - started)
+                    continue
+                if self.signed_in(html, state, token):
                     path = self._save(state)
+                    self.reason = WAIT_SIGNED_IN
                     return LoginSession(
                         site=self.site,
                         user_id=sessions.user_key(self.user_id),
@@ -184,21 +339,13 @@ class LoginBroker:
                         storage_path=str(path),
                         waited_seconds=round(clock() - started, 3),
                     )
-                elapsed = clock() - started
-                if elapsed >= self.timeout_seconds:
-                    log.info(
-                        "[LOGIN] site=%s user=%s result=timeout after=%.0fs",
-                        self.site,
-                        sessions.user_key(self.user_id),
-                        elapsed,
-                    )
-                    return None
-                await login_page.wait(min(self.poll_seconds, self.timeout_seconds - elapsed))
+                await self._sleep_a_bit(login_page, clock() - started)
         finally:
-            try:
-                await login_page.close()
-            except Exception:  # noqa: BLE001 - closing must never hide the result
-                log.debug("[LOGIN] close failed", exc_info=True)
+            if login_page is not None:
+                try:
+                    await login_page.close()
+                except Exception:  # noqa: BLE001 - closing must never hide the result
+                    log.debug("[LOGIN] close failed", exc_info=True)
 
     def _save(self, state: dict[str, Any]) -> Path:
         if not self.site:
@@ -216,6 +363,9 @@ class LoginBroker:
 __all__ = [
     "DEFAULT_POLL_SECONDS",
     "DEFAULT_TIMEOUT_SECONDS",
+    "WAIT_SIGNED_IN",
+    "WAIT_TIMEOUT",
+    "WAIT_WINDOW_CLOSED",
     "LoginBroker",
     "LoginPage",
     "LoginSession",

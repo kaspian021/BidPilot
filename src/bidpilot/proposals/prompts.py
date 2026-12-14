@@ -117,7 +117,7 @@ def build_prompts(
         first_name=profile.first_name or profile.full_name.split(" ")[0],
         role=profile.role,
         years=profile.years_experience,
-        stack="، ".join(profile.stack),
+        stack="، ".join(profile.skills_all),
         highlights="؛ ".join(profile.highlights) or "ذکر نشده (هیچ ادعایی نکن)",
         portfolio=profile.portfolio_url or "ذکر نشده (لینک نساز)",
         tone=effective_tone,

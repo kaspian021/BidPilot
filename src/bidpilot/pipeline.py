@@ -186,7 +186,7 @@ class BidPipeline:
         self.pricing = pricing or PricingConfig(**config.pricing).build()
         self.project_filter = ProjectFilter(
             config.filters,
-            profile_skills=list(config.profile.stack),
+            profile_skills=list(config.profile.skills_all),
             profile_role=config.profile.role,
         )
         from .filters import without_detail_constraints
@@ -195,7 +195,7 @@ class BidPipeline:
         # safety filtering early, but defer all budget rules until detail fetch.
         self.pre_enrich_filter = ProjectFilter(
             without_detail_constraints(config.filters),
-            profile_skills=list(config.profile.stack),
+            profile_skills=list(config.profile.skills_all),
             profile_role=config.profile.role,
         )
         self.live = config.runtime.live if live is None else live

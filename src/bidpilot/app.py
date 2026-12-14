@@ -448,7 +448,7 @@ class Application:
         config = without_detail_constraints(self.config.filters) if defer_budget else self.config.filters
         return ProjectFilter(
             config,
-            profile_skills=list(self.config.profile.stack),
+            profile_skills=list(self.config.profile.skills_all),
             profile_role=self.config.profile.role,
         )
 

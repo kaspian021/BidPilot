@@ -1829,16 +1829,25 @@ class BotService:
         await self.send(chat_id, self._deps_text(), self._deps_keyboard())
 
     # ---------------------------------------------------------------- filters
-    def _filter_view(self) -> tuple[Any, Any]:
-        """(config.filters, ProjectFilter) built exactly like the pipeline does."""
+    def _filter_view(self, chat_id: str | None = None) -> tuple[Any, Any]:
+        """(config.filters, ProjectFilter) built exactly like the pipeline does.
+
+        The skills and role always come from the acting user's own profile —
+        the shared profile is never shown as if it were his.
+        """
         from .config import load_config
         from .filters import ProjectFilter
 
         cfg = load_config(self.config_path, store=self.store)
+        profile = cfg.profile
+        if chat_id is not None:
+            from .profile_store import user_profile
+
+            profile = user_profile(self.store, chat_id)
         flt = ProjectFilter(
             cfg.filters,
-            profile_skills=list(cfg.profile.stack),
-            profile_role=cfg.profile.role,
+            profile_skills=list(profile.skills_all),
+            profile_role=profile.role,
         )
         return cfg.filters, flt
 
@@ -1846,9 +1855,9 @@ class BotService:
     def _rule_line(enabled: bool, title: str, why: str) -> str:
         return f"{'✅' if enabled else '⬜️'} <b>{escape(title)}</b>\n<i>{escape(why)}</i>"
 
-    def _filters_text(self) -> str:
+    def _filters_text(self, chat_id: str | None = None) -> str:
         try:
-            cfg, flt = self._filter_view()
+            cfg, flt = self._filter_view(chat_id)
         except Exception as exc:  # broken config must not look like a crash
             return f"❌ فیلترها خوانده نشد: {escape(str(exc))}"
         lines = [
@@ -1898,7 +1907,7 @@ class BotService:
         }
 
     async def _cmd_filters(self, chat_id: str) -> None:
-        await self.send(chat_id, self._filters_text(), self._filters_keyboard())
+        await self.send(chat_id, self._filters_text(chat_id), self._filters_keyboard())
 
     async def _toggle_filter(self, chat_id: str, name: str) -> None:
         if name == "derive":
@@ -1917,7 +1926,7 @@ class BotService:
         else:
             await self.send(chat_id, "این گزینه را نمی‌شناسم.")
             return
-        await self.send(chat_id, self._filters_text(), self._filters_keyboard())
+        await self.send(chat_id, self._filters_text(chat_id), self._filters_keyboard())
 
     async def _cmd_check(self, chat_id: str) -> None:
         await self.send(chat_id, "🔐 دارم ورود به حساب سایت را بررسی می‌کنم…")
@@ -2148,7 +2157,23 @@ class BotService:
         # Instead, construct per-user variant:
         def _make_per_user_profile_qs():
             base = profile_questions(self.store)
+            from .onboarding import (
+                PROFILE_SOURCE_VALUES,
+                _profile_field,
+                profile_url_help_for,
+                profile_url_prompt_for,
+            )
             from .per_user import get_user, user_key
+            from .profile_store import PROFILE_FIELDS
+
+            def _per_user_source(s: Any) -> str:
+                """This chat's own profile source — never the shared store's."""
+                value = str(get_user(s, chat_id, "profile.source") or "").strip().lower()
+                if value in PROFILE_SOURCE_VALUES:
+                    return value
+                if any(get_user(s, chat_id, f"profile.{name}") for name in PROFILE_FIELDS):
+                    return "manual"
+                return ""
 
             new_qs = []
             for q in base:
@@ -2156,39 +2181,76 @@ class BotService:
                     orig_key = q.key
                     orig_when = q.when
 
-                    # Make when per-user aware: check users.{chat}.profile.source
+                    # Make when per-user aware: only this chat's own answers
+                    # decide which profile questions apply — never the shared
+                    # profile another user may have left behind.
                     def _make_when(orig, ok=orig_key):
                         if orig is None:
                             return None
 
                         def _wrapped(s, ok=ok):
-                            per_src = get_user(s, chat_id, "profile.source")
-                            if per_src is not None:
-                                try:
-                                    if ok == "profile.source":
-                                        return True
-                                    if ok == "profile.resume_path":
-                                        return str(per_src).lower() == "resume"
-                                    if ok == "profile.source_url":
-                                        return str(per_src).lower() in {"github", "portfolio"}
-                                    if ok in {
-                                        "profile.first_name",
-                                        "profile.full_name",
-                                        "profile.role",
-                                        "profile.years_experience",
-                                        "profile.stack",
-                                        "profile.highlights",
-                                        "profile.portfolio_url",
-                                        "profile.signature",
-                                    }:
-                                        return str(per_src).lower() == "manual"
-                                except Exception:
-                                    pass
-                            # Fallback to original global check
+                            src = _per_user_source(s)
+                            if ok == "profile.source":
+                                return True
+                            if ok == "profile.resume_path":
+                                return src == "resume"
+                            if ok == "profile.source_url":
+                                return src in {"github", "portfolio"}
+                            if ok in {
+                                "profile.first_name",
+                                "profile.full_name",
+                                "profile.role",
+                                "profile.years_experience",
+                                "profile.stack",
+                                "profile.highlights",
+                                "profile.portfolio_url",
+                                "profile.signature",
+                            }:
+                                return src == "manual"
                             try:
                                 return orig(s)
                             except Exception:
                                 return True
+
+                        return _wrapped
+
+                    # Defaults, prompts and help come from this user's own
+                    # stored answers, else from empty (never-personal) blanks.
+                    def _make_default(orig, ok=orig_key):
+                        if orig is None:
+                            return None
+
+                        def _wrapped(s, ok=ok):
+                            value = get_user(s, chat_id, ok)
+                            if value not in (None, "", []):
+                                return value
+                            if ok == "profile.source":
+                                return _per_user_source(s) or "resume"
+                            if ok == "profile.source_url":
+                                return None
+                            return _profile_field(ok.split(".", 1)[1])
+
+                        return _wrapped
+
+                    def _make_prompt(orig, ok=orig_key):
+                        if orig is None:
+                            return None
+
+                        def _wrapped(s, ok=ok):
+                            if ok == "profile.source_url":
+                                return profile_url_prompt_for(_per_user_source(s) or "resume")
+                            return orig(s)
+
+                        return _wrapped
+
+                    def _make_help(orig, ok=orig_key):
+                        if orig is None:
+                            return None
+
+                        def _wrapped(s, ok=ok):
+                            if ok == "profile.source_url":
+                                return profile_url_help_for(_per_user_source(s) or "resume")
+                            return orig(s)
 
                         return _wrapped
 
@@ -2205,9 +2267,9 @@ class BotService:
                         allow_custom=q.allow_custom,
                         when=new_when,
                         validator=q.validator,
-                        dynamic_prompt=q.dynamic_prompt,
-                        dynamic_help=q.dynamic_help,
-                        dynamic_default=q.dynamic_default,
+                        dynamic_prompt=_make_prompt(q.dynamic_prompt),
+                        dynamic_help=_make_help(q.dynamic_help),
+                        dynamic_default=_make_default(q.dynamic_default),
                         dynamic_choices=q.dynamic_choices,
                         key_fn=lambda s, ok=orig_key: user_key(chat_id, ok),
                     )
@@ -4250,7 +4312,6 @@ class BotService:
                         cfg.pricing["strategy"] = str(strat)
                     hide = get_user(self.store, chat_id, "pricing.hide_price_in_text")
                     if hide is not None:
-                        cfg.pricing["hide_price_in_text"] = bool(hide)
                         cfg.pricing["hide_price_in_text"] = bool(hide)
                     # bid_percent per-user
                     bp = get_user(self.store, chat_id, "pricing.bid_percent")

@@ -310,6 +310,12 @@ def apply_per_user_config(
     leaks the ambient chat to unrelated later work.
     """
     from .config import Secrets, secrets_from_store
+    from .profile_store import migrate_owner_profile
+
+    # One-time migration first: the owner's old shared profile becomes his own
+    # users.<id>.* record, so this per-user read never starts from a blank he
+    # already filled in — and nobody else ever sees it.
+    migrate_owner_profile(store)
 
     # Profile first: every user owns their own fields, with or without an LLM key.
     for field in (

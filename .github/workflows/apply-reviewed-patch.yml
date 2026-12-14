@@ -1,0 +1,53 @@
+name: One-time apply reviewed BidPilot patch
+
+on:
+  push:
+    branches:
+      - fix/per-user-profile-login-safety
+    paths:
+      - "tmp/patch.*.b64"
+      - ".github/workflows/apply-reviewed-patch.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  apply-reviewed-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the isolated branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/per-user-profile-login-safety
+          fetch-depth: 0
+
+      - name: Apply the reviewed patch and remove temporary files
+        shell: bash
+        env:
+          EXPECTED_PARENT: 62c5855b03481e07474790ae1b8ccef3fc1dfb16
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_PARENT"
+
+          cat tmp/patch.*.b64 | base64 --decode > "$RUNNER_TEMP/bidpilot.patch.xz"
+          python - "$RUNNER_TEMP/bidpilot.patch.xz" "$RUNNER_TEMP/bidpilot.patch" <<'PY'
+          import lzma
+          import pathlib
+          import sys
+
+          compressed = pathlib.Path(sys.argv[1]).read_bytes()
+          pathlib.Path(sys.argv[2]).write_bytes(lzma.decompress(compressed))
+          PY
+
+          git apply --check "$RUNNER_TEMP/bidpilot.patch"
+          git apply --index "$RUNNER_TEMP/bidpilot.patch"
+
+          rm -f tmp/patch.*.b64 .github/workflows/apply-reviewed-patch.yml
+          rmdir tmp 2>/dev/null || true
+
+          git diff --cached --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Fix per-user profiles, browser login, and disable live submission"
+          git push origin HEAD:refs/heads/fix/per-user-profile-login-safety

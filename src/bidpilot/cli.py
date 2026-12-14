@@ -525,6 +525,9 @@ def login_cmd(
         console.print("رمز، کد پیامکی و شماره هرگز دیده نشد و ذخیره نشد.", markup=False)
     else:
         console.print("هیچ چیزی ذخیره نشد. می‌توانی دوباره تلاش کنی.", markup=False)
+    from .login_log import login_log_path
+
+    console.print(f"📎 لاگ کامل این ورود: {login_log_path()}", markup=False)
     if not outcome.ok:
         raise typer.Exit(code=1)
 

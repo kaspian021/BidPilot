@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urljoin
 
-from . import sessions
+from . import login_log, sessions
 from .sources.site_api import SiteProfile
 
 log = logging.getLogger(__name__)
@@ -108,10 +108,19 @@ class PlaywrightLoginPage:
         self._page: Any = None
 
     async def goto(self, url: str) -> None:
+        safe = login_log.safe_url(url)
+        started = time.monotonic()
+        login_log.step("browser_launch_start", url=safe, headed=self._headed)
         self._browser = await self._chromium.launch(headless=not self._headed)
+        login_log.step("browser_launched", ms=round((time.monotonic() - started) * 1000))
         self._context = await self._browser.new_context()
         self._page = await self._context.new_page()
         await self._page.goto(url, wait_until="domcontentloaded")
+        login_log.step(
+            "page_goto_done",
+            url=safe,
+            ms=round((time.monotonic() - started) * 1000),
+        )
 
     def _active_page(self) -> Any:
         """The newest still-open page; ``None`` when the window is gone."""
@@ -130,6 +139,23 @@ class PlaywrightLoginPage:
             return self._active_page() is None
         except Exception:  # noqa: BLE001 - a dead handle counts as closed
             return True
+
+    def page_count(self) -> int:
+        """How many pages/tabs are open (popups included) — for diagnostics."""
+        try:
+            return len([p for p in (getattr(self._context, "pages", None) or []) if not p.is_closed()])
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def current_url(self) -> str:
+        """Newest page's URL, stripped to scheme+host+path — never a query."""
+        page = self._active_page()
+        if page is None:
+            return ""
+        try:
+            return login_log.safe_url(getattr(page, "url", "") or "")
+        except Exception:  # noqa: BLE001
+            return ""
 
     async def content(self) -> str:
         page = self._active_page()
@@ -165,6 +191,10 @@ class PlaywrightLoginPage:
 
     async def close(self) -> None:
         """Close the context and the browser, stop the driver — always safe."""
+        started = time.monotonic()
+        had_context = self._context is not None
+        had_browser = self._browser is not None
+        had_driver = self._playwright is not None
         if self._context is not None:
             try:
                 await self._context.close()
@@ -183,6 +213,13 @@ class PlaywrightLoginPage:
             except Exception:  # noqa: BLE001
                 log.debug("[LOGIN] playwright stop failed", exc_info=True)
             self._playwright = None
+        login_log.step(
+            "window_closed",
+            context=had_context,
+            browser=had_browser,
+            driver=had_driver,
+            ms=round((time.monotonic() - started) * 1000),
+        )
 
 
 async def _playwright_page(url: str, headed: bool) -> PlaywrightLoginPage:
@@ -197,10 +234,17 @@ async def _playwright_page(url: str, headed: bool) -> PlaywrightLoginPage:
     page = PlaywrightLoginPage(playwright.chromium, base_url=url, headed=headed, playwright=playwright)
     try:
         await page.goto(url)
-    except BaseException:
+    except BaseException as exc:
         # Never leave an orphan window behind when the login page won't open.
+        login_log.lifecycle(
+            "page_open_failed",
+            logging.ERROR,
+            url=login_log.safe_url(url),
+            error=login_log.safe_error(exc),
+        )
         await page.close()
         raise
+    login_log.lifecycle("page_opened", url=login_log.safe_url(url), headed=headed)
     return page
 
 
@@ -235,19 +279,31 @@ class LoginBroker:
     def login_target(self) -> str:
         return _absolute(self.base_url, self.login_url)
 
-    def signed_in(self, html: str, state: dict[str, Any], token: str | None = None) -> bool:
-        """The site's own evidence: token on the live page, or its session.py markers."""
+    def evaluate(self, html: str, state: dict[str, Any], token: str | None = None) -> tuple[bool, str, str]:
+        """The site's own evidence as ``(signed_in, state, evidence)``.
+
+        ``evidence`` is a marker name or a short reason — never a cookie
+        value and never a token.
+        """
         if self.auth_mode == "bearer_local_storage":
             if token:
-                return True
+                return True, "logged_in", "local_storage_token(page.evaluate)"
             key = self.profile.auth.local_storage_key
-            return bool(key) and bool(sessions.local_storage_value(state, key))
+            if key and sessions.local_storage_value(state, key):
+                return True, "logged_in", "local_storage_token(storage_state)"
+            return False, "logged_out", "local_storage_token_missing"
         try:
             verdict = self.profile.session_state(html, self.settings)
-        except Exception:  # noqa: BLE001 - treat a broken parser as "not yet"
+        except Exception as exc:  # noqa: BLE001 - treat a broken parser as "not yet"
             log.debug("[LOGIN] %s: session evidence failed", self.site, exc_info=True)
-            return False
-        return str(verdict.get("state") or "") == "logged_in"
+            return False, "unknown", f"session_state_error({type(exc).__name__})"
+        state_text = str(verdict.get("state") or "unknown") or "unknown"
+        evidence = str(verdict.get("evidence") or "")[:120]
+        return state_text == "logged_in", state_text, evidence
+
+    def signed_in(self, html: str, state: dict[str, Any], token: str | None = None) -> bool:
+        """True when this page itself shows the signed-in evidence."""
+        return self.evaluate(html, state, token)[0]
 
     def _window_closed(self, page: Any) -> bool:
         checker = getattr(page, "is_closed", None)
@@ -293,11 +349,25 @@ class LoginBroker:
         """
         login_page = page
         self.reason = WAIT_TIMEOUT
+        login_log.lifecycle(
+            "start",
+            site=self.site,
+            user=sessions.user_key(self.user_id),
+            url=login_log.safe_url(self.login_target()),
+            auth_mode=self.auth_mode,
+            headed=self.headed,
+            timeout_s=self.timeout_seconds,
+            poll_s=self.poll_seconds,
+            page_supplied=page is not None,
+        )
         try:
             if login_page is None:
                 factory: PageFactory = self.page_factory or _playwright_page
                 login_page = await factory(self.login_target(), self.headed)
             started = clock()
+            poll_no = 0
+            last_state: str | None = None
+            last_pages: int | None = None
             while True:
                 elapsed = clock() - started
                 if elapsed >= self.timeout_seconds:
@@ -308,6 +378,13 @@ class LoginBroker:
                         sessions.user_key(self.user_id),
                         elapsed,
                     )
+                    login_log.lifecycle(
+                        "timeout",
+                        site=self.site,
+                        user=sessions.user_key(self.user_id),
+                        elapsed_s=round(elapsed, 1),
+                        polls=poll_no,
+                    )
                     return None
                 if self._window_closed(login_page):
                     self.reason = WAIT_WINDOW_CLOSED
@@ -317,18 +394,80 @@ class LoginBroker:
                         sessions.user_key(self.user_id),
                         elapsed,
                     )
+                    login_log.lifecycle(
+                        "window_closed_by_user",
+                        site=self.site,
+                        user=sessions.user_key(self.user_id),
+                        elapsed_s=round(elapsed, 1),
+                        polls=poll_no,
+                    )
                     return None
+                poll_no += 1
                 try:
                     html = await login_page.content()
                     state = await login_page.storage_state()
                     token = await self._live_token(login_page)
-                except Exception:  # noqa: BLE001 - navigation/stale handle: retry
+                except Exception as exc:  # noqa: BLE001 - navigation/stale handle: retry
                     log.debug("[LOGIN] site=%s poll skipped", self.site, exc_info=True)
+                    login_log.step(
+                        "poll_error",
+                        n=poll_no,
+                        elapsed_s=round(elapsed, 1),
+                        error=login_log.safe_error(exc),
+                    )
                     await self._sleep_a_bit(login_page, clock() - started)
                     continue
-                if self.signed_in(html, state, token):
+                signed, state_text, evidence = self.evaluate(html, state, token)
+                cookies = len(state.get("cookies") or []) if isinstance(state, dict) else 0
+                origins = len(state.get("origins") or []) if isinstance(state, dict) else 0
+                pages = self._page_count(login_page)
+                url = self._page_url(login_page)
+                fields: dict[str, Any] = {
+                    "n": poll_no,
+                    "elapsed_s": round(elapsed, 1),
+                    "state": state_text,
+                    "evidence": evidence,
+                    "pages": pages,
+                    "url": url,
+                    "cookies": cookies,
+                    "origins": origins,
+                }
+                if self.auth_mode == "bearer_local_storage":
+                    fields["token_present"] = bool(token) or bool(
+                        sessions.local_storage_value(state, self.profile.auth.local_storage_key)
+                    )
+                login_log.step("poll", **fields)
+                if state_text != last_state:
+                    extra = {"token_present": fields["token_present"]} if "token_present" in fields else {}
+                    login_log.lifecycle(
+                        "evidence",
+                        site=self.site,
+                        state=state_text,
+                        evidence=evidence,
+                        elapsed_s=round(elapsed, 1),
+                        polls=poll_no,
+                        **extra,
+                    )
+                    last_state = state_text
+                if pages is not None and last_pages is not None and pages != last_pages:
+                    login_log.step("pages_changed", was=last_pages, now=pages, url=url)
+                if pages is not None:
+                    last_pages = pages
+                if signed:
                     path = self._save(state)
                     self.reason = WAIT_SIGNED_IN
+                    waited = round(clock() - started, 3)
+                    login_log.lifecycle(
+                        "saved",
+                        site=self.site,
+                        user=sessions.user_key(self.user_id),
+                        path=str(path),
+                        waited_s=waited,
+                        cookies=cookies,
+                        origins=origins,
+                        auth_mode=self.auth_mode,
+                        polls=poll_no,
+                    )
                     return LoginSession(
                         site=self.site,
                         user_id=sessions.user_key(self.user_id),
@@ -337,7 +476,7 @@ class LoginBroker:
                         token=sessions.local_storage_value(state, self.profile.auth.local_storage_key)
                         or None,
                         storage_path=str(path),
-                        waited_seconds=round(clock() - started, 3),
+                        waited_seconds=waited,
                     )
                 await self._sleep_a_bit(login_page, clock() - started)
         finally:
@@ -346,6 +485,27 @@ class LoginBroker:
                     await login_page.close()
                 except Exception:  # noqa: BLE001 - closing must never hide the result
                     log.debug("[LOGIN] close failed", exc_info=True)
+            login_log.step("waiter_done", reason=self.reason)
+
+    @staticmethod
+    def _page_count(page: Any) -> int | None:
+        counter = getattr(page, "page_count", None)
+        if counter is None:
+            return None
+        try:
+            return int(counter())
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _page_url(page: Any) -> str:
+        reader = getattr(page, "current_url", None)
+        if reader is None:
+            return ""
+        try:
+            return login_log.safe_url(reader())
+        except Exception:  # noqa: BLE001
+            return ""
 
     def _save(self, state: dict[str, Any]) -> Path:
         if not self.site:

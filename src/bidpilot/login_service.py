@@ -16,6 +16,7 @@ from typing import Any
 from .config import AppConfig, Secrets
 from .credentials import DEFAULT_COOKIE_NAME
 from .login_broker import DEFAULT_POLL_SECONDS, DEFAULT_TIMEOUT_SECONDS, LoginBroker
+from .login_log import lifecycle, safe_error, safe_url, step
 from .sessions import DEFAULT_USER_ID, user_key
 
 log = logging.getLogger(__name__)
@@ -117,6 +118,17 @@ async def login_and_save(
             if timeout_seconds is not None
             else auth_cfg.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS
         )
+        step(
+            "site_config",
+            site=site,
+            user=who,
+            base_url=safe_url(base_url),
+            login_url=safe_url(str(auth_cfg.get("login_url") or "/login")),
+            timeout_s=timeout,
+            mode=str(auth_cfg.get("mode") or profile.auth.mode or "cookie"),
+            logged_in_markers=len(auth_cfg.get("logged_in_markers") or []),
+            logged_out_markers=len(auth_cfg.get("logged_out_markers") or []),
+        )
         broker = LoginBroker(
             profile=profile,
             base_url=base_url,
@@ -128,10 +140,27 @@ async def login_and_save(
             user_id=who,
             session_root=session_root,
         )
+        step(
+            "broker_ready",
+            site=site,
+            user=who,
+            login_url=safe_url(broker.login_target()),
+            timeout_s=broker.timeout_seconds,
+            poll_s=broker.poll_seconds,
+            headed=broker.headed,
+        )
         try:
             session = await broker.open_and_wait(page=page)
         except RuntimeError as exc:
             log.warning("[LOGIN] site=%s result=unavailable", site)
+            lifecycle(
+                "browser_unavailable",
+                logging.WARNING,
+                site=site,
+                user=who,
+                error=str(exc),
+            )
+            lifecycle("outcome", ok=False, site=site, user=who, reason="browser_unavailable")
             return LoginOutcome(
                 site=site,
                 user_id=who,
@@ -139,6 +168,17 @@ async def login_and_save(
                 message=f"❌ مرورگر ورود در دسترس نیست.\n{exc}",
                 auth_mode=broker.auth_mode,
             )
+        except Exception as exc:  # noqa: BLE001 - recorded, then kept visible to the caller
+            lifecycle(
+                "error",
+                logging.ERROR,
+                site=site,
+                user=who,
+                stage="open_and_wait",
+                error=safe_error(exc),
+            )
+            lifecycle("outcome", ok=False, site=site, user=who, reason="exception")
+            raise
 
         if session is None:
             if broker.reason == "window_closed":
@@ -148,6 +188,14 @@ async def login_and_save(
                     "⏳ زمان ورود تمام شد. مرورگر بسته شد و هیچ چیزی ذخیره نشد.\n"
                     "هر وقت خواستی دوباره تلاش کن."
                 )
+            lifecycle(
+                "outcome",
+                ok=False,
+                site=site,
+                user=who,
+                reason=broker.reason,
+                waited_s=timeout,
+            )
             return LoginOutcome(
                 site=site,
                 user_id=who,
@@ -170,12 +218,28 @@ async def login_and_save(
             token=token,
             token_expires_at=_token_expiry(token),
         )
+        lifecycle(
+            "credentials_saved",
+            site=site,
+            user=who,
+            method="token" if token else "cookie",
+            has_cookie=bool(session.cookie_header),
+            has_token=bool(token),
+        )
         log.info(
             "[LOGIN] site=%s user=%s saved=%s mode=%s",
             site,
             who,
             Path(session.storage_path).name if session.storage_path else "",
             session.auth_mode,
+        )
+        lifecycle(
+            "outcome",
+            ok=True,
+            site=site,
+            user=who,
+            reason="signed_in",
+            waited_s=session.waited_seconds,
         )
         return LoginOutcome(
             site=site,

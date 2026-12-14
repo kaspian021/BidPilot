@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from . import login_log, sessions
 from .sources.site_api import SiteProfile
@@ -90,6 +90,26 @@ def _absolute(base_url: str, path: str) -> str:
     return urljoin(str(base_url).rstrip("/") + "/", text.lstrip("/"))
 
 
+def _check_path_hit(url: str, settings: Any) -> bool:
+    """True when ``url`` sits under the site's configured ``check_path``.
+
+    Diagnostic only — the verdict itself never trusts the URL. It tells us
+    from the log whether the browser actually reached the authed area
+    (e.g. /dashboard) while the DOM evidence stayed ``logged_out``.
+    """
+    try:
+        auth = settings.get("auth") if isinstance(settings, dict) else None
+        if not isinstance(auth, dict):
+            return False
+        check = str(auth.get("check_path") or "").strip().casefold().rstrip("/")
+        if not check or check == "/":
+            return False
+        path = urlsplit(url or "").path.casefold().rstrip("/")
+        return bool(path) and (path == check or path.startswith(check + "/"))
+    except Exception:  # noqa: BLE001 - diagnostics never break the poll
+        return False
+
+
 class PlaywrightLoginPage:
     """A headed Chromium window on the host machine (v1).
 
@@ -106,6 +126,8 @@ class PlaywrightLoginPage:
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        #: Real seconds waited in open_and_wait (success, timeout, or close).
+        self.waited_seconds: float = 0.0
 
     async def goto(self, url: str) -> None:
         safe = login_log.safe_url(url)
@@ -158,10 +180,29 @@ class PlaywrightLoginPage:
             return ""
 
     async def content(self) -> str:
+        """Main document plus every child frame's document.
+
+        Several sites (login forms among them) render inside an iframe: the
+        main frame alone would show only the header and never the password
+        field. Detached or unreadable frames are skipped, never fatal.
+        """
         page = self._active_page()
         if page is None:
             raise RuntimeError("the login window is closed")
-        return await page.content()
+        main = await page.content()
+        frame_list = getattr(page, "frames", None)
+        if not frame_list:
+            return main
+        parts = [main]
+        main_frame = getattr(page, "main_frame", None)
+        for frame in frame_list:
+            if frame is main_frame:
+                continue
+            try:
+                parts.append(await frame.content())
+            except Exception:  # noqa: BLE001 - a dead/cross-origin frame is skipped
+                continue
+        return "\n".join(parts)
 
     async def storage_state(self) -> dict[str, Any]:
         if self._context is None:
@@ -367,11 +408,13 @@ class LoginBroker:
             started = clock()
             poll_no = 0
             last_state: str | None = None
+            last_evidence: str | None = None
             last_pages: int | None = None
             while True:
                 elapsed = clock() - started
                 if elapsed >= self.timeout_seconds:
                     self.reason = WAIT_TIMEOUT
+                    self.waited_seconds = round(elapsed, 3)
                     log.info(
                         "[LOGIN] site=%s user=%s result=timeout after=%.0fs",
                         self.site,
@@ -388,6 +431,7 @@ class LoginBroker:
                     return None
                 if self._window_closed(login_page):
                     self.reason = WAIT_WINDOW_CLOSED
+                    self.waited_seconds = round(elapsed, 3)
                     log.info(
                         "[LOGIN] site=%s user=%s result=window_closed after=%.0fs",
                         self.site,
@@ -429,6 +473,7 @@ class LoginBroker:
                     "evidence": evidence,
                     "pages": pages,
                     "url": url,
+                    "url_hit": _check_path_hit(url, self.settings),
                     "cookies": cookies,
                     "origins": origins,
                 }
@@ -437,7 +482,10 @@ class LoginBroker:
                         sessions.local_storage_value(state, self.profile.auth.local_storage_key)
                     )
                 login_log.step("poll", **fields)
-                if state_text != last_state:
+                # Log every evidence *change* — even when the state itself
+                # stays logged_out — so the diagnosis trail shows what the
+                # page looked like over time, not only state flips.
+                if state_text != last_state or evidence != last_evidence:
                     extra = {"token_present": fields["token_present"]} if "token_present" in fields else {}
                     login_log.lifecycle(
                         "evidence",
@@ -449,6 +497,7 @@ class LoginBroker:
                         **extra,
                     )
                     last_state = state_text
+                    last_evidence = evidence
                 if pages is not None and last_pages is not None and pages != last_pages:
                     login_log.step("pages_changed", was=last_pages, now=pages, url=url)
                 if pages is not None:
@@ -457,6 +506,7 @@ class LoginBroker:
                     path = self._save(state)
                     self.reason = WAIT_SIGNED_IN
                     waited = round(clock() - started, 3)
+                    self.waited_seconds = waited
                     login_log.lifecycle(
                         "saved",
                         site=self.site,

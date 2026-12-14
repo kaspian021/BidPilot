@@ -68,6 +68,26 @@ def test_a_page_with_no_evidence_stays_unknown():
     assert PROFILE.session_state("<html><body><p>hello</p></body></html>", {})["state"] == "unknown"
 
 
+def test_a_single_string_login_path_never_matches_every_link():
+    # Regression: the config held `login_path: "/login"` as a plain string;
+    # iterating it yields characters, and "/" alone flagged EVERY page with
+    # any link as logged_out (the live bug: evidence=login_link:/users/signup).
+    page = '<html><body><a href="/project/765964">پروژه</a></body></html>'
+
+    state = session_state(page, {"login_path": "/login"})
+
+    assert state["state"] == "unknown"
+
+
+def test_a_real_login_link_is_still_detected_with_a_string_login_path():
+    page = '<html><body><a href="/users/login">ورود</a></body></html>'
+
+    state = session_state(page, {"login_path": "/login"})
+
+    assert state["state"] == "logged_out"
+    assert state["evidence"].startswith("login_link")
+
+
 # ------------------------------------------------------- the built-in flow
 class _Response:
     def __init__(self, text: str) -> None:

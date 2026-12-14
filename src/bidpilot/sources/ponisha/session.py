@@ -82,6 +82,21 @@ def _has_exact_label(nodes: list[Tag], wanted: str) -> Tag | None:
     return None
 
 
+def _as_list(value: Any) -> list[str]:
+    """Config may hold one path as a plain string (``login_path: "/login"``).
+
+    Iterating that string would yield its characters — ``"/"`` alone then
+    "matches" every link on the page. Always normalise to a list first.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value]
+    return [str(value)]
+
+
 def _logout_href(nodes: list[Tag], paths: list[str]) -> str:
     for node in nodes:
         href = str(node.get("href") or "").strip().casefold()
@@ -108,10 +123,10 @@ def session_state(html: str, settings: dict[str, Any] | None = None) -> dict[str
         tag.decompose()
     controls = _controls(soup)
 
-    markers = [str(m) for m in (auth.get("logged_in_markers") or DEFAULT_LOGGED_IN) if str(m).strip()]
+    markers = [str(m) for m in _as_list(auth.get("logged_in_markers") or DEFAULT_LOGGED_IN) if str(m).strip()]
     logout_paths = [
         str(p).strip().casefold().rstrip("/")
-        for p in (auth.get("logout_paths") or DEFAULT_LOGOUT_PATHS)
+        for p in _as_list(auth.get("logout_paths") or DEFAULT_LOGOUT_PATHS)
         if str(p).strip()
     ]
 
@@ -140,7 +155,7 @@ def session_state(html: str, settings: dict[str, Any] | None = None) -> dict[str
 
     paths = [
         str(p).strip().casefold()
-        for p in (auth.get("login_paths") or auth.get("login_path") or DEFAULT_LOGIN_PATHS)
+        for p in _as_list(auth.get("login_paths") or auth.get("login_path") or DEFAULT_LOGIN_PATHS)
         if str(p).strip()
     ]
     for anchor in soup.find_all("a", href=True):

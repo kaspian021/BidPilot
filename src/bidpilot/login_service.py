@@ -194,7 +194,7 @@ async def login_and_save(
                 site=site,
                 user=who,
                 reason=broker.reason,
-                waited_s=timeout,
+                waited_s=broker.waited_seconds or timeout,
             )
             return LoginOutcome(
                 site=site,
@@ -202,7 +202,7 @@ async def login_and_save(
                 ok=False,
                 message=message,
                 auth_mode=broker.auth_mode,
-                waited_seconds=timeout,
+                waited_seconds=broker.waited_seconds or timeout,
             )
 
         if store is None:

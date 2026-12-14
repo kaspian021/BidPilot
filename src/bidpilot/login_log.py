@@ -147,6 +147,19 @@ def lifecycle(name: str, level: int = logging.INFO, **fields: Any) -> None:
         pass
 
 
+def tail(n: int = 6) -> list[str]:
+    """Last ``n`` non-empty lines of the login log — for failure reports.
+
+    Plain text straight from the file (already secret-free by construction).
+    Returns ``[]`` when the log does not exist yet.
+    """
+    try:
+        lines = login_log_path().read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:  # noqa: BLE001 - no log yet is not an error
+        return []
+    return [line for line in lines if line.strip()][-n:]
+
+
 __all__ = [
     "LOGIN_LOG_FILE",
     "ensure_handler",
@@ -155,4 +168,5 @@ __all__ = [
     "safe_error",
     "safe_url",
     "step",
+    "tail",
 ]

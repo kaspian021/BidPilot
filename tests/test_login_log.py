@@ -184,3 +184,82 @@ def test_the_login_log_path_follows_the_environment(tmp_path, monkeypatch):
     assert login_log_path() == target
     monkeypatch.delenv("BIDPILOT_LOGIN_LOG")
     assert login_log_path().name == "login.log"
+
+
+def test_tail_returns_the_last_lines_of_the_log(tmp_path, monkeypatch):
+    from bidpilot.login_log import tail
+
+    log_file = tmp_path / "login.log"
+    monkeypatch.setenv("BIDPILOT_LOGIN_LOG", str(log_file))
+    assert tail(3) == []  # nothing written yet
+    log_file.write_text("line1\n\nline2\nline3\n", encoding="utf-8")
+    assert tail(2) == ["line2", "line3"]
+
+
+class _UrlFakePage(FakeLoginPage):
+    """Fake page that also reports a live URL (for the url_hit diagnostic)."""
+
+    def __init__(self, snapshots: list[tuple[str, dict]], url: str) -> None:
+        super().__init__(snapshots)
+        self._live_url = url
+
+    def current_url(self) -> str:
+        return self._live_url
+
+
+def test_poll_lines_report_when_the_live_url_hits_the_check_path(tmp_path, monkeypatch):
+    log_file = tmp_path / "login.log"
+    monkeypatch.setenv("BIDPILOT_LOGIN_LOG", str(log_file))
+    page = _UrlFakePage([(SIGNED_OUT, _cookie_state("guest"))], "https://parscoders.com/dashboard?tab=1")
+    broker = _broker(tmp_path / "sessions", timeout=0.3)
+
+    assert asyncio.run(broker.open_and_wait(page=page)) is None
+
+    assert "url_hit=true" in log_file.read_text(encoding="utf-8")
+
+
+def test_poll_lines_say_false_when_the_url_is_off_the_check_path(tmp_path, monkeypatch):
+    log_file = tmp_path / "login.log"
+    monkeypatch.setenv("BIDPILOT_LOGIN_LOG", str(log_file))
+    page = _UrlFakePage([(SIGNED_OUT, _cookie_state("guest"))], "https://parscoders.com/login")
+    broker = _broker(tmp_path / "sessions", timeout=0.3)
+
+    assert asyncio.run(broker.open_and_wait(page=page)) is None
+
+    assert "url_hit=false" in log_file.read_text(encoding="utf-8")
+
+
+def test_waited_seconds_reports_the_real_wait_on_timeout(tmp_path, monkeypatch):
+    log_file = tmp_path / "login.log"
+    monkeypatch.setenv("BIDPILOT_LOGIN_LOG", str(log_file))
+    page = FakeLoginPage([(SIGNED_OUT, _cookie_state("guest"))])
+    broker = _broker(tmp_path / "sessions", timeout=0.3)
+
+    assert asyncio.run(broker.open_and_wait(page=page)) is None
+
+    assert broker.reason == "timeout"
+    # The real elapsed wait — not the configured 300s default (the old bug
+    # reported `waited_s=300` for a 59-second attempt).
+    assert 0.25 <= broker.waited_seconds < 60
+
+
+def test_evidence_changes_are_logged_even_when_the_state_stays(tmp_path, monkeypatch, caplog):
+    log_file = tmp_path / "login.log"
+    monkeypatch.setenv("BIDPILOT_LOGIN_LOG", str(log_file))
+    # Two logged-out pages with *different* evidence (parscoders guest
+    # markers): only the second evidence string changes, the state does not.
+    # («پنل کاربری» is avoided — it is also a logged_in marker there.)
+    page = FakeLoginPage(
+        [
+            ('<html><body><a href="/login">ورود</a></body></html>', _cookie_state("guest")),
+            ('<html><body><a href="/login">ورود / ثبت‌نام</a></body></html>', _cookie_state("guest")),
+        ]
+    )
+    broker = _broker(tmp_path / "sessions", timeout=0.3)
+
+    with caplog.at_level(logging.DEBUG, logger="bidpilot.event"):
+        assert asyncio.run(broker.open_and_wait(page=page)) is None
+
+    assert caplog.text.count("LOGIN_BROKER_EVIDENCE") == 2
+    assert "control:ورود" in caplog.text
+    assert "control:ورود / ثبت‌نام" in caplog.text

@@ -62,6 +62,17 @@ def _account_path(nodes: list[Tag], paths: list[str]) -> str:
     return ""
 
 
+def _as_list(value: Any) -> list[str]:
+    """Config lists may arrive as one plain string — never iterate its chars."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value]
+    return [str(value)]
+
+
 def session_state(html: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return ``{"state": "logged_in" | "logged_out" | "unknown", "evidence"}``."""
     auth = dict(settings or {})
@@ -77,20 +88,24 @@ def session_state(html: str, settings: dict[str, Any] | None = None) -> dict[str
     controls = _controls(soup)
 
     markers = [
-        str(item) for item in (auth.get("logged_in_markers") or DEFAULT_LOGGED_IN) if str(item).strip()
+        str(item)
+        for item in _as_list(auth.get("logged_in_markers") or DEFAULT_LOGGED_IN)
+        if str(item).strip()
     ]
     account_paths = [
         str(item).strip().casefold()
-        for item in (auth.get("account_paths") or DEFAULT_ACCOUNT_PATHS)
+        for item in _as_list(auth.get("account_paths") or DEFAULT_ACCOUNT_PATHS)
         if str(item).strip()
     ]
     logout_paths = [
         str(item).strip().casefold().rstrip("/")
-        for item in (auth.get("logout_paths") or DEFAULT_LOGOUT_PATHS)
+        for item in _as_list(auth.get("logout_paths") or DEFAULT_LOGOUT_PATHS)
         if str(item).strip()
     ]
     guest = [
-        str(item) for item in (auth.get("logged_out_markers") or DEFAULT_LOGGED_OUT) if str(item).strip()
+        str(item)
+        for item in _as_list(auth.get("logged_out_markers") or DEFAULT_LOGGED_OUT)
+        if str(item).strip()
     ]
 
     account = ""

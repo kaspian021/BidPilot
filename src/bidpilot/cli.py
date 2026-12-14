@@ -529,6 +529,13 @@ def login_cmd(
 
     console.print(f"📎 لاگ کامل این ورود: {login_log_path()}", markup=False)
     if not outcome.ok:
+        from .login_log import tail as login_tail
+
+        lines = login_tail(6)
+        if lines:
+            console.print("آخرین وضعیت از لاگ:", markup=False)
+            for line in lines:
+                console.print(line, markup=False, soft_wrap=True)
         raise typer.Exit(code=1)
 
 

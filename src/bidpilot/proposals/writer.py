@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..config import Profile
-from ..job_match import normalise
+from ..job_match import SYNONYMS, _ALIAS_TO_SKILL, _contains, normalise
 from ..text import to_persian_digits
 from ..text_rules import ensure_safe
 
@@ -155,9 +155,9 @@ def classify(project: Any) -> str:
 
 
 def _stack_tools(profile: Profile, _kind: str, limit: int = 3) -> list[str]:
-    """Only the tools this user typed; no craft is assumed."""
+    """Only skills and tools this user typed; no craft is assumed."""
     picked: list[str] = []
-    for tool in profile.stack:
+    for tool in profile.skills_all:
         text = str(tool or "").strip()
         if text and text not in picked:
             picked.append(text)
@@ -175,19 +175,36 @@ def matched_skills(project: Any, profile: Profile) -> tuple[str, ...]:
     skills = [str(s).strip() for s in profile.skills_all if str(s).strip()]
     if not skills:
         return ()
+
+    def variants(value: str) -> set[str]:
+        key = normalise(value)
+        concept = _ALIAS_TO_SKILL.get(key, key)
+        return {normalise(item) for item in (concept, *SYNONYMS.get(concept, ())) if normalise(item)}
+
+    # Prefer the site's explicit requirements. When it exposes no skill list,
+    # only claim overlap when the user's own skill is actually named in this
+    # project's title/description/category; project type alone is not evidence.
     if not wanted:
-        kind = classify(project)
-        if kind == "other":
-            return ()
-        return tuple(skills[:2])
+        title = str(getattr(project, "title", "") or "")
+        description = str(getattr(project, "description", "") or "")
+        category = str(getattr(project, "category", "") or "")
+        haystack = normalise(f"{title}\n{description}\n{category}")
+        found = []
+        for skill in skills:
+            if any(_contains(haystack, term) for term in variants(skill)):
+                found.append(skill)
+        return tuple(found)
+
     found: list[str] = []
     for skill in skills:
-        key = normalise(skill)
-        if len(key) < 2:
-            continue
+        skill_terms = variants(skill)
         for need in wanted:
-            need_key = normalise(need)
-            if key in need_key or (len(need_key) > 2 and need_key in key):
+            need_terms = variants(need)
+            if any(
+                term == needed or (len(term) > 2 and (term in needed or needed in term))
+                for term in skill_terms
+                for needed in need_terms
+            ):
                 if skill not in found:
                     found.append(skill)
     return tuple(found)
@@ -259,7 +276,7 @@ def _round_inside(raw: float, low: int, high: int) -> int:
 def _tool_sentence(tools: Iterable[str]) -> str:
     picked = [tool for tool in tools if tool]
     if not picked:
-        return "ابزارهای همین پروژه"
+        return "مهارت‌ها و ابزارهای موردنیاز همین پروژه"
     if len(picked) == 1:
         return picked[0]
     return "، ".join(picked[:-1]) + " و " + picked[-1]
@@ -324,10 +341,12 @@ def write_draft(
     steps = [step_one.format(tools=_tool_sentence(tools)), step_two]
     if profile.intro:
         opener = f"{profile.intro.strip()} «{title}» را خواندم؛ همین کار را پیشنهاد می‌دهم."
-    else:
+    elif profile.role:
         opener = _OPENERS[variant % len(_OPENERS)].format(
-            title=title, role=profile.role or "برنامه‌نویس", name=profile.first_name or "من"
+            title=title, role=profile.role, name=profile.first_name or "من"
         )
+    else:
+        opener = f"«{title}» را خواندم؛ بر اساس مهارت‌های ثبت‌شده‌ام می‌توانم روش اجرای کار را پیشنهاد بدهم."
     proof = ""
     for candidate in [profile.proof, *profile.highlights]:
         text = str(candidate or "").strip()

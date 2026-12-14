@@ -188,11 +188,10 @@ proposal:
 
 # --- bidding ----------------------------------------------------------------
 bid:
-  mode: "form"           # "form" = parse & POST the real HTML form
-  browser_submit: true  # Use the site's JavaScript form in Chromium when the form has no native action.
+  mode: "form"           # Form shape is retained for read-only inspection only.
+  browser_submit: false # Browser-driven bid form interactions are disabled in this build.
   valid_days: 7           # مدت اعتبار پیشنهاد (روز) — فیلد validDays در فرم پارس‌کدرز
-  # ارسال واقعی تا تأیید نهایی شکل درخواست خاموش است (adapter.py: _post_proposal).
-  # برای یک آزمون کنترل‌شده true کن. این سایت برخلاف کارلنسر توکن نمی‌فروشد.
+  # ارسال واقعی در این نسخه به‌صورت قطعی غیرفعال است؛ این گزینه باید خاموش بماند.
   live_submit: false
   # دکمه‌ها و فیلدهای واقعی فرم پیشنهاد (روی سایت وارد‌شده اندازه‌گیری شده‌اند).
   # فرم همین حالا در صفحه هست، داخل آفکانواس .js-bid-send-parent.

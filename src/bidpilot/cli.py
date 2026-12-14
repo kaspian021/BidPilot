@@ -520,7 +520,13 @@ def login_cmd(
     outcome = _run(main())
     console.print(outcome.message, markup=False)
     if outcome.ok:
-        console.print(f"مسیر فایل نشست: {outcome.storage_path}", markup=False)
+        # Keep the filesystem path intact even in narrow terminals / CliRunner.
+        path_console = Console(
+            file=console.file,
+            width=max(console.width, len(str(outcome.storage_path)) + 24),
+            markup=False,
+        )
+        path_console.print(f"مسیر فایل نشست: {outcome.storage_path}")
         console.print("رمز، کد پیامکی و شماره هرگز دیده نشد و ذخیره نشد.", markup=False)
     else:
         console.print("هیچ چیزی ذخیره نشد. می‌توانی دوباره تلاش کنی.", markup=False)

@@ -1,6 +1,6 @@
 {{ greeting }}
 
-من {{ profile.first_name }} هستم، {{ profile.role }} با {{ years_fa }} سال تجربه در {{ profile.stack_short }}.
+من {{ profile.first_name }} هستم{% if profile.role %}، {{ profile.role }}{% endif %}{% if profile.years_experience > 0 %} با {{ years_fa }} سال تجربه{% endif %}{% if profile.skills_all_short %} در {{ profile.skills_all_short }}{% endif %}.
 
 درباره‌ی «{{ project.title }}» متن شما را خواندم؛ مهم‌ترین نکته‌ای که می‌بینم {{ first_point }} است و مسیر پیشنهادی من برای آن: {{ first_solution }}.
 

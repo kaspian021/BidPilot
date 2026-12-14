@@ -43,7 +43,7 @@ def make_source(**settings) -> ParscodersSource:
     settings.setdefault("proposal", {"validation": {"min_description_chars": 0}})
     # The real POST is gated behind this flag; these tests exercise that POST.
     bid = dict(settings.get("bid") or {})
-    bid.setdefault("live_submit", True)
+    bid["live_submit"] = False
     settings["bid"] = bid
     return ParscodersSource(settings=settings, config=make_config(), secrets=Secrets(_env_file=None))
 
@@ -76,205 +76,27 @@ async def test_fetch_enriches_from_detail_page():
     await source.aclose()
 
 
+@pytest.mark.parametrize("requested_live_flag", [False, True])
 @respx.mock
-async def test_submit_bid_posts_mapped_form_fields():
-    respx.get("https://parscoders.com/project/12345").mock(
+async def test_live_submission_is_disabled_even_when_a_stale_override_requests_it(requested_live_flag):
+    get_route = respx.get("https://parscoders.com/project/12345").mock(
         return_value=httpx.Response(200, text=PROJECT_HTML)
     )
-    post_route = respx.post("https://parscoders.com/project/12345/bid").mock(
-        return_value=httpx.Response(200, text="<div>پیشنهاد شما با موفقیت ثبت شد.</div>")
+    post_route = respx.post(url__regex=r"https://parscoders\.com/.*").mock(
+        return_value=httpx.Response(200, text="unexpected")
     )
-
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "session-value"}
-
-    project = Project(
-        source="parscoders",
-        external_id="12345",
-        title="ساخت ربات تلگرام فروشگاهی",
-        budget=Budget(min=500_000, max=1_500_000),
-    )
-    proposal = Proposal(text="سلام و وقت بخیر، متن پیشنهاد آزمایشی.")
-
-    result = await source.submit_bid(project, proposal, 1_000_000, 14)
-
-    assert result.status.value == "submitted"
-    request = post_route.calls[0].request
-    body = request.content.decode()
-    assert "amount=1000000" in body
-    assert "delivery_days=14" in body
-    assert "_csrf=csrf-token-abc123" in body
-    assert "PHPSESSID=session-value" in request.headers.get("cookie", "")
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_bid_aborts_js_ajax_form_without_posting_to_project_url():
-    # Real ParsCoders pages use a JS-managed form: the <form> has no action,
-    # while its submit button carries the AJAX endpoint in data-href.
-    page = """
-    <html><head><title>پروژه آزمایشی</title></head><body>
-      <form id="init_message_form" name="init_message">
-        <input type="hidden" name="_token" value="csrf-placeholder">
-        <input type="text" name="bidAmount">
-        <input type="text" name="deadline">
-        <input type="text" name="initEscrowPercent">
-        <input type="text" name="expertGuaranteePercent">
-        <input type="text" name="validDays">
-        <textarea name="message"></textarea>
-        <button type="submit" id="msg_submit_btn"
-                data-href="/conversation/ajax/bid-send/12345">ارسال پیشنهاد</button>
-      </form>
-    </body></html>
-    """
-    respx.get("https://parscoders.com/project/12345").mock(return_value=httpx.Response(200, text=page))
-    wrong_route = respx.post("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text="project page returned")
-    )
-    source = make_source(bid={"browser_submit": False})
-    source._session_cookies = {"PHPSESSID": "session-value"}
+    source = make_source(bid={"live_submit": requested_live_flag})
     project = Project(source="parscoders", external_id="12345", title="تست")
 
-    result = await source.submit_bid(project, Proposal(text="متن پیشنهاد آزمایشی"), 500_000, 14)
+    assert source.settings["bid"]["live_submit"] is False
+    assert source.live_submit_enabled() is False
+    result = await source.submit_bid(project, Proposal(text="متن پیشنهادی"), 500_000, 14)
 
-    assert result.status.value == "failed"
-    assert result.javascript_required
-    assert result.payload_debug["request_sent"] is False
-    assert result.payload_debug["endpoint_path"] == "/conversation/ajax/bid-send/12345"
-    assert wrong_route.call_count == 0
-    await source.aclose()
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_submit_bid_delegates_js_managed_form_to_browser(monkeypatch):
-    page = """
-    <html><head><title>Project</title></head><body>
-      <form id="init_message_form" name="init_message">
-        <input type="hidden" name="_token" value="csrf-placeholder">
-        <input type="text" name="bidAmount">
-        <input type="text" name="deadline" value="2">
-        <input type="text" name="initEscrowPercent" value="100">
-        <input type="text" name="expertGuaranteePercent" value="0">
-        <input type="text" name="validDays">
-        <textarea name="message"></textarea>
-        <button type="submit" id="msg_submit_btn"
-                data-href="/conversation/ajax/bid-send/12345">ارسال پیشنهاد</button>
-      </form>
-    </body></html>
-    """
-    respx.get("https://parscoders.com/project/12345").mock(return_value=httpx.Response(200, text=page))
-    wrong_route = respx.post("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text="project page returned")
-    )
-    calls = []
-
-    async def fake_browser_submit(**kwargs):
-        calls.append(kwargs)
-        return SubmissionResult(
-            status=SubmissionStatus.SUBMITTED,
-            message="ثبت آزمایشی مرورگر تأیید شد",
-            http_status=200,
-            payload_debug={"browser": "playwright", "request_sent": True},
-        )
-
-    monkeypatch.setattr(
-        "bidpilot.sources.html_market.submit_js_managed_form",
-        fake_browser_submit,
-    )
-    source = make_source(bid={"browser_submit": True})
-    source._session_cookies = {"PHPSESSID": "session-value"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="متن پیشنهاد آزمایشی"), 500_000, 14)
-
-    assert result.status is SubmissionStatus.SUBMITTED
-    assert len(calls) == 1
-    assert calls[0]["project_id"] == "12345"
-    assert calls[0]["endpoint_attribute"] == "data-href"
-    assert calls[0]["field_mapping"] == {
-        "amount": "bidAmount",
-        "days": "deadline",
-        "description": "message",
-    }
-    assert calls[0]["proposal_text"] == "متن پیشنهاد آزمایشی"
-    assert wrong_route.call_count == 0
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_bid_detects_rejection():
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=PROJECT_HTML)
-    )
-    respx.post("https://parscoders.com/project/12345/bid").mock(
-        return_value=httpx.Response(200, text="<div>شما قبلاً پیشنهاد داده‌اید.</div>")
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
-
-    project = Project(source="parscoders", external_id="12345", title="تست")
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "failed"
-    assert "قبلاً" in result.message
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_bid_detects_javascript_requirement_and_marks_it():
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=PROJECT_HTML)
-    )
-    post_route = respx.post("https://parscoders.com/project/12345/bid").mock(
-        return_value=httpx.Response(
-            200,
-            text=(
-                '<div class="alert-danger">خطا: جاوا اسکریپت (JavaScript) مرورگر شما غیر فعال است! '
-                "برای استفاده از پارس‌کدرز باید آن را فعال کنید.</div>"
-            ),
-        )
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "session-value"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "failed"
-    assert result.javascript_required
-    assert "JavaScript" in result.message
-    assert "ثبت پیشنهاد تأیید نشده" in result.message
-    assert post_route.call_count == 1
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_bid_without_credentials_fails_fast():
-    source = make_source()
-    # Isolate this test from credentials saved in the developer's local settings store.
-    source._session_cookies = {}
-    source.credentials = SiteCredentials(site="parscoders", method="cookie")
-    project = Project(source="parscoders", external_id="1", title="تست")
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-    assert result.status.value == "failed"
-    assert "اعتبارنامه" in result.message
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_bid_handles_expired_session():
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text="<html><body>لطفاً وارد شوید</body></html>")
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "expired"}
-
-    project = Project(source="parscoders", external_id="12345", title="تست")
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "failed"
-    assert "صفحهٔ پروژه دریافت شد" in result.message or "نشست" in result.message
+    assert result.status is SubmissionStatus.SKIPPED
+    assert result.payload_debug["reason_code"] == "submit_not_confirmed"
+    assert result.payload_debug.get("request_sent") is not True
+    assert get_route.call_count == 0
+    assert post_route.call_count == 0
     await source.aclose()
 
 
@@ -388,23 +210,4 @@ async def test_detail_html_is_cached_between_poll_cycles():
     assert len(first) == 3 and len(second) == 3
     assert list_route.call_count == 2
     assert detail_route.call_count == 3
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_redirect_without_success_confirmation_is_not_counted_as_submitted():
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=PROJECT_HTML)
-    )
-    respx.post("https://parscoders.com/project/12345/bid").mock(
-        return_value=httpx.Response(302, headers={"Location": "/project/12345"})
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "session-value"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام و وقت بخیر"), 1_000_000, 14)
-
-    assert result.status.value == "failed"
-    assert "نامشخص" in result.message
     await source.aclose()

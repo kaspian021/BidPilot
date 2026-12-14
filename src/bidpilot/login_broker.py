@@ -1,14 +1,9 @@
 """Open a real login page for one user and wait for the site's signed-in page.
 
 The bot never reads, types or stores a password, a one-time code or a phone
-number. It opens the site's own login page in a real browser on the host
-machine; the user signs in himself. The broker only watches for the evidence
-each site already defines in ``session.py`` (or, for a token site, the token in
-``localStorage``), then saves the browser storage state and closes the browser.
-
-This is the v1: a window on the host. A later version can stream the same
-browser to the user's phone; the interface stays ``LoginBroker.open_and_wait``
-and no site folder changes.
+number. It watches site-owned authenticated DOM evidence and, for token sites,
+the active page's live ``localStorage``. Browser storage is saved only after
+that evidence proves a successful login.
 """
 
 from __future__ import annotations
@@ -20,7 +15,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from . import sessions
 from .sources.site_api import SiteProfile
@@ -29,6 +24,10 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 300
 DEFAULT_POLL_SECONDS = 2.0
+
+
+class LoginWindowClosedError(RuntimeError):
+    """The user closed the login window before the site confirmed a session."""
 
 
 class LoginPage(Protocol):
@@ -69,18 +68,63 @@ class LoginSession:
 
 def _absolute(base_url: str, path: str) -> str:
     text = str(path or "").strip()
-    if text.startswith(("http://", "https://")):
+    if text.startswith(("http://", "https://", "file://")):
         return text
     return urljoin(str(base_url).rstrip("/") + "/", text.lstrip("/"))
 
 
-class PlaywrightLoginPage:
-    """A headed Chromium window on the host machine (v1)."""
+def _is_closed_error(exc: BaseException) -> bool:
+    text = str(exc).casefold()
+    return any(
+        marker in text
+        for marker in (
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "context has been closed",
+            "page has been closed",
+            "target closed",
+            "browser closed",
+        )
+    )
 
-    def __init__(self, chromium: Any, *, base_url: str, headed: bool) -> None:
-        self._chromium = chromium
-        self._base_url = base_url
+
+async def _page_is_closed(page: LoginPage) -> bool:
+    value = getattr(page, "is_closed", False)
+    try:
+        if callable(value):
+            value = value()
+        if hasattr(value, "__await__"):
+            value = await value
+        return bool(value)
+    except Exception:  # noqa: BLE001 - invalid handles are treated as closed
+        return True
+
+
+async def _page_snapshot(page: LoginPage) -> tuple[str, dict[str, Any]]:
+    """Read DOM and state together when the page implementation supports it."""
+    snapshot = getattr(page, "snapshot", None)
+    if callable(snapshot):
+        value = snapshot()
+        if hasattr(value, "__await__"):
+            value = await value
+        html, state = value
+        return str(html or ""), dict(state or {})
+    # Compatibility with small test pages and older LoginPage implementations.
+    html = await page.content()
+    state = await page.storage_state()
+    return str(html or ""), dict(state or {})
+
+
+class PlaywrightLoginPage:
+    """A headed Chromium window that follows the newest live tab or popup."""
+
+    def __init__(self, playwright: Any, *, headed: bool) -> None:
+        self._playwright = playwright
+        self._chromium = playwright.chromium
         self._headed = headed
+        self._browser: Any | None = None
+        self._context: Any | None = None
+        self._page: Any | None = None
 
     async def goto(self, url: str) -> None:
         self._browser = await self._chromium.launch(headless=not self._headed)
@@ -88,20 +132,78 @@ class PlaywrightLoginPage:
         self._page = await self._context.new_page()
         await self._page.goto(url, wait_until="domcontentloaded")
 
+    def _active_page(self) -> Any:
+        if self._context is None:
+            raise LoginWindowClosedError("پنجرهٔ ورود بسته شده است.")
+        try:
+            pages = list(self._context.pages)
+        except Exception as exc:  # noqa: BLE001 - closed context invalidates handles
+            raise LoginWindowClosedError("پنجرهٔ ورود بسته شده است.") from exc
+        for page in reversed(pages):
+            try:
+                if not page.is_closed():
+                    return page
+            except Exception:  # noqa: BLE001
+                continue
+        raise LoginWindowClosedError("پنجرهٔ ورود بسته شده است.")
+
+    def is_closed(self) -> bool:
+        if self._browser is None or self._context is None:
+            return True
+        try:
+            if not self._browser.is_connected():
+                return True
+            return not any(not page.is_closed() for page in self._context.pages)
+        except Exception:  # noqa: BLE001 - invalid browser handles count as closed
+            return True
+
+    async def snapshot(self) -> tuple[str, dict[str, Any]]:
+        """Read DOM and live localStorage from the same newest page."""
+        page = self._active_page()
+        html = await page.content()
+        state = await self._context.storage_state()
+        current_url = str(page.url or "")
+        parsed = urlsplit(current_url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            local_items = await page.evaluate(
+                "() => Object.entries(window.localStorage).map(([name, value]) => ({name, value}))"
+            )
+            origins = list(state.get("origins") or [])
+            found = next((item for item in origins if item.get("origin") == origin), None)
+            if found is None:
+                found = {"origin": origin, "localStorage": []}
+                origins.append(found)
+            found["localStorage"] = list(local_items or [])
+            state["origins"] = origins
+        return str(html or ""), dict(state or {})
+
     async def content(self) -> str:
-        return await self._page.content()
+        return (await self.snapshot())[0]
 
     async def storage_state(self) -> dict[str, Any]:
-        return await self._context.storage_state()
+        return (await self.snapshot())[1]
 
     async def wait(self, seconds: float) -> None:
         await asyncio.sleep(max(0.0, seconds))
 
     async def close(self) -> None:
-        try:
-            await self._context.close()
-        finally:
-            await self._browser.close()
+        # Attempt every cleanup even when an earlier handle was already closed.
+        for resource, method in (
+            (self._context, "close"),
+            (self._browser, "close"),
+            (self._playwright, "stop"),
+        ):
+            if resource is None:
+                continue
+            try:
+                await getattr(resource, method)()
+            except Exception:  # noqa: BLE001 - one failed close must not leak the others
+                log.debug("[LOGIN] browser cleanup failed (%s)", method, exc_info=True)
+        self._context = None
+        self._browser = None
+        self._page = None
+        self._playwright = None
 
 
 async def _playwright_page(url: str, headed: bool) -> PlaywrightLoginPage:
@@ -113,8 +215,12 @@ async def _playwright_page(url: str, headed: bool) -> PlaywrightLoginPage:
             "و سپس python -m playwright install chromium"
         ) from exc
     playwright = await async_playwright().start()
-    page = PlaywrightLoginPage(playwright.chromium, base_url=url, headed=headed)
-    await page.goto(url)
+    page = PlaywrightLoginPage(playwright, headed=headed)
+    try:
+        await page.goto(url)
+    except Exception:
+        await page.close()
+        raise
     return page
 
 
@@ -154,7 +260,7 @@ class LoginBroker:
             return bool(key) and bool(sessions.local_storage_value(state, key))
         try:
             verdict = self.profile.session_state(html, self.settings)
-        except Exception:  # noqa: BLE001 - treat a broken parser as "not yet"
+        except Exception:  # noqa: BLE001 - a broken parser is not positive evidence
             log.debug("[LOGIN] %s: session evidence failed", self.site, exc_info=True)
             return False
         return str(verdict.get("state") or "") == "logged_in"
@@ -162,7 +268,7 @@ class LoginBroker:
     async def open_and_wait(
         self, *, page: LoginPage | None = None, clock: Callable[[], float] = time.monotonic
     ) -> LoginSession | None:
-        """Open the login page and poll until signed in or the time is up."""
+        """Poll live browser evidence until login, user close, or timeout."""
         login_page = page
         if login_page is None:
             factory: PageFactory = self.page_factory or _playwright_page
@@ -170,9 +276,19 @@ class LoginBroker:
         started = clock()
         try:
             while True:
-                state = await login_page.storage_state()
-                html = await login_page.content()
-                if self.signed_in(html, state):
+                if await _page_is_closed(login_page):
+                    raise LoginWindowClosedError("پنجرهٔ ورود بسته شده است.")
+                try:
+                    html, state = await _page_snapshot(login_page)
+                except LoginWindowClosedError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - navigation may stale page handles
+                    if _is_closed_error(exc) or await _page_is_closed(login_page):
+                        raise LoginWindowClosedError("پنجرهٔ ورود بسته شده است.") from exc
+                    log.debug("[LOGIN] %s: page changed during auth check; retrying", self.site)
+                    html, state = "", {}
+
+                if (html or state) and self.signed_in(html, state):
                     path = self._save(state)
                     return LoginSession(
                         site=self.site,
@@ -184,6 +300,7 @@ class LoginBroker:
                         storage_path=str(path),
                         waited_seconds=round(clock() - started, 3),
                     )
+
                 elapsed = clock() - started
                 if elapsed >= self.timeout_seconds:
                     log.info(
@@ -219,5 +336,6 @@ __all__ = [
     "LoginBroker",
     "LoginPage",
     "LoginSession",
+    "LoginWindowClosedError",
     "PlaywrightLoginPage",
 ]

@@ -54,7 +54,7 @@ def make_source(**settings) -> ParscodersSource:
     settings.setdefault("proposal", {"validation": {"min_description_chars": 0}})
     # The real POST is gated behind this flag; these tests exercise that POST.
     bid = dict(settings.get("bid") or {})
-    bid.setdefault("live_submit", True)
+    bid["live_submit"] = False
     settings["bid"] = bid
     return ParscodersSource(settings=settings, config=make_config(), secrets=Secrets(_env_file=None))
 
@@ -402,102 +402,24 @@ def test_generic_amount_and_days_field_name_fallbacks():
 
 # ------------------------------------------------------- submit-level pinning
 @respx.mock
-async def test_submit_never_posts_to_the_report_form():
-    from bidpilot.models import Proposal
+async def test_production_market_adapter_never_opens_forms_or_sends_bids():
+    from bidpilot.models import Proposal, SubmissionStatus
 
-    signed_in = '<header><a href="/dashboard">داشبورد</a></header>'
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=f"<html><body>{signed_in}{_REPORT_FORM_HTML}</body></html>")
+    get_route = respx.get(url__regex=r"https://parscoders\.com/.*").mock(
+        return_value=httpx.Response(200, text=PROJECT_HTML)
     )
     post_route = respx.post(url__regex=r"https://parscoders\.com/.*").mock(
         return_value=httpx.Response(200, text="unexpected")
     )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
+    source = make_source(bid={"live_submit": True})
     project = Project(source="parscoders", external_id="12345", title="تست")
 
+    assert source.settings["bid"]["live_submit"] is False
     result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
 
-    assert result.status.value == "failed"
-    # A report form is never the bid form. The refusal may name the guest view
-    # (this page has a «ورود» control) or the missing form; both are safe.
-    assert result.payload_debug.get("reason_code") in {None, "not_logged_in"}
-    assert post_route.call_count == 0
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_follows_proposal_cta_and_finds_form_on_the_next_page():
-    from bidpilot.models import Proposal
-
-    landing = """
-    <html><body>
-      <a href="/project/12345/proposal-form" class="btn btn-primary">ارسال پیشنهاد</a>
-    </body></html>"""
-    respx.get("https://parscoders.com/project/12345").mock(return_value=httpx.Response(200, text=landing))
-    respx.get("https://parscoders.com/project/12345/proposal-form").mock(
-        return_value=httpx.Response(200, text=PROJECT_HTML)
-    )
-    post_route = respx.post("https://parscoders.com/project/12345/bid").mock(
-        return_value=httpx.Response(200, text="<div>پیشنهاد شما با موفقیت ثبت شد.</div>")
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "submitted"
-    assert post_route.call_count == 1
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_replays_static_js_cookies_from_the_project_page():
-    from bidpilot.models import Proposal
-
-    page = PROJECT_HTML.replace(
-        "<body>", '<body><script>document.cookie = "human_check=ok; path=/";</script>'
-    )
-    respx.get("https://parscoders.com/project/12345").mock(return_value=httpx.Response(200, text=page))
-    post_route = respx.post("https://parscoders.com/project/12345/bid").mock(
-        return_value=httpx.Response(200, text="<div>پیشنهاد شما با موفقیت ثبت شد.</div>")
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "submitted"
-    cookie_header = post_route.calls[0].request.headers.get("cookie", "")
-    assert "human_check=ok" in cookie_header
-    await source.aclose()
-
-
-@respx.mock
-async def test_post_redirect_to_login_with_js_alert_is_javascript_not_expired_session():
-    """The exact response shape from the incident log."""
-    from bidpilot.models import Proposal
-
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=PROJECT_HTML)
-    )
-    respx.post("https://parscoders.com/project/12345/bid").mock(
-        return_value=httpx.Response(302, headers={"Location": "/login"})
-    )
-    respx.get("https://parscoders.com/login").mock(
-        return_value=httpx.Response(200, text=f"<html><body>{JS_ALERT}</body></html>")
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "failed"
-    assert result.javascript_required
-    assert "نشست منقضی" not in result.message
+    assert result.status is SubmissionStatus.SKIPPED
+    assert result.payload_debug["reason_code"] == "live_submission_disabled"
+    assert get_route.call_count == post_route.call_count == 0
     await source.aclose()
 
 
@@ -744,86 +666,6 @@ def test_detect_success_explains_csrf_419_and_json_422():
         200, '{"status": true, "message": "پیشنهاد شما با موفقیت ثبت شد"}', {}
     )
     assert ok
-
-
-@respx.mock
-async def test_submit_uses_data_action_endpoint_and_sends_select_defaults():
-    from bidpilot.models import Proposal
-
-    page = _REAL_PAGE_HTML.replace(
-        '<form class="proposal-form">',
-        '<form class="proposal-form" data-action="/project/12345/store-bid">',
-    )
-    respx.get("https://parscoders.com/project/12345").mock(return_value=httpx.Response(200, text=page))
-    post_route = respx.post("https://parscoders.com/project/12345/store-bid").mock(
-        return_value=httpx.Response(200, text="<div>پیشنهاد شما با موفقیت ثبت شد.</div>")
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام، متن پیشنهاد"), 1_000_000, 14)
-
-    assert result.status.value == "submitted"
-    body = post_route.calls[0].request.content.decode()
-    assert "bidAmount=1000000" in body
-    assert "deadline=14" in body
-    assert "_token=csrf-token-xyz" in body
-    assert "initEscrowPercent=20" in body
-    assert "expertGuaranteePercent=0" in body
-    assert "validDays=30" in body
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_actionless_form_posts_to_page_and_surfaces_json_field_errors():
-    from bidpilot.models import Proposal
-
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=_REAL_PAGE_HTML)
-    )
-    respx.post("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(
-            422,
-            json={
-                "message": "The given data was invalid.",
-                "errors": {"initEscrowPercent": ["درصد گروگذاری نامعتبر است."]},
-            },
-        )
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "failed"
-    assert "initEscrowPercent" in result.message
-    await source.aclose()
-
-
-@respx.mock
-async def test_submit_sends_ajax_and_csrf_headers():
-    from bidpilot.models import Proposal
-
-    respx.get("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, text=_REAL_PAGE_HTML)
-    )
-    post_route = respx.post("https://parscoders.com/project/12345").mock(
-        return_value=httpx.Response(200, json={"status": "success", "message": "پیشنهاد با موفقیت ثبت شد"})
-    )
-    source = make_source()
-    source._session_cookies = {"PHPSESSID": "x"}
-    project = Project(source="parscoders", external_id="12345", title="تست")
-
-    result = await source.submit_bid(project, Proposal(text="سلام"), 1_000_000, 14)
-
-    assert result.status.value == "submitted"
-    req_headers = post_route.calls[0].request.headers
-    assert req_headers.get("X-Requested-With") == "XMLHttpRequest"
-    assert "application/json" in req_headers.get("Accept", "")
-    assert req_headers.get("X-CSRF-TOKEN") == "csrf-token-xyz"
-    await source.aclose()
 
 
 def test_noscript_alert_on_rerendered_html_page_is_decomposed_and_ignored():

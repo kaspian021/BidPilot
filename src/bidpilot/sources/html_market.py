@@ -40,7 +40,6 @@ from ..proposals.plan import build_plan as build_proposal_plan
 from ..proposals.plan import should_skip as proposal_should_skip
 from . import html_parser as parser
 from .base import AuthenticationRequiredError, JavaScriptRequiredError, Source, SourceError
-from .browser_submit import submit_js_managed_form
 from .discovery import (
     MAX_DETAIL_PAGES,
     MAX_PROJECTS,
@@ -50,7 +49,7 @@ from .discovery import (
     DiscoveryResult,
 )
 from .site_api import SiteProfile
-from .trigger_submit import submit_proposal_modal
+from .trigger_submit import submit_proposal_modal  # noqa: F401 - compatibility hook for extensions/tests
 
 log = logging.getLogger(__name__)
 
@@ -290,7 +289,7 @@ def _cookie_names(client: Any) -> list[str]:
 
 
 class HtmlMarketSource(Source):
-    """Fetch projects and post bids on any HTML marketplace."""
+    """Fetch marketplace projects; this build only prepares previews, never submits bids."""
 
     #: file with the site's selectors; subclasses point at their package config
     config_file: Path = Path("config.yaml")
@@ -310,6 +309,13 @@ class HtmlMarketSource(Source):
         if not isinstance(defaults, dict):
             defaults = load_yaml_settings(self.config_file)
         merged = merge_settings(defaults, settings or {})
+        # No production HTML marketplace submission is enabled in this build.
+        # Enforce the kill switch after merging user/source overrides so stale
+        # local settings cannot turn a browser click or POST on.
+        effective_bid = dict(merged.get("bid") or {})
+        effective_bid["live_submit"] = False
+        effective_bid["browser_submit"] = False
+        merged["bid"] = effective_bid
         if getattr(type(self), "_bidpilot_custom_marketplace", False):
             # User/source overrides must not be able to unlock or rewrite the
             # administrator-controlled custom-marketplace submission path.
@@ -328,6 +334,13 @@ class HtmlMarketSource(Source):
                 else:
                     effective_bid.pop(key, None)
             merged["bid"] = effective_bid
+        # Re-apply the build-wide kill switch after *all* source-specific
+        # configuration, including trusted registry metadata.
+        effective_bid = dict(merged.get("bid") or {})
+        effective_bid["live_submit"] = False
+        effective_bid["browser_submit"] = False
+        effective_bid["enabled"] = False
+        merged["bid"] = effective_bid
         if not merged.get("base_url") and self.default_base_url:
             merged["base_url"] = self.default_base_url
         super().__init__(merged, config, secrets, client)
@@ -1125,7 +1138,7 @@ class HtmlMarketSource(Source):
 
         local = ProjectFilter(
             self.config.filters,
-            profile_skills=list(getattr(self.config.profile, "stack", []) or []),
+            profile_skills=list(getattr(self.config.profile, "skills_all", []) or []),
             profile_role=str(getattr(self.config.profile, "role", "") or ""),
         )
         for project in projects:
@@ -2057,141 +2070,17 @@ class HtmlMarketSource(Source):
         amount: int,
         delivery_days: int | None,
     ) -> SubmissionResult:
-        """Built-in flow, the shared AI-learned site path, and self-healing between them."""
-        bid_cfg = self.settings.get("bid") or {}
-        if getattr(type(self), "_bidpilot_custom_marketplace", False):
-            trusted_bid = (getattr(type(self), "default_settings", {}) or {}).get("bid") or {}
-            # Existing source objects may outlive an admin approval callback;
-            # refresh only server-owned critical fields from the class defaults.
-            bid_cfg = dict(bid_cfg)
-            for key in (
-                "enabled",
-                "disabled_reason",
-                "browser_submit",
-                "form_selectors",
-                "fields",
-                "success_text_contains",
-            ):
-                if key in trusted_bid:
-                    bid_cfg[key] = trusted_bid[key]
-                else:
-                    bid_cfg.pop(key, None)
-            self.settings["bid"] = bid_cfg
-            if trusted_bid.get("enabled") is not True:
-                reason = str(trusted_bid.get("disabled_reason") or "").strip()
-                detail = f" جزئیات بررسی: {reason}" if reason else ""
-                return self.fail(
-                    "ارسال پیشنهاد برای این سایت با مجوز مدیر فعال نشده است؛ سایت فقط برای مشاهده فعال است."
-                    + detail
-                )
-        if bid_cfg.get("enabled") is False:
-            reason = str(bid_cfg.get("disabled_reason") or "").strip()
-            detail = f" جزئیات بررسی: {reason}" if reason else ""
-            return self.fail(
-                "ارسال پیشنهاد برای این سایت غیرفعال است؛ فرم و نتیجهٔ ارسال هنوز به‌صورت امن "
-                "اعتبارسنجی نشده‌اند. این سایت فعلاً فقط برای مشاهدهٔ پروژه‌ها فعال است." + detail
-            )
-        # The admin kill switch takes precedence; when bidding is otherwise allowed,
-        # require this exact user's tested session and the shared route before any fallback.
-        gate_ok, gate_message = self._verified_login_gate()
-        if not gate_ok:
-            return self.fail(gate_message)
-        # Every value is decided and checked in plain code before a browser
-        # opens: an amount outside the project range, a bad delivery time or a
-        # proposal text with contact details is refused here, not on the site.
-        plan = self.proposal_plan(
-            project, amount, delivery_days, getattr(proposal, "text", "") if proposal is not None else ""
+        """Prepare-only mode: no proposal form, browser click, or HTTP send."""
+        log.info(
+            "[BID][DISABLED] source=%s id=%s reason=live_submission_disabled",
+            self.name,
+            getattr(project, "external_id", ""),
         )
-        if plan is not None:
-            quota_reason = self._proposal_quota_refusal()
-            if quota_reason:
-                log.info(
-                    "[BID][QUOTA] source=%s id=%s reason=%r",
-                    self.name,
-                    project.external_id,
-                    quota_reason,
-                )
-                return SubmissionResult(
-                    status=SubmissionStatus.SKIPPED,
-                    message=quota_reason,
-                    payload_debug={"quota_refused": True},
-                )
-            if plan.errors:
-                message = "پیشنهاد فرستاده نشد: " + " ".join(dict.fromkeys(plan.errors))
-                log.warning(
-                    "[BID][PLAN-REFUSED] source=%s id=%s errors=%s",
-                    self.name,
-                    project.external_id,
-                    len(plan.errors),
-                )
-                return SubmissionResult(
-                    status=SubmissionStatus.SKIPPED,
-                    message=message,
-                    payload_debug={"plan_refused": True, "errors": plan.errors[:6]},
-                )
-            amount, delivery_days = plan.amount, plan.days
-            proposal = proposal.model_copy(update={"text": plan.description})
-            log.info(
-                "[BID][PLAN] source=%s id=%s amount=%s days=%s text_chars=%s featured=%s milestones=%s",
-                self.name,
-                project.external_id,
-                plan.amount,
-                plan.days,
-                len(plan.description),
-                plan.featured,
-                plan.milestones,
-            )
-        if self._playbook_mode() == "off":
-            builtin = await self._submit_bid_builtin(project, proposal, amount, delivery_days)
-            if getattr(builtin, "status", None) is SubmissionStatus.SUBMITTED:
-                self.note_proposal_sent()
-            return builtin
-        from ..sitepath import get_manager
-
-        detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
-        page_url = urljoin(
-            self.base_url, detail_path.format(external_id=project.external_id, url=project.url)
+        return SubmissionResult(
+            status=SubmissionStatus.SKIPPED,
+            message="ارسال مستقیم در این نسخه غیرفعال است؛ پیشنهاد فقط آماده و برای بررسی نمایش داده می‌شود.",
+            payload_debug={"reason_code": "live_submission_disabled", "request_sent": False},
         )
-        try:
-            if not self.credentials_present():
-                await self.login()
-            if not self.credentials_present():
-                raise RuntimeError("no credentials")
-            cookies = (await self.client()).cookies
-        except Exception:  # noqa: BLE001 - builtin flow will report the real problem
-            return await self._submit_bid_builtin(project, proposal, amount, delivery_days)
-        common = {
-            "page_url": page_url,
-            "base_url": self.base_url,
-            "cookies": cookies,
-            "user_agent": self.config.runtime.user_agent,
-            "bid_cfg": {**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
-            "auth_cfg": self.settings.get("auth") or {},
-        }
-        outcome = await get_manager(getattr(self.config, "data_dir", "data")).submit(
-            site=self.name,
-            owner_id=self._playbook_owner_id,
-            legacy=lambda: self._submit_bid_builtin(project, proposal, amount, delivery_days),
-            llm_factory=self._playbook_llm,
-            run_kwargs={
-                **common,
-                "amount": amount,
-                "days": delivery_days,
-                "description": proposal.text,
-                "valid_days": bid_cfg.get("valid_days"),
-                "source_name": self.name,
-                "project_id": str(project.external_id),
-            },
-            learn_kwargs=common,
-        )
-        if outcome.status is SubmissionStatus.SUBMITTED:
-            self.note_proposal_sent()
-            try:
-                if self._route_store().mark_verified(self.name, owner_id=self._playbook_owner_id):
-                    log.info("[ROUTE] source=%s verified by a confirmed proposal", self.name)
-            except Exception:  # noqa: BLE001
-                log.warning("[ROUTE] source=%s could not mark the route verified", self.name, exc_info=True)
-        return outcome
 
     async def _auth_state(self, client: Any, page: Any, page_path: str, project: Project) -> dict[str, Any]:
         """Signed-in evidence for the project page; one reload before giving up.
@@ -2238,491 +2127,11 @@ class HtmlMarketSource(Source):
         amount: int,
         delivery_days: int | None,
     ) -> SubmissionResult:
-        if not self.credentials_present():
-            await self.login()
-        if not self.credentials_present():
-            return self.fail(
-                f"اعتبارنامه {self.name} تنظیم نشده است؛ در تلگرام «/market» را بزن "
-                "و کوکی یا نام کاربری/رمز را وارد کن."
-            )
-
-        bid_cfg = self.settings.get("bid") or {}
-        plan = self.proposal_plan(
-            project, amount, delivery_days, getattr(proposal, "text", "") if proposal is not None else ""
-        )
-        detail_path = (self.settings.get("detail") or {}).get("path", "{external_id}")
-        page_path = detail_path.format(external_id=project.external_id, url=project.url)
-
-        client = await self.client()
-        try:
-            if bid_cfg.get("pre_submit_get"):
-                await client.get(bid_cfg["pre_submit_get"])
-            page = await client.get(page_path)
-        except httpx.HTTPError as exc:
-            return self.fail(f"خطای شبکه هنگام باز کردن صفحه پروژه: {exc}")
-
-        # Keep the target URL query-free in logs; the HTML size and final path
-        # are enough to diagnose an empty/changed form or a login/challenge page.
-        log.debug(
-            "[BID][PAGE-RESPONSE] source=%s id=%s status=%s final_url=%s html_chars=%s content_type=%r",
-            self.name,
-            project.external_id,
-            page.status_code,
-            str(page.url).split("?", 1)[0],
-            len(page.text or ""),
-            page.headers.get("content-type", ""),
-        )
-
-        if page.status_code in (301, 302, 401, 403) or "login" in str(page.url).lower():
-            return self.fail("نشست منقضی شده است؛ در تلگرام «/market» کوکی را به‌روز کن.", page.status_code)
-        if page.status_code >= 400:
-            return self.fail(f"صفحه پروژه قابل دریافت نبود (HTTP {page.status_code}).", page.status_code)
-
-        # Some sites gate POSTs on a trivial cookie their own JS sets
-        # ("document.cookie = ...") and bounce everyone else to /login with
-        # a «جاوا اسکریپت غیر فعال است» alert. Replaying those static
-        # assignments is faithful browser behaviour, no JS engine needed.
-        self._apply_js_cookies(client, page.text, str(page.url))
-
-        # An awarded/closed project takes no new proposal. Stop here with the
-        # site's own reason: a proposal for it would cost a full LLM call and a
-        # browser attempt and could never be sent.
-        availability = self.site_profile.proposal_state(
-            page.text, {**(self.settings.get("detail") or {}), **bid_cfg}
-        )
-        if availability.get("available") is False:
-            log.info(
-                "[BID][PROJECT-CLOSED] source=%s id=%s state=%s evidence=%r",
-                self.name,
-                project.external_id,
-                availability.get("state"),
-                availability.get("evidence"),
-            )
-            return SubmissionResult(
-                status=SubmissionStatus.SKIPPED,
-                message=availability.get("reason") or "این پروژه پیشنهاد تازه نمی‌پذیرد.",
-                payload_debug={
-                    "project_closed": True,
-                    "state": availability.get("state"),
-                },
-            )
-
-        # A page can show the proposal trigger and still be the guest view: the
-        # trigger exists logged out, the form never does. Ask the site for
-        # signed-in evidence before hunting for a form that cannot be there.
-        auth = await self._auth_state(client, page, page_path, project)
-        if auth.get("state") == "logged_out":
-            log.warning(
-                "[BID][AUTH-FAILED] source=%s id=%s reason=not_logged_in evidence=%r",
-                self.name,
-                project.external_id,
-                auth.get("evidence"),
-            )
-            return SubmissionResult(
-                status=SubmissionStatus.FAILED,
-                message=(
-                    "صفحه پروژه در حالت مهمان (بدون نشست) باز شد؛ فرم پیشنهاد فقط برای "
-                    "کاربر واردشده باز می‌شود. یک‌بار در «/market» نشست این سایت را تازه کن "
-                    "و با /test بررسی کن."
-                ),
-                payload_debug={
-                    "reason_code": "not_logged_in",
-                    "auth_state": "logged_out",
-                    "auth_evidence": auth.get("evidence"),
-                    "path_problem": False,
-                },
-            )
-
-        # Functional evidence beats textual banners: many pages render a
-        # "JavaScript را فعال کنید" notice server-side and hide it with JS.
-        # If the real bid form is right there, the page is usable — only a
-        # missing form + JS notice means the flow truly needs a browser.
-        form_page_url = str(page.url)
-        form, payload = parser.find_bid_form(page.text, bid_cfg, title_cleaner=self.site_profile.clean_title)
-        if form is None:
-            # The form often lives behind the «ارسال پیشنهاد» button (its own
-            # page or an AJAX modal). Follow that URL once before diagnosing.
-            followed = await self._follow_proposal_cta(client, page.text, form_page_url, bid_cfg, project)
-            if followed is not None:
-                form, payload, form_page_url = followed
-        if form is None:
-            # A login-gated CTA is more specific/actionable than a JS banner
-            # (a logged-out page can show both), so it wins the diagnosis.
-            login_link = parser.find_proposal_login_link(page.text, str(page.url))
-            if login_link:
-                log.warning(
-                    "[BID][LOGIN-GATED] source=%s id=%s proposal_action_path=%s",
-                    self.name,
-                    project.external_id,
-                    login_link,
-                )
-                return self.fail(
-                    "لینک «ارسال پیشنهاد» در صفحه به مسیر ورود هدایت می‌شود؛ "
-                    f"نشست فعلی «{self.name}» به‌عنوان واردشده تأیید نشد. "
-                    "فقط نشست همین سایت را از /market دوباره متصل کن و با /test بررسی کن."
-                )
-            snippet = parser.javascript_requirement_snippet(page.text)
-            if snippet:
-                message = _javascript_required_message(snippet)
-                log.warning(
-                    "[BID][PAGE-RESPONSE] source=%s id=%s outcome=javascript_required notice=%r",
-                    self.name,
-                    project.external_id,
-                    snippet,
-                )
-                return SubmissionResult(
-                    status=SubmissionStatus.FAILED,
-                    message=message,
-                    http_status=page.status_code,
-                    javascript_required=True,
-                )
-            # Next.js/React pages render the form only after the «ارسال پیشنهاد»
-            # control opens a modal, so a static <form> search can never work.
-            # Run the real click-and-fill flow in a browser instead.
-            # A site whose proposal rules live in a ``proposal:`` block opens the
-            # form only through the «ارسال پیشنهاد» click, even when an old saved
-            # settings copy lost the ``modal_submit`` flag. Other sites keep the
-            # old behaviour unless they opt in explicitly.
-            needs_modal = bid_cfg.get("modal_submit") is not False and (
-                bool(bid_cfg.get("modal_submit")) or bool(self.site_profile.modal_submit)
-            )
-            if needs_modal:
-                log.info(
-                    "[BID][MODAL-FLOW] source=%s id=%s reason=no_static_form trigger=%r",
-                    self.name,
-                    project.external_id,
-                    _trigger_label(self.site_profile, page.text),
-                )
-                return await submit_proposal_modal(
-                    source_name=self.name,
-                    page_url=form_page_url,
-                    base_url=self.base_url,
-                    cookies=client.cookies,
-                    project_id=str(project.external_id),
-                    amount=amount,
-                    days=delivery_days,
-                    description=proposal.text,
-                    user_agent=self.config.runtime.user_agent,
-                    bid_cfg={**bid_cfg, "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on())},
-                    auth_cfg=self.settings.get("auth") or {},
-                    dry_run=bool(bid_cfg.get("dry_run")),
-                    featured=bool(plan.featured) if plan is not None else False,
-                    milestones=bool(plan.milestones) if plan is not None else False,
-                    form_spec=self.site_profile.form_dict(),
-                    proposal_state=self.site_profile.proposal_state,
-                    session_state=self.site_profile.session_state,
-                    title_cleaner=self.site_profile.clean_title,
-                )
-            return self.fail(
-                "صفحهٔ پروژه دریافت شد، اما فرم HTML ارسال پیشنهاد شناسایی نشد؛ "
-                "جزئیات فرم و لینک‌های ارسال در لاگ [BID][FORM-NOT-FOUND] ثبت شده‌اند."
-            )
-
-        mapping = parser.map_bid_fields(form, bid_cfg)
-        if "description" not in mapping:
-            return self.fail("فیلد متن پیشنهاد در فرم شناسایی نشد.")
-
-        payload[mapping["description"]] = proposal.text
-        if "amount" in mapping:
-            payload[mapping["amount"]] = str(int(amount))
-        if delivery_days and "days" in mapping:
-            payload[mapping["days"]] = str(delivery_days)
-
-        # Some sites render a JS/AJAX bid form whose real endpoint is attached
-        # to the submit button (e.g. data-href), not to the <form>. Do not
-        # silently POST proposal data to the project URL in that situation:
-        # HTTP 200 from the project page is not evidence that a bid was saved.
-        raw_action = str(form.get("action") or form.get("data-action") or form.get("data-url") or "")
-        if not raw_action:
-            submitter = form.select_one(
-                "button[data-href], input[data-href], button[data-url], input[data-url], "
-                "button[data-action], input[data-action]"
-            )
-            if submitter is not None:
-                endpoint_attr = next(
-                    (name for name in ("data-href", "data-url", "data-action") if submitter.get(name)),
-                    "",
-                )
-                submitter_action = str(submitter.get(endpoint_attr) or "").strip() if endpoint_attr else ""
-                if submitter_action:
-                    endpoint = urljoin(form_page_url, submitter_action)
-                    endpoint_path = urlsplit(endpoint).path
-                    form_id = str(form.get("id") or "")
-                    form_name = str(form.get("name") or "")
-                    submitter_id = str(submitter.get("id") or "")
-                    field_names = sorted(str(name) for name in payload)
-                    if bool(bid_cfg.get("browser_submit")):
-                        log.info(
-                            "[BID][BROWSER-SUBMIT-START] source=%s id=%s endpoint_path=%s "
-                            "form_id=%r submitter_id=%r fields=%r",
-                            self.name,
-                            project.external_id,
-                            endpoint_path,
-                            form_id,
-                            submitter_id,
-                            field_names,
-                        )
-                        return await submit_js_managed_form(
-                            source_name=self.name,
-                            base_url=self.base_url,
-                            page_url=form_page_url,
-                            project_id=str(project.external_id),
-                            user_agent=self.config.runtime.user_agent,
-                            cookies=client.cookies,
-                            form_id=form_id,
-                            form_name=form_name,
-                            submitter_id=submitter_id,
-                            endpoint_attribute=endpoint_attr,
-                            endpoint_url=endpoint,
-                            field_mapping=mapping,
-                            proposal_text=proposal.text,
-                            amount=amount,
-                            delivery_days=delivery_days,
-                            bid_cfg={
-                                **bid_cfg,
-                                "browser_debug": bid_cfg.get("browser_debug", _diagnostics_on()),
-                            },
-                            auth_cfg=self.settings.get("auth") or {},
-                        )
-                    message = (
-                        "فرم ارسال پیشنهاد action معمولی ندارد و مسیر ارسال روی دکمه‌ی submit "
-                        "به‌صورت data-href/data-url/data-action تعریف شده است؛ این نشانه‌ی فرم "
-                        "وابسته به JavaScript/AJAX است. برای جلوگیری از ارسال اشتباه، BidPilot "
-                        "درخواست POST به URL صفحه پروژه نفرستاد. ثبت پیشنهاد انجام نشده است؛ "
-                        "این فرم باید با گردش کار مرورگریِ مجاز و مطابق قوانین سایت بررسی شود."
-                    )
-                    log.warning(
-                        "[BID][JS-AJAX-FORM-DETECTED] source=%s id=%s form_id=%r form_name=%r "
-                        "form_action_present=False form_method_attr=%r submitter_id=%r "
-                        "submitter_tag=%s endpoint_attribute=%s endpoint_path=%s fields=%r "
-                        "has_csrf_field=%s has_key_field=%s decision=abort_without_request",
-                        self.name,
-                        project.external_id,
-                        form_id,
-                        form_name,
-                        str(form.get("method") or ""),
-                        submitter_id,
-                        submitter.name,
-                        endpoint_attr,
-                        endpoint_path,
-                        field_names,
-                        any(name.casefold() in {"_token", "_csrf", "csrf_token"} for name in field_names),
-                        any(name.casefold() == "key" for name in field_names),
-                    )
-                    log.error(
-                        "[BID][SUBMIT-ABORT] source=%s id=%s reason=js_managed_form_no_native_action "
-                        "page_path=%s submitter_endpoint_path=%s no_request_sent=true",
-                        self.name,
-                        project.external_id,
-                        urlsplit(form_page_url).path,
-                        endpoint_path,
-                    )
-                    return SubmissionResult(
-                        status=SubmissionStatus.FAILED,
-                        message=message,
-                        http_status=page.status_code,
-                        payload_debug={
-                            "action_source": "submitter_data_attribute",
-                            "endpoint_path": endpoint_path,
-                            "form_id": form_id,
-                            "submitter_id": submitter_id,
-                            "fields": field_names,
-                            "request_sent": False,
-                        },
-                        javascript_required=True,
-                    )
-
-        # For native HTML forms, an explicit form action is preferred. Keep the
-        # legacy current-page fallback only when the page has no JS submitter
-        # endpoint; the diagnostic above catches the known AJAX shape safely.
-        action_source = "action" if form.get("action") else ("data-attr" if raw_action else "page-url")
-        action = urljoin(form_page_url, raw_action or form_page_url)
-        method = (form.get("method") or "post").upper()
-        log.info(
-            "[BID][SUBMIT-REQUEST] source=%s id=%s method=%s action_path=%s action_source=%s "
-            "fields=%r referer_path=%s",
-            self.name,
-            project.external_id,
-            method,
-            urlsplit(action).path,
-            action_source,
-            sorted(payload),
-            urlsplit(form_page_url).path,
-        )
-
-        submit_headers = {
-            "Referer": form_page_url,
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-        }
-        if payload.get("_token"):
-            submit_headers["X-CSRF-TOKEN"] = str(payload["_token"])
-        if isinstance(bid_cfg.get("headers"), dict):
-            submit_headers.update({str(k): str(v) for k, v in bid_cfg["headers"].items()})
-
-        try:
-            if method == "POST":
-                response = await client.post(action, data=payload, headers=submit_headers)
-            else:
-                response = await client.get(action, params=payload, headers=submit_headers)
-        except httpx.HTTPError as exc:
-            return self.fail(f"خطای شبکه هنگام ارسال پیشنهاد: {exc}")
-
-        final_path = urlsplit(str(response.url)).path
-        location = str(response.headers.get("location") or "")
-        location_path = urlsplit(urljoin(str(response.url), location)).path if location else ""
-        redirect_history = [
-            {"status": item.status_code, "path": urlsplit(str(item.url)).path}
-            for item in response.history[:6]
-        ]
-        login_path_re = re.compile(r"/(?:login|signin|sign-in|auth/login)(?:/|$)", re.I)
-        redirected_paths = [final_path, location_path, *(item["path"] for item in redirect_history)]
-        notices = parser.extract_response_notices(response.text) + parser.extract_json_notices(response.text)
-        # Diagnosis order matters (this exact response shape occurred in
-        # production): POST -> 302 -> /login page whose visible alert says
-        # «جاوا اسکریپت غیر فعال است». The old order called that "session
-        # expired", hard-stopped the scheduler and sent the user on a futile
-        # cookie-refresh loop while the cookie was perfectly valid. So:
-        #   1) an explicit success confirmation outranks everything;
-        #   2) an explicit visible JavaScript alert outranks a login redirect
-        #      (the site is telling us the *reason* for the bounce);
-        #   3) only then does a bare login redirect mean "session expired".
-        # Subscription / daily-limit is terminal and outranks JS/login diagnosis
-        if parser.requires_subscription(response.text):
-            sub_msg = parser.subscription_limit_snippet(response.text)
-            daily = parser.is_daily_limit_error(response.text)
-            if daily:
-                message = (
-                    f"⛔ سقف ارسال روزانه پر شده است ({sub_msg[:120]}). "
-                    "حساب رایگان پارس‌کدرز روزی ۱ پیشنهاد اجازه می‌دهد. "
-                    "برای ادامه، اشتراک تهیه کنید. جست‌وجو متوقف شد."
-                )
-            else:
-                message = (
-                    f"⛔ اشتراک حساب پارس‌کدرز به پایان رسیده ({sub_msg[:120]}). "
-                    "برای ارسال پیشنهاد بیشتر باید اشتراک را تمدید کنید. جست‌وجو متوقف شد."
-                )
-            log.warning(
-                "[BID][SUBMIT-RESPONSE] source=%s id=%s outcome=subscription_required daily=%s snippet=%r",
-                self.name,
-                project.external_id,
-                daily,
-                sub_msg,
-            )
-            return SubmissionResult(
-                status=SubmissionStatus.FAILED,
-                message=message,
-                http_status=response.status_code,
-                subscription_required=True,
-                payload_debug={
-                    "action": action,
-                    "fields": sorted(payload),
-                    "limit": "daily" if daily else "subscription",
-                },
-            )
-
-        _ok_preview, _ = parser.detect_success(response.status_code, response.text, bid_cfg)
-        js_notice = next((item for item in notices if parser.requires_javascript(item)), "")
-        if not _ok_preview and js_notice:
-            message = _javascript_required_message(js_notice)
-            log.warning(
-                "[BID][SUBMIT-RESPONSE] source=%s id=%s status=%s action_path=%s final_path=%s "
-                "location_path=%s redirects=%r response_chars=%s notices=%r "
-                "outcome=javascript_required message=%r",
-                self.name,
-                project.external_id,
-                response.status_code,
-                urlsplit(action).path,
-                final_path,
-                location_path,
-                redirect_history,
-                len(response.text or ""),
-                notices,
-                message,
-            )
-            return SubmissionResult(
-                status=SubmissionStatus.FAILED,
-                message=message,
-                http_status=response.status_code,
-                payload_debug={"action": action, "fields": sorted(payload)},
-                javascript_required=True,
-            )
-
-        if any(login_path_re.search(path) for path in redirected_paths if path):
-            message = (
-                "نشست منقضی شده است؛ ارسال متوقف شد. از /market ورود/کوکی را به‌روز کن و با /test بررسی کن."
-            )
-            log.warning(
-                "[BID][SUBMIT-RESPONSE] source=%s id=%s status=%s action_path=%s final_path=%s "
-                "location_path=%s redirects=%r response_chars=%s notices=%r outcome=auth_required",
-                self.name,
-                project.external_id,
-                response.status_code,
-                urlsplit(action).path,
-                final_path,
-                location_path,
-                redirect_history,
-                len(response.text or ""),
-                notices,
-            )
-            return self.fail(message, response.status_code)
-
-        # (Success was already ruled in/out above via _ok_preview; a
-        # whole-page JS banner with no alert notice is the last JS signal.)
-        if not _ok_preview and parser.requires_javascript(response.text):
-            notice = next((item for item in notices if parser.requires_javascript(item)), "")
-            message = _javascript_required_message(notice)
-            log.warning(
-                "[BID][SUBMIT-RESPONSE] source=%s id=%s status=%s method=%s action_path=%s "
-                "final_path=%s location_path=%s redirects=%r content_type=%r response_chars=%s "
-                "notices=%r outcome=javascript_required message=%r",
-                self.name,
-                project.external_id,
-                response.status_code,
-                method,
-                urlsplit(action).path,
-                final_path,
-                location_path,
-                redirect_history,
-                response.headers.get("content-type", ""),
-                len(response.text or ""),
-                notices,
-                message,
-            )
-            return SubmissionResult(
-                status=SubmissionStatus.FAILED,
-                message=message,
-                http_status=response.status_code,
-                payload_debug={"action": action, "fields": sorted(payload)},
-                javascript_required=True,
-            )
-
-        ok, message = parser.detect_success(response.status_code, response.text, bid_cfg)
-        log_method = log.info if ok else log.warning
-        log_method(
-            "[BID][SUBMIT-RESPONSE] source=%s id=%s status=%s method=%s action_path=%s "
-            "final_path=%s location_path=%s redirects=%r content_type=%r response_chars=%s "
-            "notices=%r outcome=%s message=%r",
-            self.name,
-            project.external_id,
-            response.status_code,
-            method,
-            urlsplit(action).path,
-            final_path,
-            location_path,
-            redirect_history,
-            response.headers.get("content-type", ""),
-            len(response.text or ""),
-            notices,
-            "confirmed_success" if ok else "not_confirmed",
-            message,
-        )
-        # An arbitrary redirect is not proof that the proposal was registered.
+        """Defensive internal guard: no legacy path may submit or click."""
         return SubmissionResult(
-            status=SubmissionStatus.SUBMITTED if ok else SubmissionStatus.FAILED,
-            message=message,
-            http_status=response.status_code,
-            payload_debug={"action": action, "fields": sorted(payload)},
+            status=SubmissionStatus.SKIPPED,
+            message="ارسال مستقیم غیرفعال است؛ هیچ فرم یا درخواستی اجرا نشد.",
+            payload_debug={"reason_code": "live_submission_disabled", "request_sent": False},
         )
 
     async def aclose(self) -> None:  # type: ignore[override]

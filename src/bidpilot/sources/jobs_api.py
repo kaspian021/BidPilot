@@ -7,8 +7,8 @@ text) and ``description`` (the raw text). It is never squeezed into
 
 A site adds a folder with ``config.yaml`` and ``jobboard.py``; this module does
 the HTTP, link cleanup, blocked-page state and the single gated apply call.
-Reading is enabled. Applying is off: ``job.live_apply`` is false by default and
-the site's ``_apply`` is never reached while it is false.
+Reading is enabled. Applying is hard-disabled in this build; no configuration
+can activate a live application or invoke a site's ``_apply`` method.
 """
 
 from __future__ import annotations
@@ -163,6 +163,9 @@ class JobBoard:
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = merge_settings(load_yaml(self.config_file), settings or {})
+        job_cfg = dict(self.settings.get("job") or {})
+        job_cfg["live_apply"] = False
+        self.settings["job"] = job_cfg
         if not self.settings.get("base_url") and self.default_base_url:
             self.settings["base_url"] = self.default_base_url
         self._client = client
@@ -339,13 +342,12 @@ class JobBoard:
 
     # ------------------------------------------------------------------ apply
     def live_apply(self) -> bool:
-        return bool((self.settings.get("job") or {}).get("live_apply"))
+        """Application submission is unavailable; overrides cannot enable it."""
+        return False
 
     async def apply(self, job: JobPosting) -> ApplyResult:
-        """The only apply entry point. Always off unless the site enables it."""
-        if not self.live_apply():
-            return ApplyResult(False, "live_apply_disabled")
-        return await self._apply(job)
+        """Always refuse application attempts without opening a form or sending."""
+        return ApplyResult(False, "live_apply_disabled")
 
     async def _apply(self, job: JobPosting) -> ApplyResult:  # pragma: no cover - gated off
         return ApplyResult(False, "not_implemented")

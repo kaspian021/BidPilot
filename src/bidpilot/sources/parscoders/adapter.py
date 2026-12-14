@@ -4,8 +4,8 @@ All site knowledge lives in this package: ``config.yaml``, ``profile.py``,
 ``session.py``, ``listing.py``, ``detail.py``, ``proposal_form.py`` and
 ``text_rules.py``. The shared core only calls the profile.
 
-The real proposal POST stays behind ``bid.live_submit`` (false by default):
-the send endpoint is known, but its exact request shape is not confirmed yet.
+Live proposal submission is hard-disabled in this build. No setting can
+activate an HTTP POST or browser submit action.
 """
 
 from __future__ import annotations
@@ -93,7 +93,8 @@ class ParscodersSource(HtmlMarketSource):
 
     # --------------------------------------------------------------- bidding
     def live_submit_enabled(self) -> bool:
-        return (self.settings.get("bid") or {}).get("live_submit") is True
+        """Live submissions are deliberately unavailable in this build."""
+        return False
 
     async def submit_bid(
         self,
@@ -102,7 +103,7 @@ class ParscodersSource(HtmlMarketSource):
         amount: int,
         delivery_days: int | None,
     ) -> SubmissionResult:
-        """Refuse by default; one explicit flag enables the single real call."""
+        """Refuse every live submission; no config flag may enable it."""
         if not self.live_submit_enabled():
             log.info(
                 "[BID][DISABLED] source=%s id=%s reason=submit_not_confirmed",

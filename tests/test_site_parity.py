@@ -61,10 +61,8 @@ def _make(site: str, **settings):
         "list": {"detail_mode": "off", "max_pages": 1},
         "bid": {},
     }
-    # The real POST is gated behind live_submit; this file covers the shared
-    # plan/filter flow, so only the site that is tested here unlocks it.
-    if site == "parscoders":
-        base["bid"] = {"live_submit": True}
+    # All production marketplace submission paths remain disabled.
+    base["bid"] = {"live_submit": False}
     for key, value in settings.items():
         base.setdefault(key, {}).update(value) if isinstance(value, dict) else base.update({key: value})
     return cls(settings=base, config=_config(), secrets=Secrets(_env_file=None))

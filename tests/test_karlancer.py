@@ -192,9 +192,10 @@ async def test_the_single_submit_call_is_never_invoked_without_the_explicit_flag
     assert result.payload_debug["reason_code"] == "submit_not_confirmed"
     assert calls == []
 
-    src.settings["bid"]["live_submit"] = True
-    await src.submit_bid(project, Proposal(text="متن", generated_by="test"), 1_000_000, 10)
-    assert calls == ["376r3r9nm894"]
+    src.settings["bid"]["live_submit"] = True  # stale runtime override is not trusted
+    again = await src.submit_bid(project, Proposal(text="متن", generated_by="test"), 1_000_000, 10)
+    assert again.status is SubmissionStatus.SKIPPED
+    assert calls == []
 
 
 # --------------------------------------------------------------- config / api

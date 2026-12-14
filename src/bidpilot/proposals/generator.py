@@ -40,7 +40,7 @@ _FIRM_SYSTEM = """فقط متن پیشنهاد فارسی را بنویس؛ بد
 - متن باید بین {min_chars} و {max_chars} نویسه باشد.
 - قیمت و زمان تحویل را دقیقاً همان‌طور که داده شده بنویس.
 - همه‌ی قواعد سخت سایت را رعایت کن.
-- نام برنامه‌نویس را دقیقاً همان‌طور که در پروفایل آمده بنویس."""
+- نام کاربر را دقیقاً همان‌طور که در پروفایل شخصی آمده بنویس."""
 _EMPTY_OUTPUT_MESSAGE = (
     "مدل زبانی بعد از بالا بردن سقف خروجی هم پاسخ خالی داد (finish_reason=length). "
     "پیشنهاد قالبی ساخته نشد؛ مدل یا کلید دیگری انتخاب کن یا مدل را عوض کن."
@@ -544,7 +544,7 @@ class ProposalGenerator:
 
         relevance_bits: list[str] = []
         if project.skills:
-            overlap = [s for s in project.skills if any(s.lower() in t.lower() for t in self.profile.stack)]
+            overlap = [s for s in project.skills if any(s.lower() in t.lower() for t in self.profile.skills_all)]
             if overlap:
                 relevance_bits.append(
                     f"با ابزارهای مورد نیاز این پروژه ({'، '.join(overlap[:3])}) کار کرده‌ام"

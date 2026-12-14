@@ -31,6 +31,7 @@ PROFILE_FIELDS = (
     "fields",
     "intro",
     "proof",
+    "default_amount",
 )
 _LIST_FIELDS = {"stack", "skills", "highlights", "fields"}
 _SHARED_KEYS = (
@@ -39,10 +40,15 @@ _SHARED_KEYS = (
     "role",
     "years_experience",
     "stack",
+    "skills",
+    "fields",
     "highlights",
+    "intro",
+    "proof",
     "portfolio_url",
     "signature",
     "tone",
+    "default_amount",
 )
 
 
@@ -62,8 +68,10 @@ def user_profile(store: SettingsStore, chat_id: str | int) -> Profile:
             values[field] = value
     profile = Profile(**values)
     try:
+        # Older builds stored this under pricing.default_amount; the profile
+        # field is canonical now, but keep the per-user legacy key readable.
         default_amount = get_user(store, chat_id, "pricing.default_amount")
-        if default_amount is not None:
+        if default_amount is not None and "default_amount" not in values:
             profile.default_amount = max(0, int(default_amount))
     except (TypeError, ValueError):
         pass
@@ -103,8 +111,19 @@ def owner_chat_id(store: SettingsStore) -> str:
     return chats[0] if chats else ""
 
 
-def migrate_owner_profile(store: SettingsStore) -> bool:
-    """Copy the old shared profile once into the owner's own user record."""
+def migrate_owner_profile(
+    store: SettingsStore,
+    *,
+    legacy_profile: dict[str, Any] | None = None,
+    legacy_pricing: dict[str, Any] | None = None,
+    legacy_skill_keywords: list[str] | None = None,
+) -> bool:
+    """Copy a legacy shared profile once into the Telegram owner's user record.
+
+    The former YAML profile and ``profile.*`` settings-store keys were global.
+    They are only migration inputs: no normal reader may use them as a profile
+    fallback for another user.
+    """
     owner = owner_chat_id(store)
     if not owner:
         return False
@@ -114,15 +133,41 @@ def migrate_owner_profile(store: SettingsStore) -> bool:
     shared: dict[str, Any] = {}
     for key in _SHARED_KEYS:
         value = store.get(f"profile.{key}")
+        if value in (None, "", []) and legacy_profile is not None:
+            value = legacy_profile.get(key)
         if value not in (None, "", []):
             shared[key] = value
-    if not shared:
-        return False
-    if shared.get("stack") and not get_user(store, owner, "profile.skills"):
+    if shared.get("default_amount") in (None, "", 0):
+        old_amount = store.get("pricing.default_amount")
+        if old_amount in (None, "", 0) and legacy_pricing is not None:
+            old_amount = legacy_pricing.get("default_amount")
+        if old_amount not in (None, "", 0):
+            shared["default_amount"] = old_amount
+    if not shared.get("skills") and shared.get("stack"):
         shared["skills"] = list(shared["stack"])
     for key, value in shared.items():
         if get_user(store, owner, f"profile.{key}") in (None, "", []):
             set_user(store, owner, f"profile.{key}", value)
+    # Keep the older per-user pricing slot in sync for installations that
+    # still read it directly.
+    if shared.get("default_amount"):
+        if get_user(store, owner, "pricing.default_amount") in (None, "", 0):
+            set_user(store, owner, "pricing.default_amount", shared["default_amount"])
+    # Skill keywords used to live at the shared top level too. Migrate them
+    # independently: an installation may have search keywords but no profile.
+    old_keywords = store.get("filters.skill_keywords")
+    if old_keywords in (None, "", []):
+        old_keywords = legacy_skill_keywords
+    if old_keywords and get_user(store, owner, "filters.skill_keywords") in (None, "", []):
+        set_user(store, owner, "filters.skill_keywords", list(old_keywords))
+    # Remove the retired machine-wide values after copying them. There must be
+    # no shared fallback left for later users or future profile reads.
+    for key in _SHARED_KEYS:
+        store.delete(f"profile.{key}")
+    store.delete("pricing.default_amount")
+    store.delete("filters.skill_keywords")
+    # Mark even an empty migration exactly once. Otherwise a later unrelated
+    # shared setting could be silently attributed to the owner on a future read.
     set_user(store, owner, "profile.migrated_from_shared", True)
     log.info("[PROFILE][MIGRATED] shared profile -> users.%s", owner)
     return True

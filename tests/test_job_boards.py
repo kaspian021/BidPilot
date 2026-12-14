@@ -236,14 +236,16 @@ def test_apply_is_never_called_while_live_apply_is_false():
     assert board.calls == 0
 
 
-def test_the_only_way_to_apply_is_the_explicit_flag():
+def test_a_stale_live_apply_override_cannot_submit_an_application():
     job = JobPosting(site="count", external_id="1", title="x")
     board = _CountingBoard({"base_url": "https://example.com", "job": {"live_apply": True}})
 
+    assert board.settings["job"]["live_apply"] is False
+    assert board.live_apply() is False
     result = asyncio.run(board.apply(job))
 
-    assert result.ok is True
-    assert board.calls == 1
+    assert result.ok is False and result.reason == "live_apply_disabled"
+    assert board.calls == 0
 
 
 def test_all_three_boards_keep_live_apply_off():

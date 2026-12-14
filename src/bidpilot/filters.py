@@ -6,7 +6,7 @@ Two questions matter more than any keyword list:
 * does the posting mention something this user can actually do?
 
 Both are on by default and the skill vocabulary comes from the user's own
-profile (``profile.stack`` + ``profile.role``), so «طراحی لوگو» or «تدوین ریلز»
+profile (``profile.skills_all`` + ``profile.role``), so «طراحی لوگو» or «تدوین ریلز»
 never reaches the proposal generator for a developer of another craft.
 """
 

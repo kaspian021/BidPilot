@@ -274,7 +274,7 @@ def test_bid_percent_range_is_validated(tmp_path):
 
 def test_terminal_wizard_imports_a_resume_pdf(tmp_path, monkeypatch):
     """The terminal wizard runs the same analysis queue as the bot."""
-    from pdf_fixtures import make_pdf
+    from tests.pdf_fixtures import make_pdf
 
     store = make_store(tmp_path)
     resume = tmp_path / "resume.pdf"

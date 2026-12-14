@@ -178,29 +178,15 @@ def is_llm_onboarding_done(store: SettingsStore, chat_id: str | int) -> bool:
 
 
 def is_profile_onboarding_done(store: SettingsStore, chat_id: str | int) -> bool:
-    """Step 2: profile source chosen and (if not skip) fields present — strictly per-user."""
-    skipped = get_user(store, chat_id, "onboarding.profile_skipped")
-    if skipped:
+    """Step 2: this user's skills are saved, or they explicitly chose to skip."""
+    if get_user(store, chat_id, "onboarding.profile_skipped"):
         return True
-    source = get_user(store, chat_id, "profile.source")
-    if not source:
-        full_name = get_user(store, chat_id, "profile.full_name")
-        if full_name:
-            return True
-        return False
-    s = str(source).strip().lower()
-    if s == "skip":
+    source = str(get_user(store, chat_id, "profile.source") or "").strip().lower()
+    if source == "skip":
         return True
-    imported = get_user(store, chat_id, "profile.imported_at")
-    if imported:
-        return True
-    full_name = get_user(store, chat_id, "profile.full_name")
-    if full_name:
-        return True
-    pending = get_user(store, chat_id, "profile.import_pending")
-    if pending:
-        return False
-    return False
+    from .profile_store import has_skills, user_profile
+
+    return has_skills(user_profile(store, chat_id))
 
 
 def is_marketplace_onboarding_done(store: SettingsStore, chat_id: str | int) -> bool:
@@ -302,111 +288,77 @@ def enforce_user_llm(config, secrets, store: SettingsStore, chat_id: str | int):
 def apply_per_user_config(
     store: SettingsStore, chat_id: str | int, cfg, secrets=None, *, sites: list[str] | None = None
 ):
-    """Inject per-user LLM, pricing, profile into cfg/secrets (mutates cfg, returns secrets).
+    """Inject only ``chat_id``'s profile, pricing, proposal and AI settings.
 
-    ``sites`` is the (already plan-limited) list of marketplaces to run; without it
-    the user's single ``marketplace.name`` is used like before. Callers that go on
-    to build sources must do so inside :func:`user_scope` — this function no longer
-    leaks the ambient chat to unrelated later work.
+    Personal preferences are applied independently of AI-provider setup: a
+    user without an API key must still get their own profile, price and tone.
+    Callers that create sources must do so inside :func:`user_scope`.
     """
-    from .config import Secrets, secrets_from_store
+    from .config import Secrets, SourceConfig, secrets_from_store
+    from .profile_store import user_profile
 
-    # Profile first: every user owns their own fields, with or without an LLM key.
-    for field in (
-        "stack",
-        "skills",
-        "fields",
-        "highlights",
-        "full_name",
-        "first_name",
-        "role",
-        "intro",
-        "proof",
-        "years_experience",
-        "portfolio_url",
-        "signature",
-        "tone",
-        "default_amount",
-    ):
-        value = get_user(store, chat_id, f"profile.{field}")
-        if value is not None:
-            try:
-                setattr(
-                    cfg.profile,
-                    field,
-                    list(value) if field in {"stack", "skills", "fields", "highlights"} else value,
-                )
-            except Exception:  # noqa: BLE001 - one bad stored value never blocks a run
-                pass
+    cfg.profile = user_profile(store, chat_id)
+    cfg.pricing["default_amount"] = int(cfg.profile.default_amount or 0)
+    cfg.filters.skill_keywords = list(get_user(store, chat_id, "filters.skill_keywords") or [])
 
-    # LLM
+    # User-specific pricing and proposal preferences must not depend on
+    # whether the user has configured an LLM provider.
+    strat = get_user(store, chat_id, "pricing.strategy")
+    if strat:
+        cfg.pricing["strategy"] = str(strat)
+    hide = get_user(store, chat_id, "pricing.hide_price_in_text")
+    if hide is not None:
+        cfg.pricing["hide_price_in_text"] = bool(hide)
+    bp = get_user(store, chat_id, "pricing.bid_percent")
+    if bp is not None:
+        try:
+            cfg.pricing["ratio"] = float(int(bp) / 100)
+        except (TypeError, ValueError):
+            pass
+
+    tone = get_user(store, chat_id, "proposal.tone")
+    if tone:
+        cfg.proposal.tone = str(tone)
+    style = get_user(store, chat_id, "proposal.style_instructions")
+    if style is not None:
+        cfg.proposal.style_instructions = str(style)
+    max_chars = get_user(store, chat_id, "proposal.max_chars")
+    if max_chars:
+        try:
+            cfg.proposal.max_chars = int(max_chars)
+        except (TypeError, ValueError):
+            pass
+
+    # Marketplace selection is also user-scoped.
+    mname = get_user(store, chat_id, "marketplace.name")
+    if sites or mname:
+        selected = sites or [str(mname)]
+        cfg.sources = [
+            SourceConfig(
+                type=str(name),
+                enabled=True,
+                settings=dict((cfg.source(str(name)).settings if cfg.source(str(name)) else {}) or {}),
+            )
+            for name in selected
+        ]
+        base_url = get_user(store, chat_id, "marketplace.base_url")
+        if base_url:
+            for src in cfg.sources:
+                if src.type == str(mname):
+                    src.settings = {**(src.settings or {}), "base_url": str(base_url)}
+
+    # AI provider + secrets are the only optional section.
     provider = build_user_llm_provider(store, chat_id)
     if provider is not None:
         cfg.llm.provider = provider.id
         cfg.llm.base_url = provider.base_url
         cfg.llm.model = provider.model
-        # pricing per-user
-        strat = get_user(store, chat_id, "pricing.strategy")
-        if strat:
-            cfg.pricing["strategy"] = str(strat)
-        hide = get_user(store, chat_id, "pricing.hide_price_in_text")
-        if hide is not None:
-            cfg.pricing["hide_price_in_text"] = bool(hide)
-        bp = get_user(store, chat_id, "pricing.bid_percent")
-        if bp is not None:
-            try:
-                cfg.pricing["ratio"] = float(int(bp) / 100)
-            except Exception:
-                pass
-        # delivery days override?
-        # marketplace per-user: override sources
-        mname = get_user(store, chat_id, "marketplace.name")
-        if sites:
-            from .config import SourceConfig
-
-            # one source per selected marketplace; keep the YAML settings of each
-            cfg.sources = [
-                SourceConfig(
-                    type=str(name),
-                    enabled=True,
-                    settings=dict((cfg.source(str(name)).settings if cfg.source(str(name)) else {}) or {}),
-                )
-                for name in sites
-            ]
-        elif mname:
-            from .config import SourceConfig
-
-            # replace sources with user's chosen site
-            cfg.sources = [SourceConfig(type=str(mname), enabled=True, settings={})]
-            # base_url per-user?
-            base_url = get_user(store, chat_id, "marketplace.base_url")
-            if base_url:
-                for src in cfg.sources:
-                    if src.type == str(mname):
-                        src.settings = {**(src.settings or {}), "base_url": str(base_url)}
-        # proposal tone/style per-user? If stored per-user, override
-        tone = get_user(store, chat_id, "proposal.tone")
-        if tone:
-            cfg.proposal.tone = str(tone)
-        style = get_user(store, chat_id, "proposal.style_instructions")
-        if style is not None:
-            cfg.proposal.style_instructions = str(style)
-        max_chars = get_user(store, chat_id, "proposal.max_chars")
-        if max_chars:
-            try:
-                cfg.proposal.max_chars = int(max_chars)
-            except Exception:
-                pass
-        # secrets
         if secrets is None:
-            secrets = Secrets()
+            secrets = secrets_from_store(Secrets(), store)
+        elif hasattr(secrets, "model_copy"):
             secrets = secrets_from_store(secrets, store)
-        else:
-            secrets = secrets_from_store(secrets, store) if hasattr(secrets, "model_copy") else secrets
-        # Override with per-user key
         secrets.llm_keys[provider.id] = provider.api_key or ""
         secrets.llm_api_key = provider.api_key
-        return cfg, secrets
     return cfg, secrets
 
 

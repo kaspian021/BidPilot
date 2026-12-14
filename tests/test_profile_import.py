@@ -12,7 +12,7 @@ import json
 import httpx
 import pytest
 import respx
-from pdf_fixtures import make_pdf
+from tests.pdf_fixtures import make_pdf
 
 from bidpilot import profile_import as pi
 from bidpilot.settings_store import SettingsStore

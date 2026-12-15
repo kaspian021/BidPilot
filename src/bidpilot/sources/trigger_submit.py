@@ -292,6 +292,7 @@ async def submit_proposal_modal(
     page_url: str,
     base_url: str,
     cookies: Any,
+    storage_state: dict[str, Any] | None = None,
     project_id: str,
     amount: int,
     days: int | None,
@@ -342,10 +343,13 @@ async def submit_proposal_modal(
                     options: dict[str, Any] = {"locale": "fa-IR"}
                     if user_agent.strip():
                         options["user_agent"] = user_agent.strip()
-                    context = await browser.new_context(**options)
-                    specs = bs._browser_cookies(cookies, base_url)
-                    if specs:
-                        await context.add_cookies(specs)
+                    context = await bs.new_site_context(browser, options, cookies, base_url, storage_state)
+                    log.info(
+                        "[BID][SESSION] source=%s id=%s context=%s",
+                        source_name,
+                        project_id,
+                        "saved_browser_state" if storage_state else "cookie_jar",
+                    )
                     await bs._block_page_noise(context)
                     page = await context.new_page()
                     page.set_default_timeout(12_000)

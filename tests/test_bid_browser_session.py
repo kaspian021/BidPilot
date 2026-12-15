@@ -29,9 +29,30 @@ class FakeBrowser:
 class FakeContext:
     def __init__(self):
         self.added = None
+        self.routes = []
 
     async def add_cookies(self, specs):
         self.added = specs
+
+    async def route(self, pattern, handler):
+        self.routes.append((pattern, handler))
+
+
+class FakeRequest:
+    def __init__(self, url, headers=None):
+        self.url = url
+        self.headers = headers or {}
+
+
+class FakeRoute:
+    def __init__(self, url, headers=None):
+        self.request = FakeRequest(url, headers)
+        self.continued = False
+        self.continued_headers = None
+
+    async def continue_(self, headers=None):
+        self.continued = True
+        self.continued_headers = headers
 
 
 async def test_saved_state_is_loaded_whole_instead_of_the_cookie_header():
@@ -47,6 +68,34 @@ async def test_without_a_saved_state_the_cookie_jar_is_copied():
     await new_site_context(browser, {"locale": "fa-IR"}, jar, "https://ponisha.ir", None)
     assert "storage_state" not in browser.options
     assert browser.context.added and browser.context.added[0]["name"] == "sid"
+
+
+
+async def test_bearer_token_is_added_only_to_the_configured_https_api_origin():
+    browser = FakeBrowser()
+    auth = {
+        "api_base_url": "https://api.ponisha.ir/api/v1",
+        "token": "secret-token",
+        "header": "Authorization",
+        "prefix": "Bearer",
+    }
+    await new_site_context(
+        browser, {"locale": "fa-IR"}, httpx.Cookies(), "https://ponisha.ir", STATE, auth
+    )
+
+    assert len(browser.context.routes) == 1
+    pattern, handler = browser.context.routes[0]
+    assert pattern == "https://api.ponisha.ir/**"
+
+    api_route = FakeRoute("https://api.ponisha.ir/api/v1/users/me", {"accept": "application/json"})
+    await handler(api_route)
+    assert api_route.continued
+    assert api_route.continued_headers["Authorization"] == "Bearer secret-token"
+
+    website_route = FakeRoute("https://ponisha.ir/project/123", {"accept": "text/html"})
+    await handler(website_route)
+    assert website_route.continued
+    assert "Authorization" not in (website_route.continued_headers or {})
 
 
 def _source(monkeypatch, tmp_path, cookie: str) -> PonishaSource:

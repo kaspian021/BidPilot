@@ -293,6 +293,7 @@ async def submit_proposal_modal(
     base_url: str,
     cookies: Any,
     storage_state: dict[str, Any] | None = None,
+    browser_auth: dict[str, Any] | None = None,
     project_id: str,
     amount: int,
     days: int | None,
@@ -343,7 +344,9 @@ async def submit_proposal_modal(
                     options: dict[str, Any] = {"locale": "fa-IR"}
                     if user_agent.strip():
                         options["user_agent"] = user_agent.strip()
-                    context = await bs.new_site_context(browser, options, cookies, base_url, storage_state)
+                    context = await bs.new_site_context(
+                        browser, options, cookies, base_url, storage_state, browser_auth
+                    )
                     log.info(
                         "[BID][SESSION] source=%s id=%s context=%s",
                         source_name,

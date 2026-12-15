@@ -28,6 +28,7 @@ from typing import Any, Protocol
 from urllib.parse import urljoin, urlsplit
 
 from . import login_log, sessions
+from .jwt_token import decode_jwt
 from .sources.site_api import SiteProfile
 
 log = logging.getLogger(__name__)
@@ -130,6 +131,40 @@ class PlaywrightLoginPage:
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._api_hosts: set[str] = set()
+        self._api_token: str = ""
+
+    def watch_api(self, hosts: list[str]) -> None:
+        """Remember the Bearer token the site's own JavaScript sends to its API.
+
+        Sites such as Ponisha keep the login in memory (the cookie is an encrypted
+        blob), so neither the DOM nor localStorage shows it. What always shows it
+        is the first successful API request after sign-in: its ``Authorization``
+        header. Only requests to the site's own hosts that the site ANSWERED
+        successfully are considered, so a guest (no header) or a dead token (401)
+        never counts. The token is kept in memory only and is never logged.
+        """
+        self._api_hosts = {str(h).strip().lower() for h in hosts if str(h or "").strip()}
+        if self._context is not None and self._api_hosts:
+            self._context.on("response", self._on_response)
+
+    def _on_response(self, response: Any) -> None:
+        try:
+            if int(response.status) >= 400:
+                return
+            request = response.request
+            host = (urlsplit(request.url).hostname or "").lower()
+            if host not in self._api_hosts:
+                return
+            header = str((request.headers or {}).get("authorization") or "").strip()
+            if header.lower().startswith("bearer ") and header[7:].strip():
+                self._api_token = header[7:].strip()
+        except Exception:  # noqa: BLE001 - observation must never break the page
+            return
+
+    def captured_token(self) -> str | None:
+        """The Bearer token seen on a successful API call (``None`` for a guest)."""
+        return self._api_token or None
 
     async def goto(self, url: str) -> None:
         safe = login_log.safe_url(url)
@@ -351,12 +386,25 @@ class LoginBroker:
             return None
         return None
 
-    def evaluate(self, html: str, state: dict[str, Any], token: str | None = None) -> tuple[bool, str, str]:
+    def evaluate(
+        self,
+        html: str,
+        state: dict[str, Any],
+        token: str | None = None,
+        api_token: str | None = None,
+    ) -> tuple[bool, str, str]:
         """The site's own evidence as ``(signed_in, state, evidence)``.
 
         ``evidence`` is a marker name or a short reason — never a cookie
         value and never a token.
         """
+        # Strongest proof, independent of the page's look: the site's own API
+        # accepted a request carrying a Bearer token. A guest sends none and a
+        # dead token is refused, so this never fires for a logged-out browser.
+        if api_token:
+            claims = decode_jwt(api_token)
+            if claims is None or not claims.is_expired():
+                return True, "logged_in", "api_bearer_token(request)"
         if self.auth_mode == "bearer_local_storage":
             if token:
                 return True, "logged_in", "local_storage_token(page.evaluate)"
@@ -393,9 +441,30 @@ class LoginBroker:
             return True, "logged_in", f"session_cookie_changed:{name}"
         return False, state_text, evidence
 
-    def signed_in(self, html: str, state: dict[str, Any], token: str | None = None) -> bool:
+    def signed_in(
+        self, html: str, state: dict[str, Any], token: str | None = None, api_token: str | None = None
+    ) -> bool:
         """True when this page itself shows the signed-in evidence."""
-        return self.evaluate(html, state, token)[0]
+        return self.evaluate(html, state, token, api_token)[0]
+
+    def api_hosts(self) -> list[str]:
+        """Hosts whose requests are watched for the Bearer token (site + its API)."""
+        hosts = [urlsplit(self.base_url).hostname or ""]
+        api = self.settings.get("api") if isinstance(self.settings, dict) else None
+        if isinstance(api, dict):
+            hosts.append(urlsplit(str(api.get("base_url") or "")).hostname or "")
+        return [h for h in hosts if h]
+
+    @staticmethod
+    def _api_token(page: Any) -> str | None:
+        reader = getattr(page, "captured_token", None)
+        if reader is None:
+            return None
+        try:
+            value = reader()
+        except Exception:  # noqa: BLE001
+            return None
+        return str(value or "").strip() or None
 
     def _window_closed(self, page: Any) -> bool:
         checker = getattr(page, "is_closed", None)
@@ -456,6 +525,12 @@ class LoginBroker:
             if login_page is None:
                 factory: PageFactory = self.page_factory or _playwright_page
                 login_page = await factory(self.login_target(), self.headed)
+            watcher = getattr(login_page, "watch_api", None)
+            if callable(watcher):
+                try:
+                    watcher(self.api_hosts())
+                except Exception:  # noqa: BLE001 - the DOM evidence still works
+                    log.debug("[LOGIN] api watcher not attached", exc_info=True)
             started = clock()
             poll_no = 0
             last_state: str | None = None
@@ -502,6 +577,7 @@ class LoginBroker:
                     html = await login_page.content()
                     state = await login_page.storage_state()
                     token = await self._live_token(login_page)
+                    api_token = self._api_token(login_page)
                 except Exception as exc:  # noqa: BLE001 - navigation/stale handle: retry
                     log.debug("[LOGIN] site=%s poll skipped", self.site, exc_info=True)
                     login_log.step(
@@ -512,7 +588,7 @@ class LoginBroker:
                     )
                     await self._sleep_a_bit(login_page, clock() - started)
                     continue
-                signed, state_text, evidence = self.evaluate(html, state, token)
+                signed, state_text, evidence = self.evaluate(html, state, token, api_token)
                 cookies = len(state.get("cookies") or []) if isinstance(state, dict) else 0
                 origins = len(state.get("origins") or []) if isinstance(state, dict) else 0
                 pages = self._page_count(login_page)
@@ -527,6 +603,7 @@ class LoginBroker:
                     "url_hit": _check_path_hit(url, self.settings),
                     "cookies": cookies,
                     "origins": origins,
+                    "api_token_seen": bool(api_token),
                 }
                 if self.auth_mode == "bearer_local_storage":
                     fields["token_present"] = bool(token) or bool(
@@ -579,6 +656,7 @@ class LoginBroker:
                         auth_mode=self.auth_mode,
                         cookie_header=sessions.cookie_header(state, self.base_url),
                         token=sessions.local_storage_value(state, self.profile.auth.local_storage_key)
+                        or api_token
                         or None,
                         storage_path=str(path),
                         waited_seconds=waited,

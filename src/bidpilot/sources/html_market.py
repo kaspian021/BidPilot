@@ -2390,12 +2390,22 @@ class HtmlMarketSource(Source):
             needs_modal = bid_cfg.get("modal_submit") is not False and (
                 bool(bid_cfg.get("modal_submit")) or bool(self.site_profile.modal_submit)
             )
-            if needs_modal:
+            trigger = _trigger_label(self.site_profile, page.text)
+            # The browser can only help when there is something to click (the
+            # visible «ارسال پیشنهاد» trigger) or the page itself proved the
+            # session. A profile that cannot read triggers never gates this.
+            # A bare page with neither — an expired-session response, for
+            # example — must get the diagnosis instead of a browser launch
+            # that cannot open any modal and would mask the real reason
+            # behind "browser unavailable".
+            reads_triggers = callable(getattr(self.site_profile, "proposal_trigger_label", None))
+            session_ok = auth.get("state") == "logged_in"
+            if needs_modal and (session_ok or trigger or not reads_triggers):
                 log.info(
                     "[BID][MODAL-FLOW] source=%s id=%s reason=no_static_form trigger=%r",
                     self.name,
                     project.external_id,
-                    _trigger_label(self.site_profile, page.text),
+                    trigger,
                 )
                 return await submit_proposal_modal(
                     source_name=self.name,

@@ -693,6 +693,28 @@ class HtmlMarketSource(Source):
         except Exception as exc:  # noqa: BLE001 - never mask the authentication result
             log.debug("%s: could not invalidate expired session mark (%s)", self.name, type(exc).__name__)
 
+    def browser_storage_state(self) -> dict[str, Any] | None:
+        """This user's full saved browser state, when it matches the stored credentials.
+
+        Written by the browser login. It is used only while its cookie header still
+        equals the credentials in the store, so a session pasted or refreshed some
+        other way is never shadowed by an older file.
+        """
+        try:
+            from .. import sessions
+
+            chat_id = getattr(self, "_credential_chat_id", None)
+            state = sessions.read_storage_state(self.name, chat_id or sessions.DEFAULT_USER_ID)
+            if not state:
+                return None
+            saved = str(getattr(self.credentials, "cookie", "") or "").strip()
+            if saved and sessions.cookie_header(state, self.base_url).strip() != saved:
+                return None
+            return state
+        except Exception:  # noqa: BLE001 - fall back to the cookie jar
+            log.debug("[BID] storage state unavailable", exc_info=True)
+            return None
+
     async def verify_session(self) -> tuple[bool, str]:
         """Check the stored account by opening a page only a logged-in user sees.
 
@@ -2412,6 +2434,7 @@ class HtmlMarketSource(Source):
                     page_url=form_page_url,
                     base_url=self.base_url,
                     cookies=client.cookies,
+                    storage_state=self.browser_storage_state(),
                     project_id=str(project.external_id),
                     amount=amount,
                     days=delivery_days,
@@ -2483,6 +2506,7 @@ class HtmlMarketSource(Source):
                             project_id=str(project.external_id),
                             user_agent=self.config.runtime.user_agent,
                             cookies=client.cookies,
+                            storage_state=self.browser_storage_state(),
                             form_id=form_id,
                             form_name=form_name,
                             submitter_id=submitter_id,

@@ -33,6 +33,29 @@ def _attr_selector(name: str, value: str) -> str:
     return f"[{name}={json.dumps(value)}]"
 
 
+async def new_site_context(
+    browser: Any,
+    options: dict[str, Any],
+    cookies: Any,
+    base_url: str,
+    storage_state: dict[str, Any] | None = None,
+) -> Any:
+    """A browser context that is signed in as this user.
+
+    The full saved browser state (cookies with their flags and the site's
+    ``localStorage``) is used when it is available: sites such as Ponisha rebuild
+    the login from it, while a bare cookie header makes them show the guest page.
+    Without a saved state the cookie jar is copied in, as before.
+    """
+    if isinstance(storage_state, dict) and (storage_state.get("cookies") or storage_state.get("origins")):
+        return await browser.new_context(storage_state=storage_state, **options)
+    context = await browser.new_context(**options)
+    specs = _browser_cookies(cookies, base_url)
+    if specs:
+        await context.add_cookies(specs)
+    return context
+
+
 def _browser_cookies(cookies: Any, base_url: str) -> list[dict[str, Any]]:
     """Copy only cookies belonging to this site's domain into Playwright."""
     parsed = urlsplit(base_url)
@@ -601,6 +624,7 @@ async def _submit_once(
     delivery_days: int | None,
     bid_cfg: dict[str, Any],
     auth_cfg: dict[str, Any],
+    storage_state: dict[str, Any] | None = None,
 ) -> SubmissionResult:
     """Open the project in Chromium and click the form's actual submit button."""
     page_parts = urlsplit(page_url)
@@ -699,10 +723,7 @@ async def _submit_once(
             context_options: dict[str, Any] = {"locale": "fa-IR"}
             if user_agent.strip():
                 context_options["user_agent"] = user_agent.strip()
-            context = await browser.new_context(**context_options)
-            cookie_specs = _browser_cookies(cookies, base_url)
-            if cookie_specs:
-                await context.add_cookies(cookie_specs)
+            context = await new_site_context(browser, context_options, cookies, base_url, storage_state)
             if bid_cfg.get("browser_block_noise", True):
                 await _block_page_noise(context)
             page = await context.new_page()

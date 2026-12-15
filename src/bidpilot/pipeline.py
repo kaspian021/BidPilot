@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 from . import obs
 from .config import AppConfig
-from .error_analyzer import analyze_error, analyze_with_llm
+from .error_analyzer import ACCOUNT_STOP_CATEGORIES, AUTH_CATEGORIES, analyze_error, analyze_with_llm
 from .filters import ProjectFilter
 from .models import (
     BidPlan,
@@ -768,6 +768,32 @@ class BidPipeline:
             proposal_chars=len(str(getattr(proposal, "text", proposal) or "")),
             message=str(result.message or "")[:300],
         )
+        outcome = self._classify_failure(result)
+        if outcome is not None:
+            category, analysis, code = outcome
+            result.payload_debug["outcome"] = category
+            if category in AUTH_CATEGORIES and code in ("not_logged_in", "login_required"):
+                # The submit page itself showed the guest/login view: that is first-hand evidence
+                # of a dead browser session, so do not spend more proposals on this batch.
+                report.authentication_failed = True
+                report.errors.append(analysis["title"])
+                log.error(
+                    "[PIPELINE][AUTH-REQUIRED] source=%s id=%s reason_code=%s stopping the batch",
+                    project.source,
+                    project.external_id,
+                    code,
+                )
+            elif category in ACCOUNT_STOP_CATEGORIES:
+                report.subscription_required = True
+                report.daily_limit = category == "daily_limit"
+                report.subscription_message = f"{analysis['title']} {analysis['action']}"
+                report.errors.append(analysis["title"])
+                log.error(
+                    "[PIPELINE][STOP-ACCOUNT] source=%s id=%s category=%s",
+                    project.source,
+                    project.external_id,
+                    category,
+                )
         if self.live and any(
             marker in str(result.message or "").casefold()
             for marker in (
@@ -923,6 +949,16 @@ class BidPipeline:
             _AI_ANALYSIS_CACHE[signature] = analysis
         if analysis:
             result.payload_debug["analysis"] = analysis
+
+    @staticmethod
+    def _classify_failure(result: SubmissionResult) -> tuple[str, dict[str, str], str] | None:
+        """``(category, analysis, reason_code)`` for a FAILED result, ``None`` otherwise."""
+        if result.status != SubmissionStatus.FAILED:
+            return None
+        debug = result.payload_debug if isinstance(result.payload_debug, dict) else {}
+        code = str(debug.get("reason_code") or "")
+        analysis = analyze_error(result.message or "", status_code=result.http_status, reason_code=code)
+        return analysis["category"], analysis, code
 
     @staticmethod
     def _systemic_streak(plan: BidPlan | None, category: str, streak: int) -> tuple[str, int]:

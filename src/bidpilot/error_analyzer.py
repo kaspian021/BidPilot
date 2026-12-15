@@ -74,6 +74,78 @@ _KNOWN: list[tuple[re.Pattern[str], str, str, str]] = [
         "این معمولاً موقتی است؛ سیستم پس از مکث خودکار دوباره تلاش می‌کند.",
     ),
     (
+        re.compile(r"حالت مهمان|به‌?عنوان مهمان|guest view|not_logged_in", re.IGNORECASE),
+        "auth_expired",
+        "سایت تو را مهمان دید؛ نشست ورود این مرورگر معتبر نیست.",
+        "در /market دوباره وارد همین سایت شو (پنجره را نبند تا ذخیره شود) و با /test بررسی کن.",
+    ),
+    (
+        re.compile(
+            r"(?:پیشنهاد(?:\s*موردنظرش)?\s*را\s*انتخاب\s*کرده|پروژه.*(?:بسته|بایگانی|لغو|واگذار)|"
+            r"مهلت.*(?:پایان|تمام)|دیگر\s*پیشنهاد\s*نمی.?پذیرد|project[_ ]closed)",
+            re.IGNORECASE,
+        ),
+        "project_closed",
+        "این پروژه دیگر پیشنهاد نمی‌پذیرد (بسته، واگذارشده یا مهلتش تمام شده).",
+        "نیازی به اقدام نیست؛ ربات سراغ پروژهٔ بعدی می‌رود.",
+    ),
+    (
+        re.compile(r"کپچا|captcha|ربات\s*نیستید|تأیید\s*امنیتی|verify you are human", re.IGNORECASE),
+        "captcha",
+        "سایت برای ارسال پیشنهاد تأیید انسانی (کپچا) خواست.",
+        "ربات کپچا را دور نمی‌زند. یک‌بار پیشنهاد را دستی در سایت بفرست؛ ربات این منبع را موقتاً نگه می‌دارد.",
+    ),
+    (
+        re.compile(
+            r"HTTP\s*429|Too Many Requests|تعداد\s*درخواست.*زیاد|درخواست.*بیش\s*از\s*حد", re.IGNORECASE
+        ),
+        "rate_limited",
+        "سایت به‌خاطر تعداد زیاد درخواست موقتاً جلوی ربات را گرفت.",
+        "ربات خودش مکث می‌کند و دوباره تلاش می‌کند؛ سرعت را کم‌تر کن اگر تکرار شد.",
+    ),
+    (
+        re.compile(
+            r"(?:حساب|پروفایل).*(?:مسدود|تعلیق|بسته\s*شده|محدود\s*شده)|مسدود\s*شد|account.*(?:suspended|blocked|banned)",
+            re.IGNORECASE,
+        ),
+        "account_blocked",
+        "سایت حساب تو را محدود یا مسدود اعلام کرد.",
+        "وارد خود سایت شو و پیام یا دلیل محدودیت را ببین؛ تا رفع آن ارسال خودکار نتیجه نمی‌دهد.",
+    ),
+    (
+        re.compile(
+            r"(?:تکمیل|کامل).*(?:پروفایل|مشخصات|هویت)|(?:پروفایل|مشخصات).*(?:ناقص|تکمیل)|تأیید\s*(?:هویت|شماره|ایمیل)|"
+            r"profile.*incomplete",
+            re.IGNORECASE,
+        ),
+        "profile_incomplete",
+        "سایت تکمیل پروفایل یا تأیید هویت/شماره را لازم دانست.",
+        "پروفایل را در خود سایت کامل کن؛ بعد از آن ربات دوباره می‌تواند پیشنهاد بفرستد.",
+    ),
+    (
+        re.compile(
+            r"اطلاعات\s*تماس|شماره\s*تماس|لینک.*(?:مجاز\s*نیست|ممنوع)|متن.*(?:مجاز\s*نیست|رد\s*شد)",
+            re.IGNORECASE,
+        ),
+        "text_rejected",
+        "سایت متن پیشنهاد را نپذیرفت (مثلاً لینک یا اطلاعات تماس داشت).",
+        "ربات متن را برای همین سایت پاک‌سازی می‌کند؛ اگر تکرار شد، متن /style را کوتاه‌تر و بدون لینک کن.",
+    ),
+    (
+        re.compile(r"مبلغ.*(?:خارج|بازه|کمتر|بیشتر|نامعتبر)|amount.*(?:range|invalid)", re.IGNORECASE),
+        "amount_rejected",
+        "سایت مبلغ پیشنهادی را نپذیرفت (خارج از بازهٔ مجاز).",
+        "درصد قیمت را در /style بررسی کن؛ ربات مبلغ را داخل بازهٔ بودجه نگه می‌دارد.",
+    ),
+    (
+        re.compile(
+            r"proposal_trigger_not_found|proposal_form_fields_missing|چیدمان.*(?:عوض|تغییر)", re.IGNORECASE
+        ),
+        "form_changed",
+        "ظاهر فرم پیشنهاد در سایت عوض شده یا پیدا نشد؛ هیچ پیشنهادی ثبت نشد.",
+        "اگر برای همهٔ پروژه‌ها تکرار شد، نمونهٔ جدید صفحه را بفرست تا مسیر سایت به‌روز شود.",
+    ),
+    (
         re.compile(r"احراز هویت|نشست.*منقضی|وارد.*حساب", re.IGNORECASE),
         "auth_expired",
         "نشست ورود شما منقضی شده است.",
@@ -94,8 +166,31 @@ _KNOWN: list[tuple[re.Pattern[str], str, str, str]] = [
 ]
 
 
+#: structured ``reason_code`` values the site adapters set -> analyzer text that matches a rule
+_CODE_TEXT = {
+    "not_logged_in": "not_logged_in",
+    "login_required": "نشست منقضی شده",
+    "listing_login_redirect": "نشست منقضی شده",
+    "captcha_detected": "captcha",
+    "proposal_trigger_not_found": "proposal_trigger_not_found",
+    "proposal_form_fields_missing": "proposal_form_fields_missing",
+    "project_closed": "project_closed",
+}
+
+#: the session is gone: stop this site's batch and ask the user to log in again
+AUTH_CATEGORIES = frozenset({"auth_expired"})
+#: the ACCOUNT cannot bid any more today/now: stop this site's batch, one message
+ACCOUNT_STOP_CATEGORIES = frozenset(
+    {"subscription_expired", "insufficient_credit", "daily_limit", "account_blocked", "profile_incomplete"}
+)
+
+
 def analyze_error(
-    raw_message: str, *, html_snippet: str = "", status_code: int | None = None
+    raw_message: str,
+    *,
+    html_snippet: str = "",
+    status_code: int | None = None,
+    reason_code: str | None = None,
 ) -> dict[str, str]:
     """Classify a raw error and return a user-friendly Persian explanation.
 
@@ -105,6 +200,9 @@ def analyze_error(
     when to invoke the model for unknown errors.
     """
     text = f"{raw_message} {html_snippet}".strip()
+    code_text = _CODE_TEXT.get(str(reason_code or "").strip())
+    if code_text:
+        text += f" {code_text}"
     if status_code:
         text += f" HTTP {status_code}"
 

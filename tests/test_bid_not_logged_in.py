@@ -88,6 +88,21 @@ def test_a_real_login_link_is_still_detected_with_a_string_login_path():
     assert state["evidence"].startswith("login_link")
 
 
+def test_a_logout_link_outside_the_header_is_login_evidence():
+    # Account dropdowns may be rendered into <body>, outside <header>/<nav>
+    # — the header-scoped control scan alone missed them (the live ponisha
+    # homepage stayed `unknown` forever). Logout hrefs are matched by path.
+    page = (
+        '<html><body><header><a href="/">خانه</a></header>'
+        '<div class="dropdown"><a href="/users/logout">خروج</a></div></body></html>'
+    )
+
+    state = session_state(page, SETTINGS["auth"])
+
+    assert state["state"] == "logged_in"
+    assert state["evidence"].startswith("logout_link:")
+
+
 # ------------------------------------------------------- the built-in flow
 class _Response:
     def __init__(self, text: str) -> None:

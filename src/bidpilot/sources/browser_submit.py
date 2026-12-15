@@ -55,7 +55,7 @@ async def _install_browser_api_auth(context: Any, browser_auth: dict[str, Any] |
         or parsed.password
         or not token
         or not header_name
-        or any(char in header_name for char in "\\r\\n:")
+        or any(char in header_name for char in "\r\n:")
     ):
         return
 

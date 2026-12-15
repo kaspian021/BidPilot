@@ -5378,21 +5378,9 @@ class BotService:
             log.warning("[LOGIN] site=%s failed kind=%s", site, type(exc).__name__)
             await self.send(chat_id, "❌ ورود مرورگری شروع نشد. دوباره تلاش کن.")
             return
-        if not outcome.ok:
-            # Debug aid FIRST: the last lines of the (secret-free) login log,
-            # so a failed attempt is diagnosable without touching the machine.
-            # The Persian outcome message stays the final message the user reads.
-            try:
-                from .login_log import tail as login_tail
-
-                lines = login_tail(6)
-                if lines:
-                    await self.send(
-                        chat_id,
-                        "📋 آخرین وضعیت از لاگ:\n<code>" + escape("\n".join(lines)) + "</code>",
-                    )
-            except Exception:  # noqa: BLE001 - the hint must never break the flow
-                pass
+        # Note: the diagnostic log tail is intentionally NOT sent to the chat —
+        # users see only the Persian outcome line; the tail lives in the CLI
+        # console and data/logs/login.log for the operator.
         await self.send(chat_id, escape(outcome.message))
         if outcome.ok:
             await self._post_setup(chat_id, site=site)

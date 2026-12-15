@@ -139,6 +139,14 @@ def session_state(html: str, settings: dict[str, Any] | None = None) -> dict[str
         href = _logout_href(controls, logout_paths)
         if href:
             account = f"logout_link:{href}"
+    if not account:
+        # An account dropdown may be rendered into <body>, outside
+        # <header>/<nav> — scan the whole document for logout hrefs. They are
+        # matched by PATH, never by text, so «خروجی» in a description cannot
+        # fire here; a guest page never links /users/logout anyway.
+        href = _logout_href(soup.find_all("a", href=True), logout_paths)
+        if href:
+            account = f"logout_link:{href}"
 
     guest_pair = all(_has_exact_label(controls, label) is not None for label in GUEST_LOGIN_LABELS)
 

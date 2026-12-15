@@ -90,6 +90,10 @@ def _absolute(base_url: str, path: str) -> str:
     return urljoin(str(base_url).rstrip("/") + "/", text.lstrip("/"))
 
 
+#: Baseline not captured yet for the session-cookie comparison.
+_COOKIE_UNSET = object()
+
+
 def _check_path_hit(url: str, settings: Any) -> bool:
     """True when ``url`` sits under the site's configured ``check_path``.
 
@@ -126,8 +130,6 @@ class PlaywrightLoginPage:
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
-        #: Real seconds waited in open_and_wait (success, timeout, or close).
-        self.waited_seconds: float = 0.0
 
     async def goto(self, url: str) -> None:
         safe = login_log.safe_url(url)
@@ -308,6 +310,12 @@ class LoginBroker:
     page_factory: PageFactory | None = None
     #: set by ``open_and_wait``: signed_in | timeout | window_closed
     reason: str = WAIT_TIMEOUT
+    #: Real seconds waited in open_and_wait (success, timeout, or close).
+    waited_seconds: float = 0.0
+    #: Session-cookie baseline captured on the first poll (cookie mode).
+    _cookie_baseline: Any = field(default=_COOKIE_UNSET, repr=False)
+    #: Last poll's cookie-change observation (cookie mode; None = n/a).
+    cookie_changed: bool | None = None
 
     @property
     def site(self) -> str:
@@ -319,6 +327,29 @@ class LoginBroker:
 
     def login_target(self) -> str:
         return _absolute(self.base_url, self.login_url)
+
+    def _session_cookie_value(self, state: Any) -> str | None:
+        """The configured session cookie's value — compared in memory only.
+
+        The value never leaves this method: only equality against the
+        first-poll baseline is used, so no secret can reach a log or a message.
+        """
+        try:
+            auth = self.settings.get("auth") if isinstance(self.settings, dict) else None
+            name = str((auth or {}).get("cookie_name") or "").strip()
+            if not name or not isinstance(state, dict):
+                return None
+            host = urlsplit(self.base_url).hostname or ""
+            for cookie in state.get("cookies") or []:
+                if str(cookie.get("name") or "") != name:
+                    continue
+                domain = str(cookie.get("domain") or "")
+                if host and host not in domain:
+                    continue
+                return str(cookie.get("value") or "")
+        except Exception:  # noqa: BLE001 - evidence must never crash the poll
+            return None
+        return None
 
     def evaluate(self, html: str, state: dict[str, Any], token: str | None = None) -> tuple[bool, str, str]:
         """The site's own evidence as ``(signed_in, state, evidence)``.
@@ -333,6 +364,16 @@ class LoginBroker:
             if key and sessions.local_storage_value(state, key):
                 return True, "logged_in", "local_storage_token(storage_state)"
             return False, "logged_out", "local_storage_token_missing"
+        # Cookie mode: compare the session cookie against the first poll.
+        # Bookkeeping runs BEFORE the DOM verdict so the baseline is the
+        # pre-login state even when the login page itself reads logged_out.
+        if self.auth_mode == "cookie":
+            current = self._session_cookie_value(state)
+            if self._cookie_baseline is _COOKIE_UNSET:
+                self._cookie_baseline = current
+                self.cookie_changed = False
+            else:
+                self.cookie_changed = current is not None and current != self._cookie_baseline
         try:
             verdict = self.profile.session_state(html, self.settings)
         except Exception as exc:  # noqa: BLE001 - treat a broken parser as "not yet"
@@ -340,7 +381,17 @@ class LoginBroker:
             return False, "unknown", f"session_state_error({type(exc).__name__})"
         state_text = str(verdict.get("state") or "unknown") or "unknown"
         evidence = str(verdict.get("evidence") or "")[:120]
-        return state_text == "logged_in", state_text, evidence
+        if state_text == "logged_in":
+            return True, state_text, evidence
+        # A landing page with no account marker (ponisha's homepage shows
+        # neither «خروج» nor the guest pair) is proven by the session cookie
+        # having changed since the first poll — never when the DOM explicitly
+        # says logged_out (login form / guest header still on screen).
+        if self.cookie_changed and state_text != "logged_out":
+            auth = self.settings.get("auth") if isinstance(self.settings, dict) else None
+            name = str((auth or {}).get("cookie_name") or "session")
+            return True, "logged_in", f"session_cookie_changed:{name}"
+        return False, state_text, evidence
 
     def signed_in(self, html: str, state: dict[str, Any], token: str | None = None) -> bool:
         """True when this page itself shows the signed-in evidence."""
@@ -481,6 +532,10 @@ class LoginBroker:
                     fields["token_present"] = bool(token) or bool(
                         sessions.local_storage_value(state, self.profile.auth.local_storage_key)
                     )
+                if self.auth_mode == "cookie":
+                    # Observation only (bool/None) — the cookie value itself
+                    # is never part of any log line.
+                    fields["session_cookie_changed"] = self.cookie_changed
                 login_log.step("poll", **fields)
                 # Log every evidence *change* — even when the state itself
                 # stays logged_out — so the diagnosis trail shows what the

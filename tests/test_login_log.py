@@ -263,3 +263,57 @@ def test_evidence_changes_are_logged_even_when_the_state_stays(tmp_path, monkeyp
     assert caplog.text.count("LOGIN_BROKER_EVIDENCE") == 2
     assert "control:ورود" in caplog.text
     assert "control:ورود / ثبت‌نام" in caplog.text
+
+
+def test_a_changed_session_cookie_signs_in_when_the_dom_has_no_marker(tmp_path, monkeypatch):
+    # The live ponisha homepage after login: no «خروج», no guest pair —
+    # state stays unknown — but the session cookie itself changed.
+    log_file = tmp_path / "login.log"
+    monkeypatch.setenv("BIDPILOT_LOGIN_LOG", str(log_file))
+    plain = "<html><body><main>سلام</main></body></html>"
+    page = FakeLoginPage(
+        [
+            (plain, _cookie_state("guest-session")),
+            (plain, _cookie_state("logged-in-session")),
+        ]
+    )
+    broker = _broker(tmp_path / "sessions", timeout=10.0)
+
+    result = asyncio.run(broker.open_and_wait(page=page))
+
+    assert result is not None
+    text = log_file.read_text(encoding="utf-8")
+    assert "session_cookie_changed:PHPSESSID" in text
+    assert "state=logged_in" in text
+    # The values themselves never reach the log — only the change flag.
+    assert "guest-session" not in text
+    assert "logged-in-session" not in text
+
+
+def test_a_session_cookie_change_never_overrides_explicit_logged_out(tmp_path, monkeypatch):
+    # While the login form or the guest header is on screen, a cookie
+    # rotation must not be mistaken for a completed login.
+    log_file = tmp_path / "login.log"
+    monkeypatch.setenv("BIDPILOT_LOGIN_LOG", str(log_file))
+    login_html = '<html><body><input type="password"></body></html>'
+    guest_html = (
+        '<html><body><header><a href="/users/login">ورود</a>'
+        '<a href="/users/register">ثبت‌نام</a></header></body></html>'
+    )
+    page = FakeLoginPage(
+        [
+            (login_html, _cookie_state("before-session")),
+            (guest_html, _cookie_state("rotated-session")),
+        ]
+    )
+    broker = _broker(tmp_path / "sessions", timeout=0.3)
+
+    assert asyncio.run(broker.open_and_wait(page=page)) is None
+
+    text = log_file.read_text(encoding="utf-8")
+    assert "reason=timeout" in text
+    # The conflict is visible in the log for diagnosis…
+    assert "session_cookie_changed=true" in text
+    # …but the values are not.
+    assert "before-session" not in text
+    assert "rotated-session" not in text

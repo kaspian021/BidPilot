@@ -715,6 +715,20 @@ class HtmlMarketSource(Source):
             log.debug("[BID] storage state unavailable", exc_info=True)
             return None
 
+    def browser_api_auth(self) -> dict[str, str] | None:
+        """Return this user's valid Bearer token scoped to the site's API origin."""
+        token = self.bearer_token()
+        api_base_url = str(self.api_settings().get("base_url") or "").strip()
+        if not token or not api_base_url:
+            return None
+        spec = self.site_profile.auth
+        return {
+            "api_base_url": api_base_url,
+            "token": token,
+            "header": str(spec.token_header or "Authorization"),
+            "prefix": str(spec.token_prefix or "").strip(),
+        }
+
     async def verify_session(self) -> tuple[bool, str]:
         """Check the stored account by opening a page only a logged-in user sees.
 
@@ -2435,6 +2449,7 @@ class HtmlMarketSource(Source):
                     base_url=self.base_url,
                     cookies=client.cookies,
                     storage_state=self.browser_storage_state(),
+                    browser_auth=self.browser_api_auth(),
                     project_id=str(project.external_id),
                     amount=amount,
                     days=delivery_days,
@@ -2507,6 +2522,7 @@ class HtmlMarketSource(Source):
                             user_agent=self.config.runtime.user_agent,
                             cookies=client.cookies,
                             storage_state=self.browser_storage_state(),
+                            browser_auth=self.browser_api_auth(),
                             form_id=form_id,
                             form_name=form_name,
                             submitter_id=submitter_id,

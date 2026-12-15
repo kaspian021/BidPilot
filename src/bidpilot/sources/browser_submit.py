@@ -33,26 +33,73 @@ def _attr_selector(name: str, value: str) -> str:
     return f"[{name}={json.dumps(value)}]"
 
 
+async def _install_browser_api_auth(context: Any, browser_auth: dict[str, Any] | None) -> None:
+    """Attach a saved Bearer token only to the configured HTTPS API origin.
+
+    Some marketplaces expose a valid API token after login, but their encrypted
+    browser cookie does not rebuild that token in a fresh Playwright context.
+    Never add the token as a global browser header: it must not reach the HTML
+    site or any third-party host.
+    """
+    if not isinstance(browser_auth, dict):
+        return
+    api_base_url = str(browser_auth.get("api_base_url") or "").strip()
+    token = str(browser_auth.get("token") or "").strip()
+    header_name = str(browser_auth.get("header") or "Authorization").strip()
+    prefix = str(browser_auth.get("prefix") or "").strip()
+    parsed = urlsplit(api_base_url)
+    if (
+        parsed.scheme.casefold() != "https"
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or not token
+        or not header_name
+        or any(char in header_name for char in "\r\n:")
+    ):
+        return
+
+    origin = (parsed.scheme.casefold(), parsed.netloc.casefold())
+    header_value = f"{prefix} {token}".strip() if prefix else token
+
+    async def add_auth_to_api_request(route: Any) -> None:
+        request_url = str(getattr(route.request, "url", "") or "")
+        if _origin(request_url) != origin:
+            await route.continue_()
+            return
+        headers = dict(route.request.headers or {})
+        for key in tuple(headers):
+            if str(key).casefold() == header_name.casefold():
+                headers.pop(key, None)
+        headers[header_name] = header_value
+        await route.continue_(headers=headers)
+
+    await context.route(f"{origin[0]}://{origin[1]}/**", add_auth_to_api_request)
+
+
 async def new_site_context(
     browser: Any,
     options: dict[str, Any],
     cookies: Any,
     base_url: str,
     storage_state: dict[str, Any] | None = None,
+    browser_auth: dict[str, Any] | None = None,
 ) -> Any:
     """A browser context that is signed in as this user.
 
-    The full saved browser state (cookies with their flags and the site's
-    ``localStorage``) is used when it is available: sites such as Ponisha rebuild
-    the login from it, while a bare cookie header makes them show the guest page.
+    Prefer the complete saved browser state. If a site also exposes a Bearer
+    token to its own API, add it only to requests for that exact HTTPS API
+    origin; a token must never become a global header or reach third parties.
     Without a saved state the cookie jar is copied in, as before.
     """
     if isinstance(storage_state, dict) and (storage_state.get("cookies") or storage_state.get("origins")):
-        return await browser.new_context(storage_state=storage_state, **options)
-    context = await browser.new_context(**options)
-    specs = _browser_cookies(cookies, base_url)
-    if specs:
-        await context.add_cookies(specs)
+        context = await browser.new_context(storage_state=storage_state, **options)
+    else:
+        context = await browser.new_context(**options)
+        specs = _browser_cookies(cookies, base_url)
+        if specs:
+            await context.add_cookies(specs)
+    await _install_browser_api_auth(context, browser_auth)
     return context
 
 
@@ -625,6 +672,7 @@ async def _submit_once(
     bid_cfg: dict[str, Any],
     auth_cfg: dict[str, Any],
     storage_state: dict[str, Any] | None = None,
+    browser_auth: dict[str, Any] | None = None,
 ) -> SubmissionResult:
     """Open the project in Chromium and click the form's actual submit button."""
     page_parts = urlsplit(page_url)
@@ -723,7 +771,9 @@ async def _submit_once(
             context_options: dict[str, Any] = {"locale": "fa-IR"}
             if user_agent.strip():
                 context_options["user_agent"] = user_agent.strip()
-            context = await new_site_context(browser, context_options, cookies, base_url, storage_state)
+            context = await new_site_context(
+                browser, context_options, cookies, base_url, storage_state, browser_auth
+            )
             if bid_cfg.get("browser_block_noise", True):
                 await _block_page_noise(context)
             page = await context.new_page()

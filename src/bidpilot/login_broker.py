@@ -174,12 +174,35 @@ class PlaywrightLoginPage:
         login_log.step("browser_launched", ms=round((time.monotonic() - started) * 1000))
         self._context = await self._browser.new_context()
         self._page = await self._context.new_page()
+        # The login site may open a short-lived popup (for example, an external
+        # identity check). Record its sanitized URL and lifetime before deciding
+        # whether it is safe to suppress; never close an unknown auth popup.
+        self._context.on("page", self._track_secondary_page)
         await self._page.goto(url, wait_until="domcontentloaded")
         login_log.step(
             "page_goto_done",
             url=safe,
             ms=round((time.monotonic() - started) * 1000),
         )
+
+    def _track_secondary_page(self, page: Any) -> None:
+        """Log extra tabs opened by the site without exposing query strings or secrets."""
+        try:
+            login_log.step("secondary_page_opened", url=login_log.safe_url(getattr(page, "url", "") or ""))
+            page.on(
+                "domcontentloaded",
+                lambda: login_log.step(
+                    "secondary_page_loaded", url=login_log.safe_url(getattr(page, "url", "") or "")
+                ),
+            )
+            page.on(
+                "close",
+                lambda: login_log.step(
+                    "secondary_page_closed", url=login_log.safe_url(getattr(page, "url", "") or "")
+                ),
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must never affect login
+            log.debug("[LOGIN] could not attach secondary-page diagnostics", exc_info=True)
 
     def _active_page(self) -> Any:
         """The newest still-open page; ``None`` when the window is gone."""

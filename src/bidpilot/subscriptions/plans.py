@@ -7,6 +7,7 @@ directly to real bidding behaviour.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,35 @@ PLANS: dict[str, Plan] = {
     ),
 }
 
+PLAN_LIMIT_FIELDS = (
+    "max_bids_per_hour",
+    "max_bids_per_day",
+    "max_bids_per_month",
+    "min_seconds_between_bids",
+    "max_active_sites",
+    "max_projects_per_poll",
+)
+
+
+def set_plan_limit_override(store: Any, plan_id: str, field: str, value: int | str) -> int:
+    """Validate and persist one admin-controlled limit without restarting the bot."""
+    plan_key = str(plan_id or "").strip().lower()
+    if plan_key not in PLANS:
+        raise ValueError(f"پلن شناخته‌شده نیست: {plan_id}")
+    if field not in PLAN_LIMIT_FIELDS:
+        raise ValueError(f"نام سقف پلن معتبر نیست: {field}")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("مقدار سقف باید عدد صحیح باشد") from exc
+    if number < 0:
+        raise ValueError("مقدار سقف نباید منفی باشد")
+    positive_only = {"max_active_sites", "max_projects_per_poll"}
+    if number == 0 and field in positive_only:
+        raise ValueError("مقدار این سقف باید بزرگ‌تر از صفر باشد")
+    store.set(f"admin.plans.{plan_key}.limits.{field}", number)
+    return number
+
 
 def _apply_overrides(plan: Plan) -> Plan:
     """If admin changed price/limits via /admin_set, reflect it instantly."""
@@ -180,14 +210,7 @@ def _apply_overrides(plan: Plan) -> Plan:
         rec = store.get(f"admin.plans.{plan.id}.recommended")
         # limits overrides
         limits_kwargs: dict = {}
-        for f in [
-            "max_bids_per_hour",
-            "max_bids_per_day",
-            "max_bids_per_month",
-            "min_seconds_between_bids",
-            "max_active_sites",
-            "max_projects_per_poll",
-        ]:
+        for f in PLAN_LIMIT_FIELDS:
             v = store.get(f"admin.plans.{plan.id}.limits.{f}")
             if v is not None:
                 try:

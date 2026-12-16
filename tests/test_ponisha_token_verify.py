@@ -1,8 +1,8 @@
-"""A Bearer token is the session: the site's API accepts it, the dashboard is not asked.
+"""Ponisha API authentication is distinct from its server-rendered web session.
 
 With the encrypted cookie alone `GET /dashboard` answers 307 to /users/login, so
-the old check called a working login dead. The API answers 200 with the id, so
-that result is the one the run uses.
+the API check establishes only that the API token works. The user-facing listing
+must separately prove web authentication before the bot claims a signed-in session.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def _source(token: str | None, expires_at: int | None = FUTURE, **settings) -> P
 
 
 @respx.mock
-async def test_the_api_accepting_the_token_proves_the_session():
+async def test_the_api_accepting_the_token_does_not_claim_a_web_session():
     me = respx.get(ME).mock(
         return_value=httpx.Response(
             200, json={"data": {"user_id": USER_ID, "username": "fixture-user", "type": "فریلنسر"}}
@@ -72,9 +72,10 @@ async def test_the_api_accepting_the_token_proves_the_session():
 
     assert ok is True
     assert me.called and not dashboard.called
-    assert "توکن" in detail
+    assert "API" in detail and "وب‌سایت" in detail
     assert source.last_verify_report.get("reason_code") == "token_accepted_by_api"
     assert source.last_verify_report.get("user_id") == USER_ID
+    assert source._session_proven is False
     await source.aclose()
 
 
@@ -110,6 +111,23 @@ async def test_an_expired_token_is_refused_before_any_request():
 def test_the_sites_me_endpoint_is_configured():
     source = _source(make_token())
     assert source.api_url(source.api_settings().get("me_path", "")) == ME
+
+
+@respx.mock
+async def test_bearer_token_is_sent_to_the_api_but_not_to_marketplace_html():
+    api = respx.get(ME).mock(return_value=httpx.Response(200, json={"data": {"user_id": USER_ID}}))
+    listing_url = "https://ponisha.ir/search/projects?filterSkillsByUserId=4277243"
+    listing = respx.get(listing_url).mock(
+        return_value=httpx.Response(200, text="<html><body>projects</body></html>")
+    )
+    source = _source(make_token())
+
+    await source.api_get_json("/users/me")
+    await source.get_html(listing_url)
+
+    assert api.calls[0].request.headers["authorization"] == f"Bearer {make_token()}"
+    assert "authorization" not in listing.calls[0].request.headers
+    await source.aclose()
 
 
 def _project() -> Project:

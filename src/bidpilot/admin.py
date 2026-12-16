@@ -177,13 +177,18 @@ def plans_admin_text(plans: list[dict], overrides: dict) -> str:
     lines = [h2("💳 پلن‌ها و قیمت‌گذاری", "ویرایش زنده — بدون دیپلوی")]
     for p in plans:
         ov = overrides.get(p["id"], {})
+        lim = overrides.get(f"{p['id']}_limits", p["limits"])
         price = ov.get("price_toman", p["price_toman"])
         price_s = f"{price / 1_000_000:g}M" if price >= 1_000_000 else f"{price:,}".replace(",", "٬")
         lines.append(
             f"{p['badge']} <b>{esc(p['title'])}</b> — {esc(p['tagline'])}\n"
             f"  قیمت: <b>{price_s} تومان</b> / {p['period_days']} روز · "
             f"پلن فعلی: <code>{esc(ov.get('price_toman') and 'override' or 'default')}</code>\n"
-            f"  سقف: {p['limits']['max_bids_per_hour']}/ساعت · {p['limits']['max_bids_per_day']}/روز · {p['limits']['max_bids_per_month']}/ماه\n"
+            f"  سقف: {lim.get('max_bids_per_hour', p['limits']['max_bids_per_hour'])}/ساعت · "
+            f"{lim.get('max_bids_per_day', p['limits']['max_bids_per_day'])}/روز · "
+            f"{lim.get('max_bids_per_month', p['limits']['max_bids_per_month'])}/ماه · "
+            f"{lim.get('max_active_sites', p['limits']['max_active_sites'])} سایت · "
+            f"{lim.get('max_projects_per_poll', p['limits']['max_projects_per_poll'])} پروژه/دور\n"
             f"  ویژگی‌ها: {esc(' · '.join(p['features'][:2]))}"
         )
     lines.append(f"{hr()}\n<i>روی هر پلن بزنید تا قیمت، سقف و ویژگی‌ها را ویرایش کنید.</i>")
@@ -212,7 +217,8 @@ def single_plan_text(plan: dict, overrides: dict) -> str:
             f"سقف ساعت: {lim.get('max_bids_per_hour')} · روز: {lim.get('max_bids_per_day')} · ماه: {lim.get('max_bids_per_month')}"
         )
         lines.append(
-            f"فاصله ایمن: {lim.get('min_seconds_between_bids')} ثانیه · سایت فعال: {lim.get('max_active_sites')}"
+            f"فاصله ایمن: {lim.get('min_seconds_between_bids')} ثانیه · "
+            f"سایت فعال: {lim.get('max_active_sites')} · پروژه در هر دور: {lim.get('max_projects_per_poll')}"
         )
     lines.append("ویژگی‌ها:\n" + "\n".join(f"• {esc(f)}" for f in plan["features"]))
     lines.append(f"{hr()}\n<i>با دستور زیر مقدار را عوض کنید — مثال: /admin_set price starter 350000</i>")

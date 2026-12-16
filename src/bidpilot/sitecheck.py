@@ -2,8 +2,8 @@
 
 After the account is stored we no longer guess: the source is built exactly the
 way the scheduler builds it, the session is verified against the real site and
-the listing is parsed once. The bot then tells the user «وارد حساب شما شدیم ✅»
-before offering the start button.
+the listing is parsed once. API-token acceptance and web-session evidence are
+reported separately when a marketplace exposes both.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ class SiteCheck:
     projects: int = 0
     #: True when the account itself was accepted (even if the listing step then failed)
     session_ok: bool = False
+    #: A marketplace API accepted the token; this does not prove web-session state.
+    api_session_ok: bool = False
     #: machine-readable cause of a failure, also written to the log (never a secret)
     reason_code: str = ""
     #: the project list actually read for this check (never the dashboard)
@@ -42,10 +44,15 @@ class SiteCheck:
     list_user_id_source: str = ""
     #: why the list check passed or failed (machine-readable, secret-free)
     list_reason_code: str = ""
+    web_session_state: str = ""
 
     @property
     def title(self) -> str:
-        if self.ok and not self.session_ok and self.list_url:
+        if self.api_session_ok and self.web_session_state == "logged_out":
+            head = "⚠️ توکن API معتبر است، اما نشست وب مهمان است"
+        elif self.api_session_ok and self.web_session_state != "logged_in" and not self.session_ok:
+            head = "⚠️ توکن API معتبر است، اما نشست وب تأیید نشد"
+        elif self.ok and not self.session_ok and self.list_url:
             # The list is readable but the account page stayed a shell: never
             # claim a confirmed login that was not seen.
             head = "✅ لیست پروژه‌ها خوانده شد"
@@ -61,7 +68,7 @@ class SiteCheck:
         from html import escape
 
         lines = [f"<b>{escape(self.title)}</b>", escape(self.detail)]
-        if self.ok and self.projects:
+        if self.projects:
             lines.append(f"📋 {self.projects} پروژه در صفحه‌ی اول خوانده شد.")
         if not self.ok and self.session_ok:
             lines.append("")
@@ -169,12 +176,15 @@ async def check_site(
         session_ok = bool(ok)
         verify_report = dict(getattr(source, "last_verify_report", {}) or {})
         reason_code = str(verify_report.get("reason_code") or ("session_ok" if ok else "session_rejected"))
+        api_session_ok = bool(ok and reason_code == "token_accepted_by_api")
         projects = 0
         listing_url = ""
         listing_status = 0
         listing_user_id: int | None = None
         listing_user_id_source = ""
         listing_reason = ""
+        listing_web_state = ""
+        listing_web_evidence = ""
         if fetch_projects:
             # Readability is decided only by the source's own list URL. The
             # account page (`/dashboard`) answers the login question alone: on
@@ -186,9 +196,33 @@ async def check_site(
                 listing_user_id = getattr(listing, "user_id", None)
                 listing_user_id_source = str(getattr(listing, "user_id_source", "") or "")
                 listing_reason = str(getattr(listing, "reason_code", "") or "")
+                listing_web_state = str(getattr(listing, "web_session_state", "") or "")
+                listing_web_evidence = str(getattr(listing, "web_session_evidence", "") or "")
+                if name == "ponisha" and listing_web_state == "logged_out":
+                    session_ok = False
+                    ok = False
+                    reason_code = "web_session_guest"
+                    api_detail = "توکن API معتبر است، اما " if api_session_ok else ""
+                    detail = (
+                        f"{api_detail}صفحه‌ی وب پونیشا با نشانه‌های ورود/ثبت‌نامِ مهمان نمایش داده شد "
+                        f"({listing_web_evidence or 'guest_header'}). فهرست پروژه‌ها ممکن است عمومی باشد؛ "
+                        "برای ارسال پیشنهاد باید نشست وب را از /market تازه کنی."
+                    )
+                elif name == "ponisha" and listing_web_state == "logged_in":
+                    session_ok = True
+                    ok = True
+                    if not api_session_ok:
+                        detail = f"{detail}\nنشانه‌های حساب واردشده در صفحه‌ی پروژه‌ها تأیید شد."
+                elif name == "ponisha" and api_session_ok:
+                    session_ok = False
+                    reason_code = "web_session_unproven"
+                    detail = (
+                        "توکن API پونیشا معتبر است، اما نشانه‌ی قطعی نشست وب در صفحه‌ی پروژه‌ها پیدا نشد. "
+                        "فهرست پروژه‌ها ممکن است عمومی باشد؛ برای تأیید ورود و ارسال پیشنهاد، نشست را از /market تازه کن."
+                    )
                 if listing.ok:
                     projects = int(getattr(listing, "projects", 0) or 0)
-                    if not session_ok:
+                    if not session_ok and reason_code not in {"web_session_guest", "web_session_unproven"}:
                         # A readable project list is enough to run; the empty
                         # account shell is not a reason to send the user back.
                         ok = True
@@ -199,9 +233,18 @@ async def check_site(
                 else:
                     ok = False
                     detail = f"{detail}\n⚠️ {listing.detail}"
-                    reason_code = (
-                        "session_ok_listing_unreadable" if session_ok else (listing_reason or reason_code)
-                    )
+                    if reason_code not in {"web_session_guest", "web_session_unproven"}:
+                        reason_code = (
+                            "session_ok_listing_unreadable" if session_ok else (listing_reason or reason_code)
+                        )
+        elif name == "ponisha" and api_session_ok:
+            session_ok = False
+            ok = False
+            reason_code = "web_session_unproven"
+            detail = (
+                "توکن API پونیشا معتبر است، اما نشست وب بررسی نشد؛ "
+                "برای تأیید ورود و ارسال پیشنهاد، «/test» را با بررسی فهرست اجرا کن."
+            )
         result = SiteCheck(
             name,
             label,
@@ -210,12 +253,14 @@ async def check_site(
             method=creds.method,
             projects=projects,
             session_ok=session_ok,
+            api_session_ok=api_session_ok,
             reason_code="" if ok else reason_code,
             list_url=listing_url,
             list_status=listing_status,
             list_user_id=listing_user_id,
             list_user_id_source=listing_user_id_source,
             list_reason_code=listing_reason,
+            web_session_state=listing_web_state,
         )
         _check_event(
             "site_check_completed",
@@ -223,6 +268,9 @@ async def check_site(
             name,
             ok=result.ok,
             session_ok=session_ok,
+            api_session_ok=api_session_ok,
+            web_session_state=listing_web_state,
+            web_session_evidence=listing_web_evidence,
             reason_code=reason_code,
             method=creds.method,
             projects=projects,

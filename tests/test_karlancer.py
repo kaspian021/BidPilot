@@ -229,3 +229,25 @@ def test_apply_project_data_keeps_one_project_scoped():
 def test_own_bids_list_gives_project_codes():
     payload = {"data": [{"project": {"code": "376r3r9nm894"}}, {"project_code": "9x2k1m4q7b"}]}
     assert own_bid_codes(payload) == {"376r3r9nm894", "9x2k1m4q7b"}
+
+
+# --------------------------------------------- guest HTTP page proves nothing
+async def test_buy_buttons_on_the_plain_http_page_do_not_skip_the_project(caplog):
+    """Karlancer's login lives in localStorage: the HTTP page is always the guest view,
+    and guests are always offered the buy buttons. That must not skip every project."""
+    src = source()
+
+    async def guest_page(self, *args, **kwargs):
+        return NO_TOKENS_HTML
+
+    src.get_html = guest_page.__get__(src)
+    project = Project(source="karlancer", external_id="376r3r9nm894", title="t", url=REAL_URL)
+    with caplog.at_level(logging.INFO):
+        state = await src._page_availability(project)
+    assert state["state"] == "unknown" and state["available"] is None
+    assert "trusted=False" in caplog.text
+
+    # the switch exists for the day the page is proven to know the account
+    trusting = source({"detail": {**load_default_settings()["detail"], "trust_http_page_no_tokens": True}})
+    trusting.get_html = guest_page.__get__(trusting)
+    assert (await trusting._page_availability(project))["state"] == "no_tokens"

@@ -84,6 +84,11 @@ class KarlancerSource(HtmlMarketSource):
         except ValueError:
             return None
 
+    def _trusts_http_page(self) -> bool:
+        """May a plain-HTTP project page prove "no tokens"? Only if the config says so."""
+        detail = self.settings.get("detail") if isinstance(self.settings.get("detail"), dict) else {}
+        return bool(detail.get("trust_http_page_no_tokens", False))
+
     # --------------------------------------------------------------- details
     async def _page_availability(self, project: Project) -> dict[str, Any]:
         """Can this project take a bid right now (including "no tokens")?"""
@@ -99,6 +104,18 @@ class KarlancerSource(HtmlMarketSource):
             )
             return {"available": None, "state": "unknown", "reason": ""}
         state = self.site_profile.proposal_state(html, self.settings)
+        if state.get("state") == "no_tokens" and not self._trusts_http_page():
+            # Karlancer keeps the login in localStorage, so this plain HTTP page is the
+            # GUEST view, and guests are always offered the "buy a proposal" buttons.
+            # That is no evidence about THIS account's tokens: let the signed-in browser
+            # decide at submit time instead of skipping every project for nothing.
+            log.info(
+                "[MARKET][PROPOSAL-STATE] source=%s id=%s state=no_tokens trusted=False "
+                "reason=guest_http_page (decided later by the signed-in browser)",
+                self.name,
+                project.external_id,
+            )
+            return {"available": None, "state": "unknown", "reason": "", "has_trigger": False}
         log.info(
             "[MARKET][PROPOSAL-STATE] source=%s id=%s state=%s evidence=%r",
             self.name,

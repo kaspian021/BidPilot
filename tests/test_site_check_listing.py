@@ -71,6 +71,7 @@ class _FakeSource:
         self._listing = listing
         self._reason = reason
         self._api_token = api_token
+        self.site_profile = SimpleNamespace(require_web_session_for_api_token=True)
         self.last_verify_report: dict[str, object] = {}
 
     async def verify_session(self):

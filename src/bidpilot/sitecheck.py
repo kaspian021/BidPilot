@@ -177,6 +177,9 @@ async def check_site(
         verify_report = dict(getattr(source, "last_verify_report", {}) or {})
         reason_code = str(verify_report.get("reason_code") or ("session_ok" if ok else "session_rejected"))
         api_session_ok = bool(ok and reason_code == "token_accepted_by_api")
+        require_web_session = bool(
+            getattr(getattr(source, "site_profile", None), "require_web_session_for_api_token", False)
+        )
         projects = 0
         listing_url = ""
         listing_status = 0
@@ -198,7 +201,7 @@ async def check_site(
                 listing_reason = str(getattr(listing, "reason_code", "") or "")
                 listing_web_state = str(getattr(listing, "web_session_state", "") or "")
                 listing_web_evidence = str(getattr(listing, "web_session_evidence", "") or "")
-                if name == "ponisha" and listing_web_state == "logged_out":
+                if require_web_session and listing_web_state == "logged_out":
                     session_ok = False
                     ok = False
                     reason_code = "web_session_guest"
@@ -208,12 +211,12 @@ async def check_site(
                         f"({listing_web_evidence or 'guest_header'}). فهرست پروژه‌ها ممکن است عمومی باشد؛ "
                         "برای ارسال پیشنهاد باید نشست وب را از /market تازه کنی."
                     )
-                elif name == "ponisha" and listing_web_state == "logged_in":
+                elif require_web_session and listing_web_state == "logged_in":
                     session_ok = True
                     ok = True
                     if not api_session_ok:
                         detail = f"{detail}\nنشانه‌های حساب واردشده در صفحه‌ی پروژه‌ها تأیید شد."
-                elif name == "ponisha" and api_session_ok:
+                elif require_web_session and api_session_ok:
                     session_ok = False
                     reason_code = "web_session_unproven"
                     detail = (
@@ -237,7 +240,7 @@ async def check_site(
                         reason_code = (
                             "session_ok_listing_unreadable" if session_ok else (listing_reason or reason_code)
                         )
-        elif name == "ponisha" and api_session_ok:
+        elif require_web_session and api_session_ok:
             session_ok = False
             ok = False
             reason_code = "web_session_unproven"

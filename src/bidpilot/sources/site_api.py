@@ -121,6 +121,10 @@ class SiteProfile:
     name: str = "generic"
     #: True when the proposal form exists only after a click (a modal)
     modal_submit: bool = False
+    #: True when this site's API token must not be sent to its HTML origin.
+    api_token_only: bool = False
+    #: True when a valid API token is insufficient proof of the web session.
+    require_web_session_for_api_token: bool = False
     #: how a login is proved on this site
     auth: AuthSpec = AuthSpec()
     form: ProposalFormSpec = ProposalFormSpec()

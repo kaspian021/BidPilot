@@ -415,9 +415,9 @@ class HtmlMarketSource(Source):
     def headers(self) -> dict[str, str]:
         headers = super().headers()
         headers.update(self.credentials.headers or {})
-        # Ponisha's token authenticates only its API; this shared header set is
-        # also used for public HTML pages. Preserve other adapters' auth modes.
-        if self.name != "ponisha":
+        # Some site tokens authenticate only their API; this shared header set
+        # is also used for HTML pages. Preserve other adapters' auth modes.
+        if not getattr(self.site_profile, "api_token_only", False):
             token = self.bearer_token()
             if token:
                 spec = self.site_profile.auth
@@ -440,10 +440,11 @@ class HtmlMarketSource(Source):
 
     def bearer_token(self) -> str:
         """The stored Bearer token, or "" when missing/expired."""
-        token = str(getattr(self.credentials, "token", None) or "").strip()
+        credentials = getattr(self, "credentials", None)
+        token = str(getattr(credentials, "token", None) or "").strip()
         if not token:
             return ""
-        if token_is_expired(getattr(self.credentials, "token_expires_at", None)):
+        if token_is_expired(getattr(credentials, "token_expires_at", None)):
             return ""
         return token
 
@@ -1286,13 +1287,12 @@ class HtmlMarketSource(Source):
             )
         web_session_state = ""
         web_session_evidence = ""
-        if self.name == "ponisha":
-            session_check = getattr(self.site_profile, "session_state", None)
-            if callable(session_check):
-                auth_state = session_check(html, self.settings.get("auth") or {})
-                if isinstance(auth_state, dict):
-                    web_session_state = str(auth_state.get("state") or "")
-                    web_session_evidence = str(auth_state.get("evidence") or "")
+        session_check = getattr(self.site_profile, "session_state", None)
+        if callable(session_check):
+            auth_state = session_check(html, self.settings.get("auth") or {})
+            if isinstance(auth_state, dict):
+                web_session_state = str(auth_state.get("state") or "")
+                web_session_evidence = str(auth_state.get("evidence") or "")
 
         projects = parser.parse_list_page(html, list_cfg, self.name, self.base_url)
         projects = self.site_profile.apply_list_rows(html, projects, self.name, self.base_url)

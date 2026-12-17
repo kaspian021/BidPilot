@@ -70,6 +70,59 @@ async def test_without_a_saved_state_the_cookie_jar_is_copied():
     assert browser.context.added and browser.context.added[0]["name"] == "sid"
 
 
+async def test_http_client_preserves_duplicate_cookie_scopes_from_saved_browser_state(monkeypatch, tmp_path):
+    state = {
+        "cookies": [
+            {
+                "name": "PHPSESSID",
+                "value": "dashboard-session",
+                "domain": ".ponisha.ir",
+                "path": "/dashboard",
+                "httpOnly": True,
+            },
+            {
+                "name": "PHPSESSID",
+                "value": "site-session",
+                "domain": ".ponisha.ir",
+                "path": "/",
+                "httpOnly": True,
+            },
+            {
+                "name": "unrelated",
+                "value": "must-not-leak",
+                "domain": "other.example",
+                "path": "/",
+            },
+        ],
+        "origins": [],
+    }
+    monkeypatch.setenv("BIDPILOT_SESSION_DIR", str(tmp_path))
+    sessions.write_storage_state("ponisha", "42", state)
+    source = _source(
+        monkeypatch,
+        tmp_path,
+        sessions.cookie_header(state, "https://ponisha.ir"),
+    )
+    observed = {}
+
+    async def handler(request):
+        observed[request.url.path] = request.headers.get("cookie", "")
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(
+        base_url="https://ponisha.ir",
+        cookies=source.cookies(),
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        await client.get("/")
+        await client.get("/dashboard/profile")
+
+    assert observed["/"] == "PHPSESSID=site-session"
+    assert "PHPSESSID=dashboard-session" in observed["/dashboard/profile"]
+    assert "PHPSESSID=site-session" in observed["/dashboard/profile"]
+    assert "must-not-leak" not in observed["/dashboard/profile"]
+
+
 async def test_bearer_token_is_added_only_to_the_configured_https_api_origin():
     browser = FakeBrowser()
     auth = {

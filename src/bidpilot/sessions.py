@@ -16,9 +16,13 @@ import json
 import os
 import re
 import tempfile
+import time
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 #: user id used by the CLI when no Telegram id is given
 DEFAULT_USER_ID = "local"
@@ -125,6 +129,68 @@ def cookie_header(state: dict[str, Any] | None, base_url: str, names: tuple[str,
     return "; ".join(f"{key}={value}" for key, value in cookies.items())
 
 
+def httpx_cookies(state: dict[str, Any] | None, base_url: str, names: tuple[str, ...] = ()) -> httpx.Cookies:
+    """Build an HTTPX cookie jar without discarding browser cookie scope.
+
+    Flattening a browser session into ``name=value`` pairs loses duplicate
+    names, domain, path, secure, and expiry attributes. Those details determine
+    which session cookie a marketplace receives on a particular URL.
+    """
+    host = (urlsplit(str(base_url or "")).hostname or "").casefold()
+    jar = CookieJar()
+    if not isinstance(state, dict) or not host:
+        return httpx.Cookies(jar)
+
+    now = time.time()
+    for item in state.get("cookies") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "")
+        domain = str(item.get("domain") or "").casefold()
+        bare_domain = domain.lstrip(".")
+        if not name or (names and name not in names):
+            continue
+        if not (host == bare_domain or host.endswith("." + bare_domain) or bare_domain.endswith("." + host)):
+            continue
+
+        raw_expiry = item.get("expires")
+        try:
+            expiry = int(float(raw_expiry)) if raw_expiry not in (None, -1) else None
+        except (TypeError, ValueError):
+            expiry = None
+        if expiry is not None and expiry <= now:
+            continue
+
+        rest: dict[str, Any] = {}
+        if item.get("httpOnly"):
+            rest["HttpOnly"] = None
+        if item.get("sameSite"):
+            rest["SameSite"] = str(item["sameSite"])
+        jar.set_cookie(
+            Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=domain.startswith("."),
+                domain_initial_dot=domain.startswith("."),
+                path=str(item.get("path") or "/"),
+                path_specified=True,
+                secure=bool(item.get("secure")),
+                expires=expiry,
+                discard=expiry is None,
+                comment=None,
+                comment_url=None,
+                rest=rest,
+                rfc2109=False,
+            )
+        )
+    return httpx.Cookies(jar)
+
+
 def local_storage_value(state: dict[str, Any] | None, key: str) -> str:
     """The value of one ``localStorage`` key in any origin of this state."""
     if not isinstance(state, dict) or not key:
@@ -143,6 +209,7 @@ __all__ = [
     "cookie_header",
     "cookies_for",
     "delete_storage_state",
+    "httpx_cookies",
     "local_storage_value",
     "read_storage_state",
     "session_path",

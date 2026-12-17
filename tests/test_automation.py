@@ -210,7 +210,14 @@ async def test_post_setup_reports_the_login_and_offers_the_start_button(env, mon
     from bidpilot import bot as bot_module
 
     async def fake_check(*args, **kwargs):
-        return SiteCheck("parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", projects=12)
+        return SiteCheck(
+            "parscoders",
+            "پارس‌کدرز",
+            True,
+            "وارد حساب کاربری شدیم ✅",
+            projects=12,
+            session_ok=True,
+        )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
     from bidpilot.sitepath.login_manager import LoginPathManager
@@ -241,7 +248,7 @@ async def test_post_setup_does_not_offer_start_when_login_fails(env, monkeypatch
 
     await service._post_setup("777")
 
-    assert "ورود به حساب انجام نشد" in " ".join(api.texts)
+    assert "اتصال حساب" in " ".join(api.texts)
     assert "/market" in " ".join(api.texts)
     assert api.sent[-1][2] is None
 
@@ -250,7 +257,14 @@ async def test_check_command_uses_the_site_check(env, monkeypatch):
     from bidpilot import bot as bot_module
 
     async def fake_check(*args, **kwargs):
-        return SiteCheck("ponisha", "پونیشا", True, "وارد حساب کاربری شدیم ✅", projects=5)
+        return SiteCheck(
+            "ponisha",
+            "پونیشا",
+            True,
+            "وارد حساب کاربری شدیم ✅",
+            projects=5,
+            session_ok=True,
+        )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
     env.set("marketplace.name", "ponisha")

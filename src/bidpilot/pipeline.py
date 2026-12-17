@@ -136,23 +136,20 @@ class RunReport:
             extra = len(self.proposed) - limit
             lines.append(f"📝 پیشنهاد برای: {shown}" + (f" و {extra} مورد دیگر" if extra > 0 else ""))
         for reason, count in sorted(self.skip_reasons.items(), key=lambda kv: -kv[1])[:limit]:
+            if reason.startswith("متن پیشنهاد تولید نشد:"):
+                continue
             lines.append(f"⏭ {count}× {reason}")
         if any("بودجه" in reason and "اعلام نشده" in reason for reason in self.skip_reasons):
             lines.append(
                 "💡 این سایت بودجه را در صفحه نشان نمی‌دهد؛ "
                 "در /filters «بودجه الزامی» را خاموش کن تا بررسی شود."
             )
-        if self.errors:
-            lines.append(f"⚠️ {len(self.errors)} خطا: {self.errors[0][:120]}")
         if self.ai_pages:
             lines.append(
                 f"🧭 جست‌وجوی هوشمند: {self.ai_pages} صفحه خوانده شد ({self.ai_calls} درخواست به مدل)"
             )
         if self.llm_error:
-            from . import llm_help
-
-            lines.append(f"🤖 {llm_help.short(self.llm_error)}")
-            lines.append("متن‌ها از قالب ساخته شدند — برای تغییر کلید: /llm")
+            lines.append("🤖 اتصال هوش مصنوعی تأیید نشد؛ تنظیمات /llm را بررسی کن.")
         return lines
 
     def summary(self) -> str:
@@ -772,7 +769,12 @@ class BidPipeline:
         if outcome is not None:
             category, analysis, code = outcome
             result.payload_debug["outcome"] = category
-            if category in AUTH_CATEGORIES and code in ("not_logged_in", "login_required"):
+            if category in AUTH_CATEGORIES and code in (
+                "not_logged_in",
+                "login_required",
+                "web_session_guest",
+                "web_session_unproven",
+            ):
                 # The submit page itself showed the guest/login view: that is first-hand evidence
                 # of a dead browser session, so do not spend more proposals on this batch.
                 report.authentication_failed = True
@@ -900,7 +902,7 @@ class BidPipeline:
             and analyze_error(result.message or "", status_code=result.http_status)["category"]
             in _SYSTEMIC_CATEGORIES
         )
-        if report.subscription_required or repeated:
+        if report.subscription_required or report.authentication_failed or repeated:
             # one dedicated message per site problem (app._dispatch_digest) instead of one per project
             obs.event(
                 "notice_suppressed", reason="subscription" if report.subscription_required else "repeat"
@@ -1022,9 +1024,10 @@ class BidPipeline:
         # Skip decisions are summarized in logs/digests, never persisted per project.
         if self.config.runtime.notify_digest or not self.config.runtime.notify_on_skip:
             return
+        event_kind = EventKind.ERROR if reason.startswith("متن پیشنهاد تولید نشد:") else EventKind.BID_SKIPPED
         await self.notifiers.dispatch(
             Event(
-                kind=EventKind.BID_SKIPPED,
+                kind=event_kind,
                 title=project.title,
                 project=project,
                 body=f"دلیل: {reason}",

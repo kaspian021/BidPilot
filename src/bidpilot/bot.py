@@ -484,6 +484,20 @@ class BotService:
             log.warning("Telegram send failed for %s: %s", chat_id, exc)
             return False
 
+    async def _send_operation_unavailable(
+        self, chat_id: str | int, action: str, exc: Exception, *, message: str | None = None
+    ) -> None:
+        log.error(
+            "User operation failed action=%s error_type=%s",
+            action,
+            type(exc).__name__,
+            exc_info=log.isEnabledFor(logging.DEBUG),
+        )
+        await self.send(
+            chat_id,
+            message or "⚠️ انجام این کار فعلاً ممکن نشد. کمی بعد دوباره تلاش کن.",
+        )
+
     async def notify_owner(self, text: str, chat_id: str | int | None = None) -> None:
         """Push a scheduler/CLI message: to ``chat_id`` alone when known, else to the configured chats."""
         if chat_id is not None:
@@ -773,7 +787,7 @@ class BotService:
                             await self.send(chat_id, message)
                             return
                         except Exception as e:
-                            await self.send(chat_id, f"❌ خطا: {escape(str(e))}")
+                            await self._send_operation_unavailable(chat_id, "setting_update", e)
                             return
         except Exception:
             pass
@@ -1329,10 +1343,11 @@ class BotService:
             remote_path = str(info.get("file_path") or "")
             data = await self.api.download_file(remote_path)
         except Exception as exc:
-            await self.send(
+            await self._send_operation_unavailable(
                 chat_id,
-                f"⚠️ فایل دانلود نشد: {escape(str(exc))}\n"
-                "می‌توانی لینک گیت‌هاب/پورتفولیو بدهی (/profile) یا فایل را دوباره بفرستی.",
+                "profile_file_download",
+                exc,
+                message="⚠️ دریافت فایل انجام نشد. دوباره فایل را بفرست یا از /profile لینک بده.",
             )
             return
 
@@ -1345,51 +1360,52 @@ class BotService:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         except OSError as exc:
-            await self.send(chat_id, f"❌ ذخیره‌ی فایل ناموفق بود: {escape(str(exc))}")
+            await self._send_operation_unavailable(
+                chat_id,
+                "profile_file_save",
+                exc,
+                message="⚠️ ذخیرهٔ فایل انجام نشد. دوباره فایل را بفرست.",
+            )
             return
 
         await self._consume_answer(chat_id, str(target))
 
     async def _ensure_pdf_reader(self, chat_id: str) -> bool:
         """Install ``pypdf`` on the spot instead of telling the user "pip install"."""
-        from .deps import ensure, has, install_command
+        from .deps import ensure, has
 
         if has("pypdf"):
             return True
         await self.send(
             chat_id,
-            "📦 خواندن PDF به بسته‌ی کوچک <code>pypdf</code> نیاز دارد و در این نسخه نصب نیست.\n"
-            "همین حالا خودم نصبش می‌کنم (چند ثانیه)…",
+            "📄 دارم فایل PDF را آماده می‌کنم…",
         )
         ok, _detail = await asyncio.to_thread(ensure, "pypdf")
         if ok:
             await self.send(chat_id, "✅ نصب شد؛ حالا فایل را می‌خوانم…")
             return True
-        self._note_import_error("pypdf نصب نیست", chat_id)
+        self._note_import_error("PDF reader unavailable", chat_id)
         await self.send(
             chat_id,
-            "❌ نصب خودکار انجام نشد (اینترنت یا دسترسی نوشتن محیط مجازی).\n\n"
-            "این دستور را در همان پوشه‌ی BidPilot اجرا کن و بعد فایل را دوباره بفرست:\n"
-            f"<code>{escape(install_command('pypdf'))}</code>\n\n"
-            "راه‌های جایگزین بدون نصب: /profile → «لینک گیت‌هاب»، «لینک پورتفولیو» یا «ورود دستی».",
+            "⚠️ در حال حاضر خواندن فایل PDF ممکن نیست. می‌توانی از /profile لینک بدهی یا اطلاعات را دستی وارد کنی.",
         )
         return False
 
     def _note_import_error(self, message: str, chat_id: str | int | None = None) -> None:
+        safe_message = "خواندن فایل یا لینک پروفایل انجام نشد."
         try:
             if chat_id is not None:
                 try:
                     from .per_user import set_user
 
-                    set_user(
-                        self.store, str(chat_id), "profile.import_error", (message or "خوانده نشد")[:300]
-                    )
+                    set_user(self.store, str(chat_id), "profile.import_error", safe_message)
                     return
                 except Exception:
                     pass
-            self.store.set("profile.import_error", (message or "خوانده نشد")[:300])
+            self.store.set("profile.import_error", safe_message)
         except Exception:
             log.warning("Could not store the profile import error")
+        log.debug("Profile import issue recorded for chat=%s", chat_id or "shared")
 
     def _uploads_dir(self):
         from pathlib import Path
@@ -1425,19 +1441,21 @@ class BotService:
             self._note_import_error(str(exc), chat_id)
             await self.send(
                 chat_id,
-                f"⚠️ {escape(str(exc))}\n\n"
-                "اطلاعات قبلی پروفایل حفظ شد. فایل/لینک در صف باقی ماند تا بتوانی دوباره تلاش کنی.\n"
-                "پس از رفع مشکل، دکمهٔ تلاش دوباره را بزن.",
+                "⚠️ خواندن فایل یا لینک پروفایل انجام نشد؛ اطلاعات قبلی محفوظ ماند. "
+                "پس از بررسی فایل، تلاش دوباره را بزن.",
                 {"inline_keyboard": [[{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}]]},
             )
             return
         except Exception as exc:
-            log.exception("Profile import failed")
+            log.error(
+                "Profile import failed error_type=%s",
+                type(exc).__name__,
+                exc_info=log.isEnabledFor(logging.DEBUG),
+            )
             self._note_import_error(f"تحلیل انجام نشد: {exc}", chat_id)
             await self.send(
                 chat_id,
-                f"⚠️ تحلیل پروفایل انجام نشد: {escape(str(exc))}\n"
-                "اطلاعات فعلی حفظ شد و فایل/لینک در صف باقی ماند. پس از رفع مشکل دوباره تلاش کن.",
+                "⚠️ تحلیل پروفایل انجام نشد؛ اطلاعات قبلی محفوظ ماند. کمی بعد دوباره تلاش کن.",
                 {"inline_keyboard": [[{"text": "🔁 تلاش دوباره", "callback_data": "profile:retry"}]]},
             )
             return
@@ -1833,19 +1851,18 @@ class BotService:
             await self.send(chat_id, "نام بسته نامعتبر است.")
             return
         await self.send(chat_id, f"⬇️ دارم <code>{escape(module)}</code> را نصب می‌کنم…")
-        ok, detail = await asyncio.to_thread(ensure, module)
+        ok, _detail = await asyncio.to_thread(ensure, module)
         if ok or has(module):
             await self.send(chat_id, "✅ نصب شد.")
         else:
             from .deps import DEPENDENCIES, install_command
 
             dep = next((item for item in DEPENDENCIES if item.module == module), None)
-            tail = f"\n<pre>{escape(detail[-300:])}</pre>" if detail else ""
             await self.send(
                 chat_id,
                 "❌ نصب خودکار نشد (اینترنت یا دسترسی نوشتن محیط مجازی).\n"
                 "این دستور را در همان پوشه‌ی BidPilot اجرا کن:\n"
-                f"<code>{escape(install_command(dep.package if dep else module))}</code>" + tail,
+                f"<code>{escape(install_command(dep.package if dep else module))}</code>",
             )
         await self.send(chat_id, self._deps_text(), self._deps_keyboard())
 
@@ -1880,7 +1897,12 @@ class BotService:
         try:
             cfg, flt = self._filter_view(chat_id)
         except Exception as exc:  # broken config must not look like a crash
-            return f"❌ فیلترها خوانده نشد: {escape(str(exc))}"
+            log.error(
+                "Could not render filters error_type=%s",
+                type(exc).__name__,
+                exc_info=log.isEnabledFor(logging.DEBUG),
+            )
+            return "⚠️ نمایش فیلترها فعلاً ممکن نیست. کمی بعد دوباره تلاش کن."
         lines = [
             "<b>🧹 فیلتر پروژه‌ها</b>",
             "",
@@ -1952,7 +1974,8 @@ class BotService:
     async def _cmd_check(self, chat_id: str) -> None:
         await self.send(chat_id, "🔐 دارم ورود به حساب سایت را بررسی می‌کنم…")
         check = await check_site(self.store, config_path=self.config_path, chat_id=chat_id)
-        await self.send(chat_id, check.message(), self._run_keyboard() if check.ok else None)
+        can_run = check.ok and (check.session_ok or check.method == "none")
+        await self.send(chat_id, check.message(), self._run_keyboard() if can_run else None)
 
     @staticmethod
     def _run_keyboard() -> dict[str, Any]:
@@ -2550,7 +2573,12 @@ class BotService:
                     stats[key] = f"{int(r):,} تومان".replace(",", "٬")
             await db.dispose()
         except Exception as e:
-            stats["error"] = str(e)
+            log.error(
+                "Admin stats unavailable error_type=%s",
+                type(e).__name__,
+                exc_info=log.isEnabledFor(logging.DEBUG),
+            )
+            stats["error"] = "unavailable"
         return stats
 
     async def _handle_admin_callback(self, chat_id: str, data: str) -> None:
@@ -2577,7 +2605,7 @@ class BotService:
             from .db import Database
             from .subscriptions.models import ReferralRow, UserAccountRow
         except Exception as e:
-            await self.send(chat_id, f"خطای بارگذاری پنل: {escape(str(e))}")
+            await self._send_operation_unavailable(chat_id, "admin_panel_import", e)
             return
 
         cmd = data[len("admin:") :]
@@ -2631,7 +2659,7 @@ class BotService:
                     )
                 await db.dispose()
             except Exception as e:
-                await self.send(chat_id, f"خطا: {escape(str(e))}")
+                await self._send_operation_unavailable(chat_id, "admin_list_users", e)
             return
         if cmd.startswith("user:"):
             # admin:user:chat_id  or admin:user:plan:chat_id etc
@@ -2676,7 +2704,7 @@ class BotService:
                                 await self.send(chat_id, "کاربر یافت نشد.")
                         await db.dispose()
                     except Exception as e:
-                        await self.send(chat_id, f"خطا: {escape(str(e))}")
+                        await self._send_operation_unavailable(chat_id, "admin_toggle_user", e)
                     return
                 if action == "delete":
                     await self.send(
@@ -2729,7 +2757,7 @@ class BotService:
                             )
                     await db.dispose()
                 except Exception as e:
-                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_user_detail", e)
                 return
         if cmd == "plans" or cmd.startswith("plan:"):
             # plan list or single plan actions
@@ -2817,7 +2845,7 @@ class BotService:
                         chat_id, admin_ui.single_plan_text(plan_dict, ov), admin_ui.single_plan_keyboard(pid)
                     )
                 except Exception as e:
-                    await self.send(chat_id, f"پلن نامعتبر: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_plan_view", e)
                 return
             if len(parts) == 3:
                 _, field, pid = parts
@@ -3010,7 +3038,7 @@ class BotService:
                         await self.send(chat_id, txt)
                     await db.dispose()
                 except Exception as e:
-                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_referrals", e)
                 return
         if cmd == "reports":
             stats = await self._admin_stats()
@@ -3187,7 +3215,7 @@ class BotService:
                     )
                     self._log_admin_action(chat_id, "logs:toggle", enabled=str(not cur))
                 except Exception as e:
-                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_logs_toggle", e)
                 return
             if cmd.startswith("logs:level:"):
                 try:
@@ -3208,7 +3236,7 @@ class BotService:
                     )
                     self._log_admin_action(chat_id, "logs:level", level=lvl)
                 except Exception as e:
-                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_log_level", e)
                 return
             if cmd == "logs:tail" or cmd.startswith("logs:tail:"):
                 try:
@@ -3265,7 +3293,7 @@ class BotService:
                         lines=str(len(lines)),
                     )
                 except Exception as e:
-                    await self.send(chat_id, f"خطا در نمایش لاگ: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_logs_tail", e)
                 return
             if cmd == "logs:clear:ask":
                 await self.send(
@@ -3289,7 +3317,7 @@ class BotService:
                         cleared_size=str(stats.get("size")),
                     )
                 except Exception as e:
-                    await self.send(chat_id, f"خطا: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_logs_clear", e)
                 return
             if cmd == "logs:download":
                 try:
@@ -3320,8 +3348,7 @@ class BotService:
                         size=str(stats["size"]),
                     )
                 except Exception as e:
-                    log.exception("log download failed")
-                    await self.send(chat_id, f"❌ دانلود ناموفق: {escape(str(e))}")
+                    await self._send_operation_unavailable(chat_id, "admin_logs_download", e)
                 return
             await self.send(chat_id, admin_ui.logs_text(self.store), admin_ui.logs_keyboard(self.store))
             return
@@ -3527,9 +3554,13 @@ class BotService:
             await self.send(chat_id, f"✅ ذخیره شد: <code>{esc(key)} = {esc(val)}</code>")
         except Exception as e:
             self._log_event(
-                "ERROR", "admin", f"admin_set failed {key}={val}", chat_id=str(chat_id), error=str(e)
+                "ERROR",
+                "admin",
+                f"admin_set failed key={key}",
+                chat_id=str(chat_id),
+                error_type=type(e).__name__,
             )
-            await self.send(chat_id, f"❌ ذخیره ناموفق: {escape(str(e))}")
+            await self._send_operation_unavailable(chat_id, "admin_setting_save", e)
 
     async def _handle_admin_search(self, chat_id: str, rest: str) -> None:
         q = (rest or "").strip()
@@ -3568,7 +3599,7 @@ class BotService:
                     await self.send(chat_id, txt)
             await db.dispose()
         except Exception as e:
-            await self.send(chat_id, f"خطا: {escape(str(e))}")
+            await self._send_operation_unavailable(chat_id, "admin_user_search", e)
 
     async def _handle_broadcast(self, chat_id: str, rest: str) -> None:
         if not rest or len(rest.strip()) < 5:
@@ -3611,9 +3642,7 @@ class BotService:
             kind = "فایل PDF" if pending["type"] == "file" else "همان لینک"
             if error:
                 message = (
-                    "⚠️ آخرین تلاش برای خواندن پروفایل ناموفق بود:\n"
-                    f"<pre>{escape(error[:400])}</pre>\n"
-                    f"{kind} هنوز نگه داشته شده است؛ می‌توانی بدون ارسال دوباره، تلاش کنی."
+                    f"⚠️ خواندن {kind} کامل نشد؛ اطلاعات قبلی محفوظ است و می‌توانی بدون ارسال دوباره تلاش کنی."
                 )
             else:
                 message = (
@@ -4846,8 +4875,7 @@ class BotService:
                     try:
                         apply_answer(self.store, question, value)
                     except Exception as exc:
-                        log.exception("Could not save setting %s", store_key)
-                        await self.send(chat_id, f"❌ ذخیره نشد: {escape(str(exc))}")
+                        await self._send_operation_unavailable(chat_id, "llm_key_save", exc)
                         return
                     set_user_llm_verified(self.store, chat_id, True)
                     # Also persist model explicitly if not yet set (apply will handle)
@@ -4907,7 +4935,7 @@ class BotService:
                     try:
                         apply_answer(self.store, question, value)
                     except Exception as exc:
-                        await self.send(chat_id, f"❌ ذخیره نشد: {escape(str(exc))}")
+                        await self._send_operation_unavailable(chat_id, "llm_model_save", exc)
                         return
                     set_user_llm_verified(self.store, chat_id, True)
                     await self.send(
@@ -4944,11 +4972,11 @@ class BotService:
         try:
             apply_answer(self.store, question, value)
         except Exception as exc:
-            log.exception("Could not save setting %s", question.store_key(self.store))
-            await self.send(
+            await self._send_operation_unavailable(
                 chat_id,
-                f"❌ ذخیره نشد: {escape(str(exc))}\n"
-                "دسترسی نوشتن به data/settings.json را بررسی کن و دوباره تلاش کن.",
+                f"setting_save:{question.key}",
+                exc,
+                message="⚠️ ذخیرهٔ تنظیم انجام نشد. کمی بعد دوباره تلاش کن.",
             )
             return
         if question.store_key(self.store) == "telegram.chat_ids":
@@ -4990,7 +5018,7 @@ class BotService:
             if err:
                 await self.send(
                     chat_id,
-                    f"⚠️ پروفایل با فایل کامل نشد: {escape(err)}\nدوباره /profile را بزن یا دستی وارد کن.",
+                    "⚠️ خواندن فایل پروفایل کامل نشد؛ اطلاعات قبلی محفوظ است. دوباره /profile را بزن یا دستی وارد کن.",
                 )
                 return
             if not is_profile_onboarding_done(self.store, chat_id):
@@ -5071,7 +5099,7 @@ class BotService:
                 await self.send(
                     chat_id,
                     "⚠️ <b>پروفایل با فایل کامل نشد</b> — اطلاعات قبلی دست‌نخورده ماند.\n"
-                    f"دلیل: {escape(error)}\n\n"
+                    "فایل یا لینک را بررسی کن و دوباره تلاش کن.\n\n"
                     "• دوباره فایل/لینک بفرست: /profile\n"
                     "• یا دستی وارد کن: /profile → «ورود دستی»",
                 )
@@ -5206,12 +5234,15 @@ class BotService:
                 base_url, name=name, requested_by=str(chat_id), report=report
             )
         except sreq.SiteRejected as exc:
-            self._log(f"site request rejected chat={chat_id} url={base_url}: {exc}")
+            log.info(
+                "Site request rejected chat=%s reason_type=%s",
+                chat_id,
+                type(exc).__name__,
+            )
             await self.send(
                 chat_id,
                 "❌ <b>این درخواست برای مدیر ارسال نشد.</b>\n"
-                f"{escape(str(exc))}\n\n"
-                "فقط سایت‌های بازار پروژهٔ فریلنسری (مثل پونیشا و کارلنسر) پذیرفته می‌شوند.",
+                "فقط بازارهای پروژهٔ فریلنسری پشتیبانی می‌شوند. نشانی سایت را بررسی کن و دوباره تلاش کن.",
                 self._home_keyboard(),
             )
             return
@@ -5219,10 +5250,13 @@ class BotService:
             await self.send(chat_id, f"⚠️ {escape(str(exc))}", self._home_keyboard())
             return
         except Exception as exc:
-            log.info("[SITE_REQUEST] failed chat=%s error_type=%s", chat_id, type(exc).__name__)
-            await self.send(
-                chat_id, llm_help.user_message(str(exc), fallback_note=False), llm_help.keyboard(str(exc))
+            log.error(
+                "[SITE_REQUEST] failed chat=%s error_type=%s",
+                chat_id,
+                type(exc).__name__,
+                exc_info=log.isEnabledFor(logging.DEBUG),
             )
+            await self.send(chat_id, "⚠️ ثبت درخواست سایت فعلاً ممکن نیست. کمی بعد دوباره تلاش کن.")
             return
         finally:
             try:
@@ -5756,7 +5790,7 @@ class BotService:
             check.reason_code or "ok",
             check.method,
         )
-        if not check.ok:
+        if not check.ok or (check.method != "none" and not check.session_ok):
             self._release_unverified_login_method(
                 login_wizard, site_name, chat_id, reason="site_session_test_failed"
             )
@@ -5768,7 +5802,8 @@ class BotService:
         try:
             from .credentials import mark_credentials_verified
 
-            mark_credentials_verified(self.store, check.site, chat_id=chat_id, method=check.method)
+            method = "web_session" if check.web_session_state == "logged_in" else check.method
+            mark_credentials_verified(self.store, check.site, chat_id=chat_id, method=method)
         except Exception:  # noqa: BLE001
             pass
         self._confirm_login_method_route(login_wizard, site_name, chat_id)
@@ -6021,7 +6056,7 @@ class BotService:
             )
             await self.send(chat_id, txt, referral_keyboard(stats["link"], stats["code"]))
         except Exception as exc:
-            await self.send(chat_id, f"⚠️ خطا در نمایش دعوت: {exc}")
+            await self._send_operation_unavailable(chat_id, "referral_display", exc)
 
     async def _cmd_ref_copy(self, chat_id: str, code: str) -> None:
         try:
@@ -6046,7 +6081,7 @@ class BotService:
                 },
             )
         except Exception as exc:
-            await self.send(chat_id, f"⚠️ {exc}")
+            await self._send_operation_unavailable(chat_id, "referral_copy", exc)
 
     # ── Subscription & ZarinPal ────────────────────────────────────────
     async def _ensure_account(self, chat_id: str) -> None:
@@ -6139,8 +6174,12 @@ class BotService:
                 payment_keyboard(payment.authority or "", url, gateway=gw),
             )
         except Exception as exc:
-            log.exception("buy failed")
-            await self.send(chat_id, f"❌ ساخت پرداخت ناموفق: {escape(str(exc))}\n\nراهنما: /zarinpal")
+            await self._send_operation_unavailable(
+                chat_id,
+                "payment_create",
+                exc,
+                message="⚠️ ساخت پرداخت فعلاً ممکن نشد. وضعیت پرداخت را از /payments بررسی کن و کمی بعد دوباره تلاش کن.",
+            )
 
     async def _cmd_verify(self, chat_id: str, authority: str) -> None:
         await self.send(chat_id, f"⏳ در حال بررسی پرداخت <code>{escape(authority)}</code> در زرین‌پال ...")
@@ -6193,8 +6232,11 @@ class BotService:
                 await self._cmd_account(chat_id)
             await db.dispose()
         except Exception as exc:
-            await self.send(
-                chat_id, f"❌ تأیید ناموفق: {escape(str(exc))}\nکد را چک کن یا دوباره /plans → خرید بزن."
+            await self._send_operation_unavailable(
+                chat_id,
+                "payment_verify",
+                exc,
+                message="⚠️ بررسی پرداخت انجام نشد. وضعیت را از /payments بررسی کن؛ در صورت نیاز دوباره /plans را باز کن.",
             )
 
     async def _cmd_account(self, chat_id: str) -> None:
@@ -6286,8 +6328,12 @@ class BotService:
                 await self.send(chat_id, status_card(card, plan, usage), self._menu_keyboard())
             await db.dispose()
         except Exception as exc:
-            log.debug("account failed", exc_info=True)
-            await self.send(chat_id, f"⚠️ نمایش حساب فعلاً ممکن نیست: {escape(str(exc))}")
+            await self._send_operation_unavailable(
+                chat_id,
+                "account_display",
+                exc,
+                message="⚠️ نمایش اطلاعات حساب فعلاً ممکن نیست. کمی بعد دوباره تلاش کن.",
+            )
 
     async def _cmd_zarinpal_guide(self, chat_id: str) -> None:
         from .subscriptions.zarinpal import ZarinpalClient
@@ -6331,7 +6377,7 @@ class BotService:
                     await self.send(chat_id, "\n".join(lines))
             await db.dispose()
         except Exception as exc:
-            await self.send(chat_id, f"⚠️ {escape(str(exc))}")
+            await self._send_operation_unavailable(chat_id, "payments_display", exc)
 
     # ------------------------------------------------------------------ misc
     @staticmethod

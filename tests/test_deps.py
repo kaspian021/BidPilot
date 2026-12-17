@@ -12,7 +12,7 @@ def test_install_command_targets_the_running_interpreter():
     command = deps.install_command("pypdf")
 
     assert sys.executable in command
-    assert "-m pip install" in command
+    assert "uv pip install" in command if deps.uv_available() else "-m pip install" in command
     assert "pypdf" in command
 
 

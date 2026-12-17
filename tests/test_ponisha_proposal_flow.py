@@ -130,7 +130,7 @@ async def test_page_without_a_form_routes_to_the_modal_flow(monkeypatch):
 
     class _Response:
         status_code = 200
-        text = TRIGGER_HTML
+        text = TRIGGER_HTML.replace("<body>", "<body><header><a href='/users/logout'>خروج</a></header>")
         url = "https://ponisha.ir/project/765964"
         headers = {"content-type": "text/html"}
 

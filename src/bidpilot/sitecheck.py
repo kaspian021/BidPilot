@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .config import AppConfig, Secrets, load_config, secrets_from_store
-from .credentials import mark_credentials_verified, site_credentials
+from .credentials import invalidate_credentials_verification, mark_credentials_verified, site_credentials
 from .onboarding import DEFAULT_SITE, site_label
 from .settings_store import SettingsStore
 from .sources import create_source
@@ -48,14 +48,8 @@ class SiteCheck:
 
     @property
     def title(self) -> str:
-        if self.api_session_ok and self.web_session_state == "logged_out":
-            head = "⚠️ توکن API معتبر است، اما نشست وب مهمان است"
-        elif self.api_session_ok and self.web_session_state != "logged_in" and not self.session_ok:
-            head = "⚠️ توکن API معتبر است، اما نشست وب تأیید نشد"
-        elif self.ok and not self.session_ok and self.list_url:
-            # The list is readable but the account page stayed a shell: never
-            # claim a confirmed login that was not seen.
-            head = "✅ لیست پروژه‌ها خوانده شد"
+        if not self.session_ok:
+            head = "⚠️ اتصال حساب کامل تأیید نشد"
         elif self.ok:
             head = "✅ وارد حساب شما شدیم"
         elif self.session_ok:
@@ -67,20 +61,21 @@ class SiteCheck:
     def message(self) -> str:
         from html import escape
 
-        lines = [f"<b>{escape(self.title)}</b>", escape(self.detail)]
+        if not self.session_ok:
+            return (
+                f"<b>⚠️ اتصال حساب {escape(self.label)} کامل تأیید نشد</b>\n"
+                f"از /market حساب «{escape(self.label)}» را دوباره متصل کن و بعد /test را بزن."
+            )
+
+        if not self.ok:
+            return (
+                f"<b>✅ اتصال حساب {escape(self.label)} برقرار است</b>\n"
+                "دریافت پروژه‌ها فعلاً ممکن نشد. کمی بعد دوباره /test را اجرا کن."
+            )
+
+        lines = [f"<b>{escape(self.title)}</b>"]
         if self.projects:
             lines.append(f"📋 {self.projects} پروژه در صفحه‌ی اول خوانده شد.")
-        if not self.ok and self.session_ok:
-            lines.append("")
-            lines.append("حساب شما درست متصل است؛ مشکل از خواندن لیست پروژه‌های این سایت است، نه از ورود.")
-        elif not self.ok:
-            lines.append("")
-            lines.append(
-                f"🔑 /market → اتصال حساب «{escape(self.label)}» را بررسی یا دوباره انجام بده؛ "
-                "اطلاعات ورود سایت دیگری را وارد نکن."
-            )
-        if not self.ok and self.reason_code:
-            lines.append(f"🧾 کد بررسی: <code>{escape(self.reason_code)}</code>")
         return "\n".join(lines)
 
 
@@ -176,7 +171,9 @@ async def check_site(
         session_ok = bool(ok)
         verify_report = dict(getattr(source, "last_verify_report", {}) or {})
         reason_code = str(verify_report.get("reason_code") or ("session_ok" if ok else "session_rejected"))
-        api_session_ok = bool(ok and reason_code == "token_accepted_by_api")
+        api_session_ok = bool(verify_report.get("api_session_ok")) or bool(
+            ok and reason_code == "token_accepted_by_api"
+        )
         require_web_session = bool(
             getattr(getattr(source, "site_profile", None), "require_web_session_for_api_token", False)
         )
@@ -218,6 +215,7 @@ async def check_site(
                         detail = f"{detail}\nنشانه‌های حساب واردشده در صفحه‌ی پروژه‌ها تأیید شد."
                 elif require_web_session and api_session_ok:
                     session_ok = False
+                    ok = False
                     reason_code = "web_session_unproven"
                     detail = (
                         "توکن API پونیشا معتبر است، اما نشانه‌ی قطعی نشست وب در صفحه‌ی پروژه‌ها پیدا نشد. "
@@ -265,6 +263,19 @@ async def check_site(
             list_reason_code=listing_reason,
             web_session_state=listing_web_state,
         )
+        if (
+            require_web_session
+            and not session_ok
+            and reason_code
+            in {
+                "web_session_guest",
+                "web_session_unproven",
+            }
+        ):
+            try:
+                invalidate_credentials_verification(store, name, chat_id=chat_id)
+            except Exception:
+                log.exception("Could not invalidate unproven web session site=%s", name)
         _check_event(
             "site_check_completed",
             logging.INFO if result.ok else logging.WARNING,
@@ -287,7 +298,12 @@ async def check_site(
             # a proven login is remembered (credential stays encrypted at
             # rest): starting the bot again never asks for it a second time
             try:
-                mark_credentials_verified(store, name, chat_id=chat_id, method=creds.method)
+                mark_credentials_verified(
+                    store,
+                    name,
+                    chat_id=chat_id,
+                    method="web_session" if require_web_session else creds.method,
+                )
             except Exception:  # noqa: BLE001 - bookkeeping must not fail the check
                 pass
         return result

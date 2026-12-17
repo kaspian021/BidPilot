@@ -170,7 +170,10 @@ _KNOWN: list[tuple[re.Pattern[str], str, str, str]] = [
 _CODE_TEXT = {
     "not_logged_in": "not_logged_in",
     "login_required": "نشست منقضی شده",
+    "web_session_guest": "not_logged_in",
+    "web_session_unproven": "not_logged_in",
     "listing_login_redirect": "نشست منقضی شده",
+    "no_tokens": "اعتبار کافی نیست",
     "captcha_detected": "captcha",
     "proposal_trigger_not_found": "proposal_trigger_not_found",
     "proposal_form_fields_missing": "proposal_form_fields_missing",

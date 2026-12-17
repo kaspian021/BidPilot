@@ -65,18 +65,62 @@ async def test_the_api_accepting_the_token_does_not_claim_a_web_session():
             200, json={"data": {"user_id": USER_ID, "username": "fixture-user", "type": "فریلنسر"}}
         )
     )
-    dashboard = respx.get(DASHBOARD).mock(return_value=httpx.Response(307))
     source = _source(make_token())
+    source._invalidate_expired_session = lambda: None
+    source.check_listing = lambda: _guest_listing()
+
+    ok, detail = await source.verify_session()
+
+    assert ok is False
+    assert me.called
+    assert "/market" in detail
+    assert source.last_verify_report.get("reason_code") == "web_session_guest"
+    assert source.last_verify_report.get("api_session_ok") is True
+    assert source.last_verify_report.get("user_id") == USER_ID
+    assert source._session_proven is False
+    await source.aclose()
+
+
+@respx.mock
+async def test_web_session_evidence_is_required_even_when_the_api_accepts_the_token():
+    respx.get(ME).mock(return_value=httpx.Response(200, json={"data": {"user_id": USER_ID}}))
+    source = _source(make_token())
+    source.check_listing = lambda: _logged_in_listing()
 
     ok, detail = await source.verify_session()
 
     assert ok is True
-    assert me.called and not dashboard.called
-    assert "API" in detail and "وب‌سایت" in detail
-    assert source.last_verify_report.get("reason_code") == "token_accepted_by_api"
-    assert source.last_verify_report.get("user_id") == USER_ID
-    assert source._session_proven is False
+    assert "نشست وب" in detail
+    assert source.last_verify_report.get("reason_code") == "web_session_logged_in"
+    assert source.last_verify_report.get("api_session_ok") is True
+    assert source._session_proven is True
     await source.aclose()
+
+
+async def _guest_listing():
+    from bidpilot.sources.html_market import ListingCheck
+
+    return ListingCheck(
+        True,
+        "16 projects",
+        16,
+        reason_code="listing_ok",
+        web_session_state="logged_out",
+        web_session_evidence="guest_header_pair",
+    )
+
+
+async def _logged_in_listing():
+    from bidpilot.sources.html_market import ListingCheck
+
+    return ListingCheck(
+        True,
+        "16 projects",
+        16,
+        reason_code="listing_ok",
+        web_session_state="logged_in",
+        web_session_evidence="control:خروج",
+    )
 
 
 @respx.mock

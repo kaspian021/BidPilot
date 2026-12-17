@@ -1,0 +1,34 @@
+# E-estekhdam (ای استخدام) — a job board.
+# Measured: the list is a JavaScript page (plain HTTP returns a «بارگذاری» shell),
+# so the list is rendered. Job links are /<code>-<slug>, a short code then the slug.
+
+base_url: "https://www.e-estekhdam.com"
+
+list:
+  path: "/jobs"
+  # paging URL not confirmed; leave empty until someone measures it
+  page_url_template: ""
+  job_link_regex: '^/k[a-z0-9]{3,}-'
+  render: true
+
+auth:
+  # measured sign-in link on the list page
+  login_url: "https://www.e-estekhdam.com/login"
+  timeout_seconds: 300
+  logged_in_markers: ['خروج', 'پنل کاربری', 'رزومه من']
+  logged_out_markers: ['ورود | ثبت نام', 'ورود']
+
+job:
+  # applying happens on the employer's own form; out of scope
+  live_apply: false
+
+detail:
+  # the job page title and body are drawn in the browser
+  render: true
+
+request_timeout_seconds: 45
+
+# the cards/links are drawn a few seconds after load; wait before reading
+render_wait_ms: 8000
+# measured: this site's page loads assets/scripts from more than one host
+render_same_site_only: false

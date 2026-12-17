@@ -48,23 +48,25 @@ def test_summary_never_leaks_the_secret(store):
     assert "top-secret" not in summary
     assert "کوکی" in summary
 
-    save_site_credentials(store, "karlancer", method="credentials", username="ali", password="pw")
+    save_site_credentials(
+        store, "karlancer", method="token", token="aaa.bbb.ccc", token_expires_at=4102444800
+    )
     cred_summary = site_credentials("karlancer", store).summary
-    assert "ali" in cred_summary
-    assert "pw" not in cred_summary
+    assert "توکن" in cred_summary
+    assert "aaa.bbb.ccc" not in cred_summary
 
 
-def test_username_password_site_switches_method_automatically(store):
+def test_a_password_from_an_old_store_is_not_a_login_method(store):
     store.update(
         {
-            "credentials.karlancer.method": "cookie",
-            "credentials.karlancer.username": "ali",
+            "credentials.karlancer.method": "credentials",
             "credentials.karlancer.password": "pw",
         }
     )
     creds = site_credentials("karlancer", store)
-    assert creds.method == "credentials"
-    assert creds.ready is True
+    assert creds.method == "cookie"
+    assert creds.ready is False
+    assert not hasattr(creds, "password")
 
 
 def test_legacy_parscoders_values_still_work(store):

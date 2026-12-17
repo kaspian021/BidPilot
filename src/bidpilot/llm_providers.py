@@ -358,7 +358,10 @@ async def verify_provider(
         await client.aclose()
 
     if response.status_code == 401:
-        return False, "❌ API key معتبر نیست — کلید رد شد (HTTP 401). مطمئن شوید کلید کامل و مربوط به همین سرویس است."
+        return (
+            False,
+            "❌ API key معتبر نیست — کلید رد شد (HTTP 401). مطمئن شوید کلید کامل و مربوط به همین سرویس است.",
+        )
     if response.status_code == 403:
         return (
             False,
@@ -368,11 +371,21 @@ async def verify_provider(
         )
     if response.status_code == 429:
         return False, "کلید معتبر است اما سهمیه‌ی رایگان همین لحظه پر شده؛ کمی بعد امتحان کنید."
-    if response.status_code == 404 or (response.status_code >= 400 and "model_not_found" in response.text.lower()) or (response.status_code >= 400 and "does not exist" in response.text.lower()):
+    if (
+        response.status_code == 404
+        or (response.status_code >= 400 and "model_not_found" in response.text.lower())
+        or (response.status_code >= 400 and "does not exist" in response.text.lower())
+    ):
         # Groq deprecated qwen/qwen3-32b on 2026-07-17 / 2026-08-16 — guide user to current catalog
-        return False, f"❌ مدل یافت نشد (model_not_found) — این مدل در {provider.id} منسوخ/در دسترس نیست (HTTP {response.status_code}): {response.text[:180]}. لطفاً مدل دیگری انتخاب کن (مثلاً openai/gpt-oss-120b یا openai/gpt-oss-20b) با /llm"
+        return (
+            False,
+            f"❌ مدل یافت نشد (model_not_found) — این مدل در {provider.id} منسوخ/در دسترس نیست (HTTP {response.status_code}): {response.text[:180]}. لطفاً مدل دیگری انتخاب کن (مثلاً openai/gpt-oss-120b یا openai/gpt-oss-20b) با /llm",
+        )
     if response.status_code >= 400:
-        return False, f"❌ API key معتبر نیست — سرویس خطا داد (HTTP {response.status_code}): {response.text[:180]}"
+        return (
+            False,
+            f"❌ API key معتبر نیست — سرویس خطا داد (HTTP {response.status_code}): {response.text[:180]}",
+        )
     try:
         data = response.json()
         text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")

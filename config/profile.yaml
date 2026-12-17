@@ -1,37 +1,22 @@
 # ============================================================================
-# پروفایل پیش‌فرض — تنها منبع ادعاهای متن پیشنهاد.
-# این فایل فقط «پیش‌فرض» است: اگر با «bidpilot setup» یا از تلگرام پروفایل را
-# وارد کنی، همان مقادیر (در data/settings.json) بر این فایل اولویت دارند.
-# راستگو باش؛ هر چیزی این‌جا می‌تواند در متن پیشنهاد بیاید.
+# Shared default profile — intentionally empty.
+# Every person's name, role, skills, tools, years and proof line live under
+# their own Telegram user id (users.<chat_id>.profile.*), never here.
+# A new user starts with zero skills and is asked to register them in the bot
+# («حساب‌های من» → «⚙️ تنظیمات پروفایل») or with `bidpilot setup`.
 # ============================================================================
 
-first_name: "محمد"                       # change me
-full_name: "محمد رضایی"                  # change me
-role: "برنامه‌نویس فول‌استک"
-years_experience: 5
-stack:
-  - "Python"
-  - "Django"
-  - "FastAPI"
-  - "React"
-  - "PostgreSQL"
-  - "Redis"
-  - "Docker"
-  - "Telegram Bot API"
-
-highlights:
-  - "چند ربات تلگرامی فروشگاهی با درگاه پرداخت و پنل مدیریت"
-  - "بک‌اند FastAPI برای دو اپلیکیشن موبایل"
-  - "سایت‌های وردپرسی با تمرکز روی سرعت و سئو"
-
-portfolio_url: ""                        # e.g. "https://github.com/username"
-signature: |
-  با احترام،
-  محمد رضایی
-
-tone: "حرفه‌ای، صمیمی، بدون اغراق"
-
-forbidden_claims:
-  - "تضمین رتبه یک گوگل"
-  - "پشتیبانی ۲۴ ساعته رایگان"
-  - "تخفیف ویژه"
+first_name: ""
+full_name: ""
+role: ""
+years_experience: 0
+stack: []
+skills: []
+fields: []
+highlights: []
+intro: ""
+proof: ""
+portfolio_url: ""
+signature: ""
+tone: ""
+default_amount: 0

@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- Saved shape of https://parscoders.com/project/621237/sample-slug (signed in):
+     the proposal form is already in the page, inside the offcanvas
+     .js-bid-send-parent, and the trigger only opens that offcanvas. -->
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <title>ساخت ربات تلگرام فروشگاهی | پارس‌کدرز</title>
+</head>
+<body>
+  <header>
+    <a href="/dashboard">داشبورد</a>
+    <a href="/coder/conversations">گفت‌وگوها</a>
+    <span class="user-name">علی اقبالی</span>
+  </header>
+  <main>
+    <h1>ساخت ربات تلگرام فروشگاهی</h1>
+    <div class="project-description">
+      ساخت ربات تلگرام برای فروشگاه با پنل مدیریت و درگاه پرداخت زرین‌پال.
+    </div>
+    <div class="project-budget">بودجه: ۵۰۰,۰۰۰ تا ۱,۵۰۰,۰۰۰ تومان</div>
+    <a href="/project/skills/python">Python</a>
+    <a href="/project/skills/woocommerce">WooCommerce</a>
+    <div class="employer">کارفرمای نمونه</div>
+    <button type="button" class="btn btn-primary" data-bs-toggle="offcanvas"
+            data-bs-target="#bidSendParent">ارسال پیشنهاد</button>
+
+    <div class="offcanvas offcanvas-end js-bid-send-parent" id="bidSendParent">
+      <form id="init_message_form" name="init_message" class="needs-validation" novalidate>
+        <input type="hidden" name="_token" value="csrf-token-abc123">
+        <label>مبلغ پیشنهاد</label>
+        <input type="text" name="bidAmount" value="" data-toman="1">
+        <input type="text" name="deadline" value="">
+        <input type="text" name="initEscrowPercent" value="">
+        <input type="text" name="expertGuaranteePercent" value="">
+        <input type="text" name="validDays" value="7">
+        <textarea name="message" placeholder="توضیحات"></textarea>
+        <input type="file" name="files[]">
+        <button type="button" id="bid_remove_btn">لغو پیشنهاد</button>
+        <button type="submit" id="msg_submit_btn" class="btn btn-success"
+                data-href="/conversation/ajax/bid-send/621237">ارسال پیشنهاد/ توضیح</button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

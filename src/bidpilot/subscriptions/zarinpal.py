@@ -29,7 +29,11 @@ class ZarinpalConfig:
 
     @property
     def payment_url_prefix(self) -> str:
-        return "https://sandbox.zarinpal.com/pg/StartPay/" if self.sandbox else "https://www.zarinpal.com/pg/StartPay/"
+        return (
+            "https://sandbox.zarinpal.com/pg/StartPay/"
+            if self.sandbox
+            else "https://www.zarinpal.com/pg/StartPay/"
+        )
 
 
 @dataclass
@@ -71,7 +75,7 @@ class ZarinpalClient:
     async def create_payment(self, req: PaymentRequest) -> PaymentCreateResult:
         if not self.config.merchant_id or self.config.merchant_id in {"test", "demo", "YOUR_MERCHANT_ID"}:
             # Simulated payment for dev / when merchant not configured
-            fake_auth = f"A00000000000000000000000000000{req.amount_toman%100:02d}"
+            fake_auth = f"A00000000000000000000000000000{req.amount_toman % 100:02d}"
             log.warning("ZarinPal merchant_id not set — returning simulated authority %s", fake_auth)
             return PaymentCreateResult(
                 ok=True,
@@ -123,7 +127,9 @@ class ZarinpalClient:
             # Simulated verify — succeed if authority looks like fake one
             log.warning("ZarinPal verify simulated for %s", authority)
             if authority.startswith("A000000000"):
-                return PaymentVerifyResult(ok=True, ref_id=f"SIM-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی‌شده")
+                return PaymentVerifyResult(
+                    ok=True, ref_id=f"SIM-{authority[-6:]}", code=100, message="تأیید شبیه‌سازی‌شده"
+                )
             return PaymentVerifyResult(ok=False, code=-1, message="Authority نامعتبر (حالت تست)")
 
         url = f"{self.config.base_url}/pg/v4/payment/verify.json"
@@ -143,16 +149,24 @@ class ZarinpalClient:
         code = d.get("code")
         # ZarinPal success codes: 100 (verified) , 101 (already verified)
         if code in (100, 101) and d.get("ref_id"):
-            return PaymentVerifyResult(ok=True, ref_id=str(d["ref_id"]), code=code, message=d.get("message") or "OK", card_pan=d.get("card_pan"))
+            return PaymentVerifyResult(
+                ok=True,
+                ref_id=str(d["ref_id"]),
+                code=code,
+                message=d.get("message") or "OK",
+                card_pan=d.get("card_pan"),
+            )
         err = data.get("errors") or d
         msg = str(err.get("message") or data.get("message") or "تأیید ناموفق")
-        return PaymentVerifyResult(ok=False, code=code, message=msg, ref_id=str(d.get("ref_id") or "") if d.get("ref_id") else None)
+        return PaymentVerifyResult(
+            ok=False, code=code, message=msg, ref_id=str(d.get("ref_id") or "") if d.get("ref_id") else None
+        )
 
     @staticmethod
     def setup_guide() -> str:
         return (
             "🔧 <b>راهنمای اتصال زرین‌پال</b>\n\n"
-            "۱) به <a href=\"https://www.zarinpal.com\">zarinpal.com</a> برو → ثبت‌نام (حقیقی با کد ملی/شماره شبا)\n"
+            '۱) به <a href="https://www.zarinpal.com">zarinpal.com</a> برو → ثبت‌نام (حقیقی با کد ملی/شماره شبا)\n'
             "۲) از پنل: <b>درگاه پرداخت → ایجاد درگاه → وب‌سرویس</b> → عنوان: BidPilot\n"
             "۳) دامنه موقت: <code>https://bidpilot.local</code> و شماره تماس خودت\n"
             "۴) پس از تأیید (چند ساعت)، از <b>تنظیمات درگاه → مرچنت‌کد</b> مقدار ۳۶ کاراکتری را کپی کن (مثلاً <code>xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</code>)\n"

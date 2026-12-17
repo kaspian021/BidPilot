@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shape of https://parscoders.com/project/rss (cheap list source). -->
+<rss version="2.0">
+  <channel>
+    <title>پارس‌کدرز — پروژه‌های جدید</title>
+    <link>https://parscoders.com/project/list</link>
+    <item>
+      <title>ساخت ربات تلگرام فروشگاهی</title>
+      <link>https://parscoders.com/project/621237</link>
+      <description>ربات سفارش‌گیری با پنل مدیریت. بودجه: ۵۰۰,۰۰۰ تا ۱,۵۰۰,۰۰۰ تومان</description>
+      <pubDate>Mon, 14 Dec 2026 08:00:00 +0330</pubDate>
+    </item>
+    <item>
+      <title>بات مدیریت درخواست‌ها</title>
+      <link>https://parscoders.com/project/621245/slug-here</link>
+      <description>سامانه‌ی مدیریت درخواست‌های واحد نظارت.</description>
+    </item>
+  </channel>
+</rss>

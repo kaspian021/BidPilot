@@ -132,6 +132,20 @@ def _service(env, api: FakeAPI) -> BotService:
     return BotService(env, api, config_path=CONFIG)
 
 
+def _seed_user_llm(env, *, profile_skipped: bool = False) -> None:
+    """Satisfy the current per-user onboarding gate without real network calls."""
+    env.update(
+        {
+            "users.777.llm.provider": "groq",
+            "users.777.llm.api_key": "test-key-123",
+            "users.777.llm.model": "openai/gpt-oss-120b",
+            "users.777.llm.verified": True,
+        }
+    )
+    if profile_skipped:
+        env.set("users.777.onboarding.profile_skipped", True)
+
+
 async def test_run_refuses_before_the_account_is_connected(env):
     api = FakeAPI()
     service = _service(env, api)
@@ -149,9 +163,14 @@ async def test_run_asks_for_confirmation_with_the_effective_settings(env, monkey
             "runtime.submit_mode": "dry_run",
             "proposal.tone": "رسمی و کوتاه",
             "pricing.bid_percent": 45,
-            "profile.full_name": "علی اقبالی",
+            "users.777.profile.full_name": "علی اقبالی",
+            "users.777.profile.first_name": "علی",
+            "users.777.profile.role": "برنامه‌نویس",
+            "users.777.profile.stack": ["Python", "Django"],
+            "users.777.profile.skills": ["Python", "Django"],
         }
     )
+    _seed_user_llm(env, profile_skipped=True)
     api = FakeAPI()
     service = _service(env, api)
 
@@ -191,9 +210,19 @@ async def test_post_setup_reports_the_login_and_offers_the_start_button(env, mon
     from bidpilot import bot as bot_module
 
     async def fake_check(*args, **kwargs):
-        return SiteCheck("parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", projects=12)
+        return SiteCheck(
+            "parscoders",
+            "پارس‌کدرز",
+            True,
+            "وارد حساب کاربری شدیم ✅",
+            projects=12,
+            session_ok=True,
+        )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
+    from bidpilot.sitepath.login_manager import LoginPathManager
+
+    monkeypatch.setattr(LoginPathManager, "is_available", lambda self, site: True)
     env.update({"marketplace.name": "parscoders", "credentials.parscoders.cookie": "PHPSESSID=x"})
     api = FakeAPI()
     service = _service(env, api)
@@ -219,7 +248,7 @@ async def test_post_setup_does_not_offer_start_when_login_fails(env, monkeypatch
 
     await service._post_setup("777")
 
-    assert "ورود به حساب انجام نشد" in " ".join(api.texts)
+    assert "اتصال حساب" in " ".join(api.texts)
     assert "/market" in " ".join(api.texts)
     assert api.sent[-1][2] is None
 
@@ -228,7 +257,14 @@ async def test_check_command_uses_the_site_check(env, monkeypatch):
     from bidpilot import bot as bot_module
 
     async def fake_check(*args, **kwargs):
-        return SiteCheck("ponisha", "پونیشا", True, "وارد حساب کاربری شدیم ✅", projects=5)
+        return SiteCheck(
+            "ponisha",
+            "پونیشا",
+            True,
+            "وارد حساب کاربری شدیم ✅",
+            projects=5,
+            session_ok=True,
+        )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
     env.set("marketplace.name", "ponisha")
@@ -246,7 +282,13 @@ async def test_check_command_uses_the_site_check(env, monkeypatch):
 # ---------------------------------------------------------------------------
 async def test_resume_pdf_in_the_chat_builds_the_profile(env, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    env.update({"marketplace.name": "mock", "profile.source": "resume"})
+    env.update({"marketplace.name": "mock"})
+    _seed_user_llm(env)
+
+    async def no_provider(store, chat_id=None):
+        return None, None
+
+    monkeypatch.setattr("bidpilot.profile_import._provider_for_user", no_provider)
     resume = make_pdf(
         [
             "Ali Eghbali",
@@ -266,15 +308,16 @@ async def test_resume_pdf_in_the_chat_builds_the_profile(env, tmp_path, monkeypa
 
     await service.handle_update(document("resume-file"))
 
-    assert env.get("profile.full_name") == "Ali Eghbali"
-    assert env.get("profile.years_experience") == 5
-    assert "Flutter" in env.get_list("profile.stack")
+    assert env.get("users.777.profile.full_name") == "Ali Eghbali"
+    assert env.get("users.777.profile.years_experience") == 5
+    assert "Flutter" in env.get_list("users.777.profile.stack")
     assert any("پروفایل استخراج‌شده" in text for text in api.texts)
     assert any("github.com/kaspian021" in text for text in api.texts)
 
 
 async def test_non_pdf_upload_is_refused(env):
-    env.update({"marketplace.name": "mock", "profile.source": "resume"})
+    env.update({"marketplace.name": "mock"})
+    _seed_user_llm(env)
     api = FakeAPI()
     service = _service(env, api)
     await service.handle_command("777", "/profile")
@@ -397,3 +440,67 @@ async def test_automation_on_report_does_not_stop_when_javascript_is_required(en
 
     assert not stopper.stopped
     assert notes == []
+
+
+async def test_run_reports_go_only_to_the_chat_that_started_it(env, tmp_path, monkeypatch):
+    """Every allowed chat used to receive every other user's bid reports."""
+    import bidpilot.automation as automation_module
+
+    monkeypatch.chdir(tmp_path)
+    env.set("telegram.chat_ids", ["111", "222"])
+    env.update({"marketplace.name": "parscoders", "runtime.submit_mode": "dry_run"})
+    seen_cfgs = []
+
+    class FakeApp:
+        def __init__(self, cfg):
+            self.config = cfg
+            self.sources = {}
+
+        async def setup(self):
+            return None
+
+        async def close(self):
+            return None
+
+    def fake_build(cfg, *args):
+        seen_cfgs.append(list(cfg.notifications.chat_ids))
+        return FakeApp(cfg)
+
+    monkeypatch.setattr(automation_module, "build_application", fake_build)
+
+    class IdleScheduler:
+        def __init__(self, *args, **kwargs):
+            self.interval = 1
+
+        async def run_forever(self):
+            return None
+
+        def request_stop(self):
+            return None
+
+    monkeypatch.setattr(automation_module, "Scheduler", IdleScheduler)
+    delivered = []
+
+    async def notify(text, chat_id=None):
+        delivered.append((text, chat_id))
+
+    automation = Automation(store=env, config_path=CONFIG, notify=notify)
+    ok, _ = await automation.start(chat_id="222")
+    assert ok
+    await automation._task
+    assert seen_cfgs[0] == ["222"]  # the Telegram notifier is built for the starter only
+
+    await automation._say("hello")
+    assert delivered == [("hello", "222")]
+
+
+async def test_a_notify_callback_without_chat_id_still_works(env):
+    notes = []
+
+    async def old_style(text):
+        notes.append(text)
+
+    automation = Automation(store=env, config_path=CONFIG, notify=old_style)
+    automation._owner_chat_id = "222"
+    await automation._say("hi")
+    assert notes == ["hi"]

@@ -14,13 +14,15 @@ def test_repo_config_loads():
     assert config.runtime.submit_mode in ("dry_run", "live")
     assert config.pricing["strategy"] == "midpoint_round"
     assert any(source.type == "parscoders" for source in config.sources)
-    assert config.profile.full_name
+    # The shared default profile is empty; every person fills their own.
+    assert config.profile.full_name == ""
 
 
 def test_profile_file_loads():
     profile = Profile(**load_yaml(ROOT / "config" / "profile.yaml"))
-    assert profile.stack
-    assert profile.intro_line()
+    assert profile.stack == [] and profile.skills == []
+    assert profile.intro_line() == ""
+    assert any("مهارتی ثبت نشده" in issue for issue in profile.problems())
 
 
 def test_deep_merge():
@@ -38,7 +40,7 @@ def test_create_source_reads_parscoders_yaml_defaults():
     config = load_config(ROOT / "config" / "config.yaml")
     source = create_source("parscoders", {}, config, Secrets())
     assert source.base_url == "https://parscoders.com"
-    assert source.settings["list"]["path"] == "/project"
+    assert source.settings["list"]["path"] == "/project/list"
 
 
 def make_project(**kwargs) -> Project:
@@ -98,6 +100,11 @@ def test_go_live_writes_local_override(tmp_path, monkeypatch):
         (ROOT / "config" / "profile.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )
     monkeypatch.chdir(tmp_path)
+    # This test checks the default relative location, so undo the shared isolation override.
+    monkeypatch.delenv("BIDPILOT_SETTINGS_FILE", raising=False)
+    from bidpilot.settings_store import reset_store_cache
+
+    reset_store_cache()
 
     runner = CliRunner()
     result = runner.invoke(app, ["go-live", "-c", str(config_dir / "config.yaml"), "--off"])

@@ -16,6 +16,15 @@ from bidpilot.models import Budget, Project, Proposal, SubmissionResult, Submiss
 from bidpilot.sources.base import SourceError
 from bidpilot.sources.parscoders.adapter import ParscodersSource
 
+
+@pytest.fixture(autouse=True)
+def _allow_adapter_contract_tests_to_reach_the_http_form(monkeypatch):
+    """These tests cover the adapter's HTTP/form contract, not the login-path gate."""
+    from bidpilot.sources.html_market import HtmlMarketSource
+
+    monkeypatch.setattr(HtmlMarketSource, "_verified_login_gate", lambda self: (True, ""))
+
+
 FIXTURES = Path(__file__).parent / "fixtures"
 LIST_HTML = (FIXTURES / "sample_list.html").read_text(encoding="utf-8")
 PROJECT_HTML = (FIXTURES / "sample_project.html").read_text(encoding="utf-8")
@@ -30,12 +39,18 @@ def make_config() -> AppConfig:
 
 
 def make_source(**settings) -> ParscodersSource:
+    # These tests cover the HTTP/form contract; proposal text rules are tested in test_site_parity.py.
+    settings.setdefault("proposal", {"validation": {"min_description_chars": 0}})
+    # The real POST is gated behind this flag; these tests exercise that POST.
+    bid = dict(settings.get("bid") or {})
+    bid.setdefault("live_submit", True)
+    settings["bid"] = bid
     return ParscodersSource(settings=settings, config=make_config(), secrets=Secrets(_env_file=None))
 
 
 @respx.mock
 async def test_fetch_projects_from_listing():
-    respx.get("https://parscoders.com/project").mock(return_value=httpx.Response(200, text=LIST_HTML))
+    respx.get("https://parscoders.com/project/list").mock(return_value=httpx.Response(200, text=LIST_HTML))
     source = make_source()
 
     projects = await source.fetch_projects()
@@ -47,7 +62,7 @@ async def test_fetch_projects_from_listing():
 
 @respx.mock
 async def test_fetch_enriches_from_detail_page():
-    respx.get("https://parscoders.com/project").mock(return_value=httpx.Response(200, text=LIST_HTML))
+    respx.get("https://parscoders.com/project/list").mock(return_value=httpx.Response(200, text=LIST_HTML))
     detail_route = respx.get(url__regex=r"https://parscoders\.com/project/\d+").mock(
         return_value=httpx.Response(200, text=PROJECT_HTML)
     )
@@ -265,7 +280,7 @@ async def test_submit_bid_handles_expired_session():
 
 @respx.mock
 async def test_healthcheck_reports_when_selectors_find_nothing():
-    respx.get("https://parscoders.com/project").mock(
+    respx.get("https://parscoders.com/project/list").mock(
         return_value=httpx.Response(200, text="<html><body>هیچ پروژه‌ای نیست</body></html>")
     )
     source = make_source()
@@ -359,7 +374,7 @@ async def test_get_html_reports_exception_type_when_transport_error_message_is_e
 
 @respx.mock
 async def test_detail_html_is_cached_between_poll_cycles():
-    list_route = respx.get("https://parscoders.com/project").mock(
+    list_route = respx.get("https://parscoders.com/project/list").mock(
         return_value=httpx.Response(200, text=LIST_HTML)
     )
     detail_route = respx.get(url__regex=r"https://parscoders[.]com/project/[0-9]+").mock(

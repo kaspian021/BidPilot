@@ -20,6 +20,10 @@ class SourceError(RuntimeError):
     pass
 
 
+class TransientSourceError(SourceError):
+    """A temporary transport or service failure; retry later without invalidating auth."""
+
+
 class AuthenticationRequiredError(SourceError):
     """The stored marketplace session is missing/expired — the user must log in again.
 

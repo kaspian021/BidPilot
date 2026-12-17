@@ -325,7 +325,9 @@ def bot(
             )
             raise typer.Exit(code=1) from exc
         except (KeyboardInterrupt, asyncio.CancelledError):
-            pass
+            from . import obs
+
+            obs.set_stop_reason("keyboard_interrupt")
         finally:
             if automation.running:
                 await automation.stop()
@@ -350,6 +352,364 @@ def sources_cmd(config: str = CONFIG_OPTION) -> None:
     for name in sorted(registered | set(configured)):
         table.add_row(name, "✅" if name in registered else "—", "✅" if configured.get(name) else "—")
     console.print(table)
+
+
+@app.command("site-scaffold")
+def site_scaffold_cmd(site_id: str) -> None:
+    """ساخت اسکلت مسیر اختصاصی برای سایتِ پذیرفته‌شده (بعد از تأیید در پنل ادمین)."""
+    from pathlib import Path
+
+    from . import sources as sources_pkg
+    from .site_registry import get_site_registry
+    from .site_requests import scaffold_site_package
+
+    record = get_site_registry().get(site_id)
+    if not record:
+        console.print(f"[red]درخواستی با شناسه {site_id} پیدا نشد.[/red]")
+        raise typer.Exit(1)
+    if record.get("status") not in {"in_integration", "pending_review"}:
+        console.print("[yellow]این درخواست در مرحلهٔ طراحی مسیر نیست.[/yellow]")
+        raise typer.Exit(1)
+    try:
+        created = scaffold_site_package(record, Path(sources_pkg.__file__).parent)
+    except FileExistsError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    for path in created:
+        console.print(f"✅ {path}")
+    console.print("حالا آداپتر/کانفیگ را کامل کن، سپس در پنل ادمین «شروع آزمون» را بزن.")
+
+
+@app.command("probe-page")
+def probe_page_cmd(
+    url: str,
+    cookie: str = typer.Option("", "--cookie", help="اختیاری: هدر Cookie (چاپ نمی‌شود)"),
+) -> None:
+    """بررسی اینکه بودجه/قیمت یک صفحه در HTML سرور هست یا فقط بعد از اجرای جاوااسکریپت ساخته می‌شود."""
+    import json as _json
+    import re as _re
+
+    import httpx
+
+    headers = {"User-Agent": "Mozilla/5.0 BidPilot-probe", "Accept-Language": "fa-IR,fa;q=0.9"}
+    if cookie:
+        headers["Cookie"] = cookie
+    resp = httpx.get(url, headers=headers, follow_redirects=True, timeout=30.0)
+    html = resp.text
+    console.print(f"وضعیت: {resp.status_code} — حجم HTML: {len(html)} نویسه — آدرس نهایی: {resp.url}")
+    amounts = _re.findall(r"\d{1,3}(?:,\d{3})+\s*(?:تومان|ریال)?", html)
+    console.print(f"مبلغ‌های متنی در HTML (مثل 60,000,000): {len(amounts)} → {sorted(set(amounts))[:8]}")
+    m = _re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, _re.S)
+    if not m:
+        console.print("__NEXT_DATA__: ندارد (داده‌ها بعد از بارگذاری با API می‌آیند)")
+        return
+    try:
+        data = _json.loads(m.group(1))
+    except ValueError:
+        console.print("__NEXT_DATA__: هست ولی JSON معتبر نیست")
+        return
+    console.print(f"__NEXT_DATA__: دارد ({len(m.group(1))} نویسه)")
+    hits: list[tuple[str, object]] = []
+
+    def walk(node, path=""):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                where = f"{path}.{key}" if path else str(key)
+                if _re.search(r"budget|price|amount|cost|min|max|bid", str(key), _re.I) and isinstance(
+                    value, (int, float, str)
+                ):
+                    hits.append((where, value))
+                walk(value, where)
+        elif isinstance(node, list):
+            for i, value in enumerate(node[:30]):
+                walk(value, f"{path}[{i}]")
+
+    walk(data)
+    for where, value in hits[:40]:
+        console.print(f"  {where} = {str(value)[:60]}")
+    if not hits:
+        console.print("  هیچ فیلد شبیه بودجه/قیمت در __NEXT_DATA__ نیست.")
+
+
+@app.command("check-form")
+def check_form_cmd(
+    project: str = typer.Option(..., "--project", "-p", help="نشانی کامل صفحه‌ی یک پروژه"),
+    site: str | None = typer.Option(None, "--site", "-s", help="سایت (پیش‌فرض: سایت فعال)"),
+    config: str = CONFIG_OPTION,
+    headless: bool = typer.Option(True, "--headless/--headed", help="نمایش مرورگر"),
+    timeout: int = typer.Option(45, "--timeout", help="مهلت بازشدن صفحه (ثانیه)"),
+) -> None:
+    """خواندن فرم پیشنهاد یک پروژه در مرورگر — بدون هیچ کلیک ثبت.
+
+    فقط این چهار چیز چاپ می‌شود: نشانی صفحه، بازشدن پنجره، نام فیلدها و متن
+    دکمه‌ی ثبت. دکمه‌ی نهایی هرگز فشرده نمی‌شود.
+
+    مثال:
+      python -m bidpilot check-form --site ponisha --project https://ponisha.ir/project/765971
+    """
+    from urllib.parse import urlsplit
+
+    from . import form_check
+    from .config import get_secrets
+    from .sources import available_sources, create_source
+
+    cfg = _load(config)
+    name = site or _active_site(get_store())
+    if name not in available_sources():
+        raise typer.BadParameter(f"سایت «{name}» ثبت نشده است. یکی از: {', '.join(available_sources())}")
+    target = (project or "").strip()
+    parsed = urlsplit(target)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise typer.BadParameter("نشانی پروژه باید کامل و با https:// شروع شود.")
+    settings = _site_settings(cfg, name)
+    source = create_source(name, settings, cfg, get_secrets())
+    base = urlsplit(str(getattr(source, "base_url", "") or "")).hostname or ""
+    if base and (parsed.hostname or "").casefold() != base.casefold():
+        raise typer.BadParameter(f"این نشانی به دامنه‌ی «{name}» ({base}) تعلق ندارد.")
+
+    async def main() -> dict[str, Any]:
+        try:
+            return await form_check.collect_snapshot(
+                target,
+                source.site_profile,
+                headless=headless,
+                timeout_ms=max(10, int(timeout)) * 1000,
+            )
+        finally:
+            await source.aclose()
+
+    snapshot = _run(main())
+    for line in form_check.report_lines(snapshot):
+        console.print(line, markup=False)
+
+
+@app.command("login")
+def login_cmd(
+    site: str | None = typer.Option(None, "--site", "-s", help="سایت (پیش‌فرض: سایت فعال)"),
+    config: str = CONFIG_OPTION,
+    headed: bool = typer.Option(True, "--headed/--headless", help="نمایش پنجرهٔ مرورگر"),
+    user: str = typer.Option("local", "--user", help="شناسهٔ کاربر محلی برای جدا بودن فایل نشست"),
+    timeout: int | None = typer.Option(None, "--timeout", help="مهلت ورود (ثانیه)"),
+) -> None:
+    """بازکردن صفحهٔ ورود واقعی سایت و ذخیرهٔ نشست پس از ورود خودِ کاربر.
+
+    رمز، کد پیامکی و شماره هرگز خوانده یا ذخیره نمی‌شود؛ فقط کوکی/توکن نشست
+    در پوشهٔ داده‌ها (git-ignored) برای همین کاربر نگه داشته می‌شود.
+
+    مثال:
+      python -m bidpilot login --site parscoders --headed
+    """
+    from .login_service import login_and_save
+
+    cfg = _load(config)
+    name = site or _active_site(get_store())
+    if name not in available_sources():
+        raise typer.BadParameter(f"سایت «{name}» ثبت نشده است. یکی از: {', '.join(available_sources())}")
+
+    async def main():
+        return await login_and_save(
+            name,
+            user,
+            config=cfg,
+            secrets=get_secrets(),
+            store=get_store(),
+            headed=headed,
+            timeout_seconds=float(timeout) if timeout else None,
+        )
+
+    outcome = _run(main())
+    console.print(outcome.message, markup=False)
+    if outcome.ok:
+        # soft_wrap: the path must stay copy-paste whole, never broken mid-word.
+        console.print(f"مسیر فایل نشست: {outcome.storage_path}", markup=False, soft_wrap=True)
+        console.print("رمز، کد پیامکی و شماره هرگز دیده نشد و ذخیره نشد.", markup=False)
+    else:
+        console.print("هیچ چیزی ذخیره نشد. می‌توانی دوباره تلاش کنی.", markup=False)
+    from .login_log import login_log_path
+
+    console.print(f"📎 لاگ کامل این ورود: {login_log_path()}", markup=False)
+    if not outcome.ok:
+        from .login_log import tail as login_tail
+
+        lines = login_tail(6)
+        if lines:
+            console.print("آخرین وضعیت از لاگ:", markup=False)
+            for line in lines:
+                console.print(line, markup=False, soft_wrap=True)
+        raise typer.Exit(code=1)
+
+
+def _job_board_settings(cfg: AppConfig, name: str) -> dict[str, Any]:
+    """YAML defaults of a job board, merged with the ``jobs`` entry in config."""
+    from .sources.jobs_api import get_job_board_class, load_yaml, merge_settings
+
+    cls = get_job_board_class(name)
+    defaults = load_yaml(Path(cls.config_file))
+    entry = cfg.job_source(name)
+    merged = merge_settings(defaults, (entry.settings if entry else {}) or {})
+    if not merged.get("base_url") and getattr(cls, "default_base_url", ""):
+        merged["base_url"] = cls.default_base_url
+    return merged
+
+
+@app.command("jobs")
+def jobs_cmd(
+    site: str = typer.Option(..., "--site", "-s", help="سایت کاریابی (مثلاً jobvision)"),
+    user: str | None = typer.Option(None, "--user", help="شناسهٔ تلگرام کاربر؛ پیش‌فرض: پروفایل مشترک"),
+    limit: int = typer.Option(10, "--limit", "-n", help="حداکثر تعداد آگهی"),
+    config: str = CONFIG_OPTION,
+) -> None:
+    """خواندن آگهی‌های یک سایت کاریابی و چاپ موارد هم‌خوان با مهارت‌های کاربر.
+
+    فقط خواندن و امتیازدهی است؛ هیچ رزومه یا درخواستی ارسال نمی‌شود.
+    هر آگهی در یک خط: عنوان | شرکت | شهر | نشانی | امتیاز | مهارت‌های هم‌خوان
+
+    مثال:
+      python -m bidpilot jobs --site jobvision --user 123456789 --limit 10
+    """
+    from .job_match import match_jobs, skills_for_user
+    from .sources.jobs_api import available_job_boards, create_job_board
+
+    cfg = _load(config)
+    name = str(site or "").strip().lower()
+    if name not in available_job_boards():
+        raise typer.BadParameter(
+            f"سایت کاریابی «{name}» ثبت نشده است. یکی از: {', '.join(available_job_boards())}"
+        )
+    entry = cfg.job_source(name)
+    if entry is not None and not entry.enabled:
+        raise typer.BadParameter(f"سایت کاریابی «{name}» در بخش jobs غیرفعال است.")
+
+    store = get_store()
+    from .profile_store import owner_chat_id
+
+    user = user or owner_chat_id(store) or "local"
+    skills = skills_for_user(store, user)
+    if not skills:
+        raise typer.BadParameter("اول مهارت‌هات رو ثبت کن؛ از «⚙️ تنظیمات پروفایل» در ربات یا bidpilot setup.")
+
+    settings = _job_board_settings(cfg, name)
+    board = create_job_board(name, settings)
+
+    async def main():
+        try:
+            return await board.fetch_jobs(max(1, int(limit)))
+        finally:
+            await board.aclose()
+
+    listings = _run(main())
+    if not listings:
+        console.print(
+            "آگهی‌ای خوانده نشد. اگر سایت صفحهٔ بررسی ربات نشان داده باشد، فقط همان وضعیت لاگ شد.",
+            markup=False,
+        )
+        return
+    for item in match_jobs(listings, skills)[: max(1, int(limit))]:
+        job = item.job
+        console.print(
+            f"{job.title} | {job.company or '-'} | {job.city or '-'} | {job.url} | {item.score} | "
+            + (", ".join(item.matched) or "-"),
+            markup=False,
+            soft_wrap=True,
+        )
+
+
+@app.command("draft")
+def draft_cmd(
+    site: str | None = typer.Option(None, "--site", "-s", help="سایت (پیش‌فرض: سایت فعال)"),
+    project: str = typer.Option(..., "--project", "-p", help="نشانی کامل صفحه‌ی پروژه"),
+    user: str | None = typer.Option(None, "--user", help="شناسهٔ کاربر؛ پیش‌فرض: صاحب ربات"),
+    copy: bool = typer.Option(False, "--copy", help="فقط متن آماده‌ی کپی (بدون رنگ و قاب)"),
+    config: str = CONFIG_OPTION,
+) -> None:
+    """نوشتن یک پیش‌نویس فارسی چهاربخشی برای یک پروژه — بدون ارسال.
+
+    متن ساده چاپ می‌شود تا همان را کپی کنی. زیر متن، مبلغ و روزها و اعتبار و
+    درصدها هر کدام در یک خط برچسب‌دار می‌آیند. هیچ فرمی پر نمی‌شود و هیچ
+    دکمه‌ای فشرده نمی‌شود.
+
+    مثال:
+      python -m bidpilot draft --site parscoders --project https://parscoders.com/project/621237 --copy
+    """
+    from .proposals.writer import suggest_price_and_time, write_draft
+    from .sources import create_source
+
+    cfg = _load(config)
+    name = site or _active_site(get_store())
+    if name not in available_sources():
+        raise typer.BadParameter(f"سایت «{name}» ثبت نشده است. یکی از: {', '.join(available_sources())}")
+    target = (project or "").strip()
+    if not target:
+        raise typer.BadParameter("نشانی پروژه را بده: --project https://…")
+    settings = _site_settings(cfg, name)
+    source = create_source(name, settings, cfg, get_secrets())
+
+    async def main():
+        try:
+            projects = await source.fetch_projects()
+            found = next(
+                (
+                    item
+                    for item in projects
+                    if target
+                    in {str(getattr(item, "url", "") or ""), str(getattr(item, "external_id", "") or "")}
+                    or str(getattr(item, "url", "") or "").rstrip("/") == target.rstrip("/")
+                ),
+                None,
+            )
+            if found is None:
+                raise typer.BadParameter(
+                    "این پروژه در فهرست فعلی سایت نبود. نشانی را چک کن یا کمی بعد دوباره تلاش کن."
+                )
+            enrich = getattr(source, "enrich_project", None)
+            if callable(enrich):
+                try:
+                    found = await enrich(found)
+                except Exception:  # noqa: BLE001 - the list card is enough
+                    pass
+            return found
+        finally:
+            await source.aclose()
+
+    item = _run(main())
+    from .profile_store import owner_chat_id, user_profile
+
+    profile = user_profile(get_store(), user or owner_chat_id(get_store()) or "local")
+    suggestion = suggest_price_and_time(item, settings, profile)
+    bid = settings.get("bid") or {}
+    try:
+        draft = write_draft(
+            item,
+            profile,
+            suggestion,
+            valid_days=int(bid.get("valid_days") or 7),
+            escrow_percent=int(bid.get("escrow_percent") or 0),
+            guarantee_percent=int(bid.get("guarantee_percent") or 0),
+            site=name,
+        )
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from exc
+
+    from .text import to_persian_digits
+
+    console.print(draft.text, markup=False, soft_wrap=True)
+    console.print("", markup=False)
+    fields = [
+        (
+            "مبلغ",
+            to_persian_digits(f"{draft.amount:,}".replace(",", "٬")) + " تومان"
+            if draft.amount > 0
+            else "ثبت نشده — خودت در فرم بگذار",
+        ),
+        ("مدت تحویل", to_persian_digits(f"{draft.days}") + " روز"),
+        ("اعتبار پیشنهاد", to_persian_digits(f"{draft.valid_days}") + " روز"),
+        ("سپرده", to_persian_digits(f"{draft.escrow_percent}") + "٪"),
+        ("تضمین", to_persian_digits(f"{draft.guarantee_percent}") + "٪"),
+    ]
+    for label, value in fields:
+        console.print(f"{label}: {value}", markup=False, soft_wrap=True)
+    _ = copy  # both modes print plain text; the flag stays for a familiar command
 
 
 @app.command()
@@ -594,6 +954,19 @@ def selftest(
             cfg.sources = [SourceConfig(type="mock", settings={})]
             cfg.llm.enabled = False
             cfg.notifications.enabled = False
+            if not cfg.profile.skills_all:
+                # A clearly temporary test identity; never a real user's data.
+                from .config import Profile
+
+                cfg.profile = Profile(
+                    first_name="کاربر",
+                    full_name="کاربر تست",
+                    role="تست",
+                    stack=["نمونه"],
+                    skills=["نمونه"],
+                    default_amount=2_000_000,
+                )
+                cfg.pricing["default_amount"] = 2_000_000
 
         add(
             "تنظیمات ذخیره‌شده",
@@ -739,7 +1112,9 @@ def selftest(
                     flt = application.filter_preview()
                     pricing = PricingConfig(**cfg.pricing).build()
                     for project in projects[: max(1, limit * 5)]:
-                        if not flt.evaluate(project):
+                        # nothing is submitted here: a missing budget must not
+                        # block the safety-proof proposal (e.g. Ponisha)
+                        if not flt.evaluate(project, defer_budget=True):
                             continue
                         price = pricing.price(project, project.budget)
                         if price is None:
@@ -978,7 +1353,8 @@ def preview(
         generator: ProposalGenerator = application.generator  # type: ignore[assignment]
         console.print(f"[bold]{len(projects)}[/bold] پروژه از منبع [cyan]{name}[/cyan] دریافت شد.\n")
         for project in projects[:limit]:
-            if not application.filter_preview().evaluate(project):
+            # preview never submits — a missing budget must not block it
+            if not application.filter_preview().evaluate(project, defer_budget=True):
                 console.print(f"[yellow]رد شد (فیلتر):[/yellow] {project.title}")
                 continue
             pr = pricing.price(project, project.budget)
@@ -1527,3 +1903,116 @@ def telegram_test(config: str = CONFIG_OPTION) -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     app()
+
+
+@app.command("logs")
+def logs_cmd(
+    mode: str = typer.Argument("digest", help="digest | errors | tail | write"),
+    lines: int = typer.Option(60, "--lines", "-n", help="tail: number of events"),
+    all_runs: bool = typer.Option(False, "--all", help="include earlier runs"),
+) -> None:
+    """Diagnosis report from data/logs/events.jsonl (give this to the developer)."""
+    from .digest import build_digest, read_events, write_digest
+
+    rows = read_events(last_run_only=not all_runs)
+    if mode == "write":
+        path = write_digest()
+        typer.echo(f"written: {path}")
+    elif mode == "errors":
+        bad = [r for r in rows if r.get("level") in ("ERROR", "CRITICAL", "WARNING")]
+        for r in bad[-lines:]:
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or r.get('error') or r.get('reason') or ''} {r.get('ctx') or ''}"
+            )
+    elif mode == "tail":
+        for r in rows[-lines:]:
+            typer.echo(
+                f"{r.get('ts')} {r.get('level'):8} {r.get('event')} {r.get('msg') or ''} {r.get('ctx') or ''}"
+            )
+    else:
+        typer.echo(build_digest(rows))
+
+
+@app.command("login-probe")
+def login_probe(
+    target: str = typer.Argument(
+        ..., help="site key (ponisha, parscoders, karlancer, ...) or a login-page URL"
+    ),
+    save: str = typer.Option("", "--save", help="also write the report to this JSON file"),
+) -> None:
+    """Describe a site's login page (structure only: no cookies, no values) for diagnosis."""
+    import asyncio
+    import json as _json
+    from urllib.parse import urlsplit
+
+    from .sitepath.login_manager import site_login_target
+
+    if target.startswith(("http://", "https://")):
+        parts = urlsplit(target)
+        base_url, login_url = f"{parts.scheme}://{parts.netloc}", target
+    else:
+        base_url, login_url = site_login_target(target)
+
+    async def probe() -> dict:
+        from playwright.async_api import async_playwright
+
+        from .sitepath import login_learner as ll
+        from .sitepath.login_runner import same_site
+        from .sources import browser_submit as bs
+
+        report: dict = {"login_url": login_url, "external_hosts": [], "forms": []}
+        async with async_playwright() as pw:
+            browser = await bs.launch_browser(pw)
+            if browser is None:
+                report["error"] = "no browser (python -m playwright install chromium)"
+                return report
+            try:
+                context = await browser.new_context(locale="fa-IR")
+                await bs._block_page_noise(context)
+                seen: set[str] = set()
+
+                async def guard(route):
+                    host = urlsplit(route.request.url).hostname or ""
+                    if not same_site(route.request.url, base_url):
+                        seen.add(f"{host} ({route.request.resource_type})")
+                        await route.abort()
+                    else:
+                        await route.continue_()
+
+                await context.route("**/*", guard)
+                page = await context.new_page()
+                nav = await page.goto(login_url, wait_until="commit", timeout=30_000)
+                await bs._settle_page(page)
+                report.update(
+                    status=nav.status if nav else None,
+                    final_url=str(page.url),
+                    same_site=same_site(str(page.url), base_url),
+                    captcha_detected=await ll.has_captcha(page),
+                    title=(await page.title())[:80],
+                )
+                report["forms"] = await page.evaluate(
+                    """() => [...document.querySelectorAll('form')].map(f => ({
+                        action: f.getAttribute('action') || '', method: f.getAttribute('method') || '(none)',
+                        target: f.getAttribute('target') || '',
+                        inputs: [...f.querySelectorAll('input,textarea,select')].filter(e => e.type !== 'hidden').map(e =>
+                          ({type: e.type || e.tagName.toLowerCase(), name: e.name || '', id: e.id || '', ph: (e.placeholder || '').slice(0, 30)})),
+                        buttons: [...f.querySelectorAll('button,input[type=submit]')].map(b => (b.innerText || b.value || '').trim().slice(0, 30))
+                    }))"""
+                )
+                report["formless_inputs"] = await page.evaluate(
+                    "() => [...document.querySelectorAll('input')].filter(e => !e.form && e.type !== 'hidden').map(e => ({type: e.type, name: e.name, id: e.id}))"
+                )
+                report["captcha_iframes"] = await page.evaluate(
+                    "() => [...document.querySelectorAll('iframe')].map(i => (i.src || '').slice(0, 80)).filter(Boolean)"
+                )
+            finally:
+                await browser.close()
+            report["external_hosts"] = sorted(seen)
+        return report
+
+    result = asyncio.run(probe())
+    text = _json.dumps(result, ensure_ascii=False, indent=2)
+    typer.echo(text)
+    if save:
+        Path(save).write_text(text, encoding="utf-8")
+        typer.echo(f"saved: {save}")

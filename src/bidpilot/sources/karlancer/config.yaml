@@ -1,190 +1,172 @@
 # ============================================================================
-# Karlancer (karlancer.com) — selectors only, no code.
+# Karlancer (www.karlancer.com) — measured facts, selectors only, no code.
 # ----------------------------------------------------------------------------
-# کالیبره‌کردن سلکتورها (وقتی سایت ظاهرش را عوض کرد):
-#   bidpilot inspect -u https://karlancer.com/projects
-#   bidpilot inspect -f data/debug/<page>.html --no-save
-# سپس سلکتور درست را در همین فایل جایگزین کن — بدون تغییر کد.
+# این فایل تنها جای تغییرهای این سایت است. اگر ظاهر سایت عوض شد:
+#   bidpilot inspect -u https://www.karlancer.com/search -s karlancer
+# و سلکتورها/برچسب‌ها را همین‌جا اصلاح کن — بدون تغییر کد.
+#
+# واقعیت‌های اندازه‌گیری‌شده (۱۴۰۵/۰۹):
+#   - ورود کوکی ندارد؛ اپ Angular توکن JWT را در localStorage با کلید
+#     `auth-token` نگه می‌دارد و با «Authorization: Bearer <token>» می‌فرستد.
+#   - فهرست پروژه‌ها: https://www.karlancer.com/search
+#     صفحه‌ی دسته: https://www.karlancer.com/jobs/<slug>
+#   - صفحه‌ی پروژه: https://www.karlancer.com/projects/<slug>
+#     کد پروژه = آخرین بخش اسلاگ بعد از خط تیره
+#     نمونه: ...قالب-فروشگاهی-باکالا-376r3r9nm894 → 376r3r9nm894
+#   - API عمومی (بدون ورود): GET /api/publics/projects/<code>?logged_in=1
+#     GET /api/publics/suggest/project/<code>  و  POST /api/publics/view
+#   - هر پیشنهاد «توکن» خرج می‌کند؛ بدون توکن به‌جای فرم، دکمه‌های
+#     «خرید پیشنهاد برنزی/نقره‌ای/طلایی» می‌آید.
 # ============================================================================
 
-base_url: "https://karlancer.com"
+base_url: "https://www.karlancer.com"
 
 discovery:
-  # ai        = مدل خودش داخل سایت می‌گردد و صفحه‌ی هر پروژه را می‌خواند
-  # selectors = فقط سلکتورهای CSS همین فایل (سریع، بدون مصرف کلید AI)
-  # auto      = اگر کلید هوش مصنوعی بود ai، وگرنه selectors
-  mode: "auto"
-  # فقط از صفحه‌ی اصلی شروع می‌کنیم؛ پیدا کردن فهرست‌ها کار خود مدل است
+  # selectors = فقط سلکتورهای CSS/لینک‌های همین فایل (بدون مصرف کلید AI)
+  mode: "selectors"
+  # کشف از صفحه‌ی اصلی شروع می‌شود؛ پیدا کردن خودِ فهرست کار تنظیمات است،
+  # نه نشانی نوشته‌شده در این متن.
   seed_paths: ["/"]
-  max_steps: 8               # حداکثر صفحه‌ای که در یک دور باز می‌شود
-  max_detail_pages: 4        # حداکثر صفحه‌ی پروژه که کامل خوانده می‌شود
-  max_projects: 4            # سقف پروژه‌های جمع‌آوری‌شده در هر دور
-  page_delay_seconds: 1      # فاصله بین درخواست‌ها (مؤدبانه و شبیه انسان)
-  # نتیجه‌ی جست‌وجوی قبلی تا این مدت دوباره استفاده می‌شود تا سهمیه‌ی رایگان نسوزد
+  max_steps: 4
+  max_detail_pages: 4
+  max_projects: 4
+  page_delay_seconds: 1
   reuse_seconds: 600
-  # سقف توکن در دقیقه؛ کلاینت مدل قبل از هر درخواست خودش صبر می‌کند تا 429 نگیریم
   tokens_per_minute: 7000
   brief: |
     این سایت «کارلنسر» است، یک سایت فریلنسری ایرانی و تو با حساب کاربری همین فریلنسر وارد شده‌ای.
 
     ساختار معمول این سایت:
-    - برای هر فریلنسر (معمولاً) دو فهرست پروژه وجود دارد: یکی پروژه‌هایی که با
-      تخصص ثبت‌شده در پروفایل او هم‌خوان است، و دیگری همه‌ی پروژه‌های باز.
-      لینک هر دو در ناوبری/داشبورد هست (با برچسب‌هایی مثل «پروژه‌ها»،
-      «پروژه‌های مرتبط»، «همه پروژه‌ها»، «پروژه‌های باز»). اول فهرست مرتبط با
-      تخصص را پیدا کن؛ اگر نبود یا کوتاه بود، فهرست همه‌ی پروژه‌های باز را هم ببین.
-    - صفحه‌ی پروفایل من (نام کاربری در هدر) مهارت‌ها و تخصص‌های ثبت‌شده را
-      نشان می‌دهد. اگر به آن رسیدی بخوانش تا بدانی چه چیزی «مرتبط» است؛
-      لازم نیست همه‌ی پروژه‌های آن صفحه را جمع کنی.
-    - هر کارت پروژه معمولاً عنوان، بودجه/حق‌الزحمه، زمان تحویل و مهارت‌ها را دارد.
+    - یک فهرست پروژه‌های باز دارد که از ناوبری/دسته‌بندی‌ها به آن می‌رسی؛ هر کارت
+      عنوان، بودجه و مهارت‌ها را دارد و به صفحه‌ی همان پروژه وصل است.
     - صفحه‌ی هر پروژه توضیحات کامل کارفرما، بودجه، مدت زمان مورد نظر کارفرما،
-      مهارت‌های لازم، تعداد پیشنهادهای ثبت‌شده و وضعیت پروژه را دارد.
+      مهارت‌های لازم و تعداد پیشنهادهای ثبت‌شده را دارد.
     - پروژه‌های بسته/واگذارشده را جمع نکن؛ فقط پروژه‌های باز و قابل پیشنهاد.
 
     قاعده‌ی انتخاب: پروژه‌ای جمع کن که (۱) هنوز باز است، (۲) با مهارت‌های همین
-    پروفایل هم‌خوانی دارد، و (۳) بودجه‌اش یا اعلام شده یا «توافقی» است. اگر بودجه
+    پروفایل هم‌خوانی دارد، و (۳) بودجه‌اش اعلام شده یا «توافقی» است. اگر بودجه
     در صفحه نبود، خالی بگذار — عدد از خودت نساز.
 
 # --- listing page -----------------------------------------------------------
 list:
-  path: "/projects"
+  # کارلنسر لیست «فیلترشده با مهارت‌های پروفایل» ندارد، پس فیلتر مهارت محلی
+  # (نام مهارت‌های پروژه با پروفایل) اجرا می‌شود و در لاگ با
+  # [MARKET][SKILL-FILTER] ... mode=local دیده می‌شود.
+  path: "/search"
   page_param: "page"
   max_pages: 1
   min_items_per_page: 1
-  card_selectors:
-    - "div.project-item"
-    - "article.project-card"
-    - "div.project-card"
-    - "div.job-card"
-    - "li.project-item"
-    - "div[class*='project-card']"
-    - "[data-testid='project-item']"
-  fields:
-    title:
-      - "h2 a"
-      - "h3 a"
-      - ".project-title a"
-      - "a.project-title"
-      - "a[href*='/project']"
-    link:
-      - "h2 a"
-      - "h3 a"
-      - ".project-title a"
-      - "a.project-title"
-      - "a[href*='/project']"
-    description:
-      - ".project-description"
-      - ".description"
-      - "p.summary"
-      - ".excerpt"
-    budget:
-      - ".project-budget"
-      - ".budget"
-      - "[class*='budget']"
-      - "[class*='price']"
-      - "[class*='amount']"
-    skills:
-      - ".project-skills .tag"
-      - ".skills .tag"
-      - ".tags .tag"
-      - ".skill"
-      - "li.skill"
-    category:
-      - ".project-category"
-      - ".category"
-    employer:
-      - ".project-owner"
-      - ".employer"
-      - ".user-name"
-    published_at:
-      - ".project-date"
-      - "time"
-      - ".date"
-  id_regex: "/projects?/(\\d+)"
-  # فقط برای پروژه‌هایی که از فیلتر رد شده‌اند صفحه‌ی جزئیات باز می‌شود (ترافیک و ریسک مسدودی کمتر)
+  # سلکتور کارت هنوز با یک صفحه‌ی واقعی سنجیده نشده؛ اگر خالی بماند،
+  # لینک‌های خود صفحه (/projects/<slug>) پروژه‌ها را می‌سازند (listing.py).
+  card_selectors: []
+  fields: {}
+  # کد پروژه = آخرین بخش اسلاگ: /projects/<slug>-<code>
+  id_regex: "/projects/(?:[^/?#]+-)?([^/?#-]+)(?:[/?#]|$)"
   detail_mode: "on_demand"
-  detail_concurrency: 2
+  detail_concurrency: 1
+  skip_own_bids: true
 
 detail:
-  path: "/project/{external_id}"
-  detail_fields:
-    description:
-      - "#project-description"
-      - ".project-description"
-      - ".project-detail .description"
-      - "div.description"
-      - "section.description"
-    budget:
-      - ".project-budget"
-      - ".budget"
-      - "[class*='budget']"
-      - "[class*='price']"
-    skills:
-      - ".project-skills .tag"
-      - ".skills .tag"
-      - "li.skill"
-    category:
-      - ".project-category"
-      - ".category"
-    employer:
-      - ".project-owner"
-      - ".employer"
+  # آدرس صفحه‌ی هر پروژه همان نشانی کارت است (اسلاگ کامل، نه فقط کد).
+  path: "{url}"
+  # نشانگر «پیشنهاد نمی‌پذیرد» در HTML این سایت اثبات‌شده نیست؛ فقط
+  # «نبود توکن» با نشانه‌های صریح رد می‌شود.
+  require_proposal_markers: false
+
+# --- proposal rules ---------------------------------------------------------
+proposal:
+  amount:
+    mode: "clamp_to_budget"
+    fixed: 0
+    percent_of_budget: 0.8
+    # واحد پول هنوز با سایت زنده سنجیده نشده؛ کف/سقف مطلق بی‌اثر است و
+    # فقط بازه‌ی خود پروژه رعایت می‌شود.
+    min: 0
+    max: 0
+    respect_project_range: true
+  days:
+    default: 14
+    max: 60
+  description:
+    template: ""
+    max_chars: 1200
+  featured: false
+  featured_allowed: false
+  milestones: false
+  limits:
+    max_per_run: 3
+    max_per_day: 10
+    max_bids_on_project: 50
+    min_budget: 0
+  validation:
+    min_description_chars: 40
+    refuse_contact_details: true
 
 # --- bidding ----------------------------------------------------------------
 bid:
   mode: "form"
-  form_selectors:
-    - "form#proposal-form"
-    - "form#bid-form"
-    - "form[action*='proposal']"
-    - "form[action*='bid']"
-    - "form[action*='offer']"
-    - ".proposal-form form"
+  # هر پیشنهاد توکن خرج می‌کند؛ این کلید تا تأیید نهایی آدرس ارسال false است
+  # و کد در این حالت هیچ درخواستی نمی‌فرستد (adapter.py: _post_proposal).
+  costs_credits: true
+  live_submit: false
+  # دکمه‌ها و فیلدهای واقعی ویزارد (اندازه‌گیری‌شده روی سایت زنده)
+  proposal_form:
+    trigger_labels: ["ثبت پیشنهاد روی پروژه", "ثبت پیشنهاد روی این پروژه", "ارسال پیشنهاد روی پروژه"]
+    trigger_deny_labels: ["ثبت پروژه", "ایجاد پروژه", "پروژه جدید", "خرید پیشنهاد", "ادامه و ثبت پیشنهاد", "ارسال پیشنهاد", "خروج"]
+    trigger_href_terms: ["proposal", "bid"]
+    submit_labels: ["ارسال پیشنهاد"]
+    cancel_labels: ["انصراف", "بستن", "لغو"]
+    featured_labels: ["پیشنهاد ویژه", "ویژه"]
+    milestone_labels: ["اضافه کردن مرحله جدید", "مرحله جدید", "مرحله"]
+    amount_names: ["price", "amount"]
+    days_names: ["days", "duration"]
+    description_names: ["description", "proposal"]
+    payment_prefixes: ["payment"]
+    dialog_selectors: ["[role='dialog']", "[role='alertdialog']", "dialog[open]", "mat-dialog-container", ".modal-dialog", ".modal.show", "[class*='dialog']", "[class*='modal']"]
+    login_paths: ["/login", "/auth/login"]
+  # دکمه‌های خرید توکن = حساب توکن کافی ندارد؛ پروژه بی‌صدا رد می‌شود.
+  no_credits_markers:
+    - "خرید پیشنهاد برنزی"
+    - "خرید پیشنهاد نقره‌ای"
+    - "خرید پیشنهاد طلایی"
   fields:
     amount:
-      - "input[name*='amount']"
+      - "input[placeholder='قیمت']"
       - "input[name*='price']"
-      - "input[name*='budget']"
-      - "input[name*='offer']"
-    description:
-      - "textarea[name*='description']"
-      - "textarea[name*='proposal']"
-      - "textarea[name*='content']"
-      - "textarea[name*='message']"
-      - "textarea"
+      - "input[name*='amount']"
     days:
+      - "input[placeholder='تعداد روز']"
       - "input[name*='day']"
-      - "input[name*='delivery']"
       - "input[name*='duration']"
-      - "select[name*='day']"
+    description:
+      - "textarea[placeholder*='به صورت کامل و دقیق روند انجام پروژه']"
+      - "textarea"
   include_hidden: true
-  success_text_contains:
-    - "با موفقیت"
-    - "ثبت شد"
-    - "ارسال شد"
-    - "پیشنهاد شما"
-  failure_text_contains:
-    - "قبلاً پیشنهاد"
-    - "قبلا پیشنهاد"
-    - "اعتبار کافی"
-    - "امکان ارسال"
-    - "خطا"
-    - "مجاز نیست"
-    - "وارد شوید"
-  pre_submit_get: ""
 
 # --- auth -------------------------------------------------------------------
 auth:
-  mode: "cookie"
-  cookie_name: "PHPSESSID"
-  # --- checking the saved session (used by /test and after setup) -------------
-  # صفحه‌ای که فقط کاربر لاگین‌شده می‌بیند؛ اگر پیدا نشد، صفحه‌ی اصلی امتحان می‌شود.
-  check_path: "/dashboard"
-  logged_in_markers: ['خروج', 'داشبورد', 'پروفایل من', 'پنل کاربری', 'حساب کاربری']
-  login_markers: ['ورود به حساب', 'فراموشی رمز', 'بازیابی رمز']
-
+  # توکن JWT از localStorage خوانده می‌شود: ورود یک‌بار در مرورگر.
+  mode: "bearer_local_storage"
+  local_storage_key: "auth-token"
+  user_storage_key: "user.data"
+  token_header: "Authorization"
+  token_prefix: "Bearer"
+  check_path: "/search"
+  login_url: "/login"
+  # how long the browser waits for the user (seconds). Nothing is kept on timeout.
+  timeout_seconds: 300
   login_path: "/login"
-  submit_path: "/login"
-  username_field: "username"
-  password_field: "password"
-  parse_hidden: true
+  # نشانه‌های ورود برای صفحه/مرورگر (وقتی توکن در دست نیست)
+  logged_in_markers: ['خروج', 'پنل کاربری', 'حساب کاربری', 'کیف پول']
+  login_markers: ['ورود به حساب', 'ورود / ثبت‌نام', 'فراموشی رمز']
+  require_auth_markers: true
+
+# --- JSON API ---------------------------------------------------------------
+api:
+  base_url: "https://www.karlancer.com/api"
+  # اطلاعات یک پروژه با کد آن؛ بدون ورود خوانده می‌شود
+  project_path: "/publics/projects/{code}?logged_in=1"
+  suggest_path: "/publics/suggest/project/{code}"
+  # پیشنهادهایی که همین حساب فرستاده (نیاز به توکن)
+  my_bids_path: "/bids/?page=1"
+  # صفحه‌ی هر پیشنهاد در پنل: /panel/bid/<bidId>

@@ -342,7 +342,7 @@ def _budget_node_summaries(
     return summaries
 
 
-def _project_scope(soup: BeautifulSoup, title: str) -> Tag | None:
+def _project_scope(soup: BeautifulSoup, title: str, title_cleaner=None) -> Tag | None:
     """Return the largest ancestor around the matching project heading before related cards begin."""
     normalized_title = clean_text(title).replace("\u200c", "").casefold()
     if not normalized_title:
@@ -350,7 +350,10 @@ def _project_scope(soup: BeautifulSoup, title: str) -> Tag | None:
 
     heading: Tag | None = None
     for candidate in soup.find_all(["h1", "h2", "h3", "h4"]):
-        text = clean_text(candidate.get_text(" ", strip=True)).replace("\u200c", "").casefold()
+        heading_text = clean_text(candidate.get_text(" ", strip=True))
+        if callable(title_cleaner):
+            heading_text = title_cleaner(heading_text) or heading_text
+        text = heading_text.replace("‌", "").casefold()
         if text == normalized_title or (normalized_title in text and len(text) <= len(normalized_title) + 30):
             heading = candidate
             break
@@ -435,6 +438,7 @@ def _find_project_header_budget(
     *,
     end_markers: list[str] | tuple[str, ...] | None = None,
     diagnostics: bool = False,
+    title_cleaner=None,
 ) -> tuple[Budget | None, str, str, str]:
     """Find a budget amount in short metadata nodes between the project title and skills section.
 
@@ -446,7 +450,10 @@ def _find_project_header_budget(
     headings = soup.find_all(["h1", "h2", "h3", "h4"])
     heading: Tag | None = None
     for candidate in headings:
-        normalized = _normalized_marker(candidate.get_text(" ", strip=True))
+        heading_text = candidate.get_text(" ", strip=True)
+        if callable(title_cleaner):
+            heading_text = title_cleaner(heading_text) or heading_text
+        normalized = _normalized_marker(heading_text)
         if normalized == normalized_title or (
             normalized_title
             and normalized_title in normalized
@@ -590,6 +597,7 @@ def _extract_between_markers(
     end_markers: list[str] | tuple[str, ...] | None = None,
     *,
     max_chars: int = 12_000,
+    min_chars: int = 20,
 ) -> str:
     """Extract a bounded text section using site-specific heading markers."""
     cleaned = clean_text(text or "")
@@ -613,9 +621,45 @@ def _extract_between_markers(
         if pos >= 0:
             end = min(end, pos)
     result = cleaned[start:end].strip(" \t:-–—|")
-    if len(result) < 20:
+    if len(result) < min_chars:
         return ""
     return result[:max_chars]
+
+
+def _split_flattened_tags(text: str) -> list[str]:
+    """Split a flattened chip run (e.g. «مهارت‌های مورد نیاز …») back into tags.
+
+    Visible text loses the elements' boundaries, so the only separator that
+    survives flattening for Ponisha's bilingual chips is the closing
+    parenthesis («توسعه چت‌بات هوش مصنوعی (AI Chatbot Development)»). Plain
+    comma/pipe lists are split first when the site uses them. Skill matching
+    joins everything into one haystack anyway, so an over-long chunk still
+    matches its keywords — the goal here is simply to not lose the section.
+    """
+
+    chunks = [chunk for chunk in re.split(r"\s*[,،|/]\s*", text.strip()) if chunk.strip()]
+    if len(chunks) == 1:
+        chunks = re.split(r"(?<=\))\s+", text.strip())
+    result: list[str] = []
+    for chunk in chunks:
+        value = clean_text(chunk).strip(" .·•-–—:")
+        if len(value) > 60:
+            # Glued run with no parenthesis boundary («Database Development
+            # توسعه چت‌بات … (AI Chatbot Development)»): split at Latin↔Persian
+            # script transitions instead of dropping the whole run.
+            pieces = re.split(
+                r"(?<=[A-Za-z0-9)])\s+(?=[\u0600-\u06FF])|(?<=[\u0600-\u06FF])\s+(?=[A-Za-z0-9])",
+                value,
+            )
+        else:
+            pieces = [value]
+        for piece in pieces:
+            piece = piece.strip(" .·•-–—:")
+            if 1 < len(piece) <= 60 and piece not in result:
+                result.append(piece)
+        if len(result) >= 12:
+            break
+    return result
 
 
 def _attr(card: Tag | BeautifulSoup, selectors: list[str] | None, attr: str, default: str = "") -> str:
@@ -723,6 +767,66 @@ def find_budget(text: str | None, patterns: list[str] | tuple[str, ...] | None =
     return None
 
 
+# ---------------------------------------------------------------------------
+# Logged-in account id (never a secret: it is the number that appears in the
+# site's own search URL, e.g. ``?user_id=123``)
+# ---------------------------------------------------------------------------
+_USER_ID_KEYS = ("user_id", "userId", "id")
+_USER_ID_CONTAINERS = ("data", "result", "user", "me", "profile", "account", "user_info")
+#: a query key that says "this object is the logged-in account"
+_USER_QUERY_NAMES = frozenset({"me", "user", "profile", "my-profile", "account", "current-user", "user-info"})
+_USER_MARKERS = frozenset({"username", "resume", "account_type", "mobile", "email"})
+
+
+def _as_user_id(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value.isdigit():
+            return None
+        value = int(value)
+    if not isinstance(value, int) or value <= 0 or value >= 10**10:
+        return None
+    return value
+
+
+def _user_id_in(mapping: dict[str, Any], depth: int = 0) -> int | None:
+    for key in _USER_ID_KEYS:
+        user_id = _as_user_id(mapping.get(key))
+        if user_id is not None:
+            return user_id
+    if depth >= 3:
+        return None
+    for key in _USER_ID_CONTAINERS:
+        child = mapping.get(key)
+        if isinstance(child, dict):
+            user_id = _user_id_in(child, depth + 1)
+            if user_id is not None:
+                return user_id
+    return None
+
+
+def user_id_from_json(payload: Any) -> int | None:
+    """The account id from a JSON reply such as ``/api/v1/users/me``."""
+    if not isinstance(payload, dict):
+        return None
+    return _user_id_in(payload)
+
+
+#: budgets from these origins do not need the detail page's own DOM section
+_SCOPE_INDEPENDENT_BUDGET_ORIGINS = frozenset({"listing_card", "next_data"})
+
+
+def budget_survives_missing_scope(raw: dict[str, Any] | None) -> bool:
+    """True when the budget came from evidence that does not need the detail DOM."""
+    evidence = raw or {}
+    return (
+        evidence.get("budget_origin") in _SCOPE_INDEPENDENT_BUDGET_ORIGINS
+        or evidence.get("detail_budget_source") in _SCOPE_INDEPENDENT_BUDGET_ORIGINS
+    )
+
+
 #: Persian marketplaces spell small numbers out («چهار ساعت پیش», «دو روز پیش»),
 #: which the old digit-only regex never matched -> published_at was always None
 #: and the newest-first sort silently degraded to page order.
@@ -823,7 +927,7 @@ def parse_project_card(
     budget_selector_text = _text(card, fields.get("budget"))
     budget_text = budget_selector_text
     budget = _parse_amount(budget_text)
-    budget_origin = "configured_selector" if budget is not None and budget.is_known else "not_found"
+    budget_origin = "not_found"
     if budget is None or not budget.is_known:
         found, evidence, origin = _find_budget_in_markup(
             card, fields.get("budget"), settings.get("budget_regex")
@@ -832,6 +936,16 @@ def parse_project_card(
             budget = found
             budget_text = evidence or found.source_text or found.as_text()
             budget_origin = origin
+    # A configured selector may still point at an oversized page wrapper.
+    # Only give this amount trusted provenance when the selected card links to
+    # exactly one project and that identifier matches the project's own URL.
+    card_project_ids = _project_link_ids(card, settings.get("id_regex", DEFAULT_ID_REGEX))
+    if budget is not None and budget.is_known:
+        budget_origin = (
+            "listing_card"
+            if len(card_project_ids) == 1 and external_id in card_project_ids
+            else "unscoped_card"
+        )
 
     skills = _unique_clean_values(s.get_text(" ", strip=True) for s in _all(card, fields.get("skills")))
     description = _text(card, fields.get("description"))
@@ -901,7 +1015,10 @@ def parse_project_card(
         # Sites like ParsCoders print «چهار ساعت پیش» as bare card text with no
         # date class, so fall back to scanning the card text itself.
         published_at=parse_published(_text(card, fields.get("published_at")) or card_text),
-        raw={"budget_text": budget_text},
+        raw={
+            "budget_text": budget_text,
+            "budget_origin": budget_origin,
+        },
     )
 
 
@@ -1012,7 +1129,7 @@ def parse_list_page(
         cards = fallback_cards(soup, settings)
         used_fallback = bool(cards)
 
-    log.info(
+    log.debug(
         "[PARSER][LIST] source=%s page_chars=%s card_count=%s selector=%r fallback_cards=%s",
         source_name,
         len(html or ""),
@@ -1037,18 +1154,78 @@ def parse_list_page(
             continue
         seen.add(project.uid)
         projects.append(project)
+
     return projects
 
 
-def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) -> Project:
-    """Merge detail-page data (full description, exact budget, skills) into a project."""
+def enrich_from_detail(
+    html: str,
+    project: Project,
+    settings: dict[str, Any],
+    *,
+    embedded_budget=None,
+    title_cleaner=None,
+    description_cleaner=None,
+    proposal_state=None,
+) -> Project:
+    """Merge detail-page data (full description, exact budget, skills) into a project.
+
+    The keyword hooks keep site knowledge out of this module: the caller passes
+    the site profile's own embedded-budget reader, title/description cleaner and
+    availability check.
+    """
     soup = BeautifulSoup(html, "lxml")
     detail: dict[str, list[str]] = settings.get("detail_fields", {}) or {}
-    scope = _project_scope(soup, project.title)
-    scoped_root: Tag | BeautifulSoup = scope if scope is not None else soup
+
+    # Some discovery agents can mistake a related-project card for the current
+    # title. Sites that enable this option use the primary detail-page heading
+    # as the source of truth; other adapters retain their previous title logic.
+    detail_title = project.title
+    if settings.get("prefer_detail_heading"):
+        generic_headings = {
+            _normalized_marker(value)
+            for value in (
+                "باز",
+                "پروژه",
+                "جزئیات پروژه",
+                "مشاهده پروژه",
+                "مشاهده‌ی پروژه",
+            )
+        }
+        primary_headings = soup.find_all("h1") or soup.find_all("h2")
+        for heading in primary_headings:
+            candidate = clean_text(heading.get_text(" ", strip=True))
+            normalized = _normalized_marker(candidate)
+            if len(candidate) < 8 or len(candidate) > 180 or normalized in generic_headings:
+                continue
+            detail_title = (title_cleaner(candidate) if callable(title_cleaner) else candidate) or candidate
+            break
+
+    scope = _project_scope(soup, detail_title, title_cleaner)
+    require_project_scope_for_details = bool(settings.get("require_project_scope_for_details"))
+    scoped_root: Tag | BeautifulSoup = (
+        scope
+        if scope is not None
+        else BeautifulSoup("", "lxml")
+        if require_project_scope_for_details
+        else soup
+    )
     require_project_scope = bool(settings.get("require_project_scope_for_budget"))
 
     description = _text(scoped_root, detail.get("description"))
+    fallback_cfg = settings.get("description_fallback") or {}
+    scoped_text = clean_text(scope.get_text(" ", strip=True)) if scope is not None else ""
+    prefer_scoped_fallback = bool(settings.get("prefer_scoped_description_fallback"))
+    if scope is not None and prefer_scoped_fallback:
+        # A site-specific start/end boundary is more trustworthy than a broad
+        # ".description" container that may also wrap recommendations/widgets.
+        bounded_description = _extract_between_markers(
+            scoped_text,
+            fallback_cfg.get("start_markers"),
+            fallback_cfg.get("end_markers"),
+        )
+        if bounded_description:
+            description = bounded_description
     # On Ponisha, do not trust broad price/budget selectors across the entire page
     # if we could not isolate this project's own DOM section.
     budget_selector_text = (
@@ -1058,14 +1235,57 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
     skills = _unique_clean_values(
         s.get_text(" ", strip=True) for s in _all(scoped_root, detail.get("skills"))
     )
+    if not skills and scope is not None:
+        # Ponisha renders skill chips with hashed Chakra classes that generic
+        # selectors never match; when the site opts in, recover the tags from
+        # this project's own scoped text between its section markers. Never
+        # run against page-wide text (it would swallow neighbour cards).
+        skills_fallback_cfg = settings.get("skills_fallback") or {}
+        if skills_fallback_cfg.get("start_markers"):
+            skills_section = _extract_between_markers(
+                scoped_text,
+                skills_fallback_cfg.get("start_markers"),
+                skills_fallback_cfg.get("end_markers"),
+                max_chars=600,
+                min_chars=2,
+            )
+            if skills_section:
+                skills = _split_flattened_tags(skills_section)
     category = _text(scoped_root, detail.get("category"))
     employer = _text(scoped_root, detail.get("employer"))
     page_text = clean_text(soup.get_text(" ", strip=True))[:20_000]
+    if not description:
+        if require_project_scope_for_details and scope is None:
+            fallback_text = ""
+        elif scope is not None and prefer_scoped_fallback:
+            fallback_text = scoped_text
+        else:
+            # Backward-compatible fallback for adapters that intentionally parse
+            # description markers from the full detail page.
+            fallback_text = page_text
+        description = _extract_between_markers(
+            fallback_text,
+            fallback_cfg.get("start_markers"),
+            fallback_cfg.get("end_markers"),
+        )
 
+    # The bottom of the page lists related projects; their text must never be
+    # read as this project's description.
+    if callable(description_cleaner):
+        description = description_cleaner(description)
+
+    budget_title = detail_title if settings.get("prefer_detail_heading") else project.title
     budget = None if _is_non_project_budget_evidence(budget_text) else _parse_amount(budget_text)
     budget_origin = "detail_selector" if budget is not None and budget.is_known else "detail_selector_miss"
     budget_source_evidence = ""
-    if budget is None or not budget.is_known:
+    # The embedded Next.js JSON is the site's own project record, so it comes
+    # first; the HTML paths below stay as fallbacks for every other site.
+    next_budget = embedded_budget(html, project.external_id) if callable(embedded_budget) else None
+    if next_budget is not None:
+        budget = next_budget
+        budget_text = next_budget.source_text
+        budget_origin = "next_data"
+    elif budget is None or not budget.is_known:
         # Searching flattened body text can combine "cost" wording with a number
         # in a different recommended project. First search the scoped project DOM.
         if scope is not None:
@@ -1087,9 +1307,10 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             header_cfg = settings.get("description_fallback") or {}
             found, amount_text, origin, source_evidence = _find_project_header_budget(
                 soup,
-                project.title,
+                budget_title,
                 end_markers=header_cfg.get("end_markers"),
                 diagnostics=bool(settings.get("_diagnostics")),
+                title_cleaner=title_cleaner,
             )
             if found is not None and found.is_known:
                 budget = found
@@ -1099,13 +1320,6 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             else:
                 budget_origin = "not_found" if scope is not None or not require_project_scope else origin
 
-    if not description:
-        fallback_cfg = settings.get("description_fallback") or {}
-        description = _extract_between_markers(
-            page_text,
-            fallback_cfg.get("start_markers"),
-            fallback_cfg.get("end_markers"),
-        )
     # The bounded page-text description can include the neighboring budget/date
     # widget. Remove that exact DOM text node so proposal text remains only the brief.
     if description and budget_source_evidence and budget_source_evidence in description:
@@ -1156,17 +1370,42 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
                 description[:12_000],
             )
 
+    require_detail_scope = bool(settings.get("require_project_scope_for_details"))
     update: dict[str, Any] = {}
-    if description and len(description) > len(project.description):
-        update["description"] = description
-    if budget and budget.is_known:
-        update["budget"] = budget
-    if skills:
+    if settings.get("prefer_detail_heading") and detail_title != project.title and scope is not None:
+        update["title"] = detail_title
+
+    if require_detail_scope:
+        # Never retain AI-extracted whole-page text or metadata when this exact
+        # project's DOM scope could not be established. A budget parsed from this
+        # project's own listing card is separately scoped evidence, however, and
+        # must survive a missing/JS-only detail response.
+        update["description"] = description if scope is not None else ""
+        # A listing-card or embedded-page budget is scoped evidence of its own.
+        budget_is_scoped_evidence = budget_survives_missing_scope(project.raw)
+        if budget and budget.is_known:
+            update["budget"] = budget
+        elif not budget_is_scoped_evidence:
+            update["budget"] = None
         update["skills"] = skills[:12]
-    if category:
-        update["category"] = category
-    if employer:
-        update["employer"] = employer
+        update["category"] = category or None
+        update["employer"] = employer or None
+    else:
+        # A title-scoped detail description is authoritative even when shorter
+        # than the contaminated full-page text returned by AI discovery.
+        if description and (
+            (scope is not None and prefer_scoped_fallback) or len(description) > len(project.description)
+        ):
+            update["description"] = description
+        if budget and budget.is_known:
+            update["budget"] = budget
+        if skills:
+            update["skills"] = skills[:12]
+        if category:
+            update["category"] = category
+        if employer:
+            update["employer"] = employer
+
     # Preserve evidence about what was (or was not) found, so the final project
     # record explains why a bid was skipped even after a detail-page attempt.
     raw = dict(project.raw or {})
@@ -1179,9 +1418,29 @@ def enrich_from_detail(html: str, project: Project, settings: dict[str, Any]) ->
             "detail_page_text_chars": len(page_text),
         }
     )
+    if require_detail_scope:
+        raw["detail_scope_required"] = True
+        raw["detail_scope_found"] = scope is not None
+    # Did this project stop taking proposals? Awarded/closed projects used to
+    # cost a full proposal generation and a browser attempt before failing.
+    if callable(proposal_state):
+        availability = proposal_state(html, settings)
+    else:
+        availability = {
+            "available": None,
+            "state": "unknown",
+            "reason": "",
+            "has_trigger": False,
+        }
+    raw["proposal_availability"] = availability["state"]
+    raw["proposal_availability_reason"] = availability["reason"]
+    raw["proposal_has_trigger"] = availability["has_trigger"]
     update["raw"] = raw
-    deadline = project.employer_deadline or _find_employer_deadline(scoped_root)
-    if deadline:
+    detail_deadline = _find_employer_deadline(scoped_root)
+    deadline = detail_deadline if require_detail_scope else project.employer_deadline or detail_deadline
+    if require_detail_scope:
+        update["employer_deadline"] = deadline
+    elif deadline:
         update["employer_deadline"] = deadline
 
     if not update:
@@ -1469,7 +1728,12 @@ def extract_js_cookie_assignments(html: str) -> dict[str, str]:
     return cookies
 
 
-def find_bid_form(html: str, settings: dict[str, Any]) -> tuple[Tag | None, dict[str, Any]]:
+# ---------------------------------------------------------------------------
+# Proposal trigger + availability (SPA pages that render the form on a click)
+# ---------------------------------------------------------------------------
+def find_bid_form(
+    html: str, settings: dict[str, Any], title_cleaner=None
+) -> tuple[Tag | None, dict[str, Any]]:
     """Locate the bid form and build the payload skeleton from its inputs.
 
     Selection order: configured selectors first (but never a disqualified
@@ -1517,7 +1781,7 @@ def find_bid_form(html: str, settings: dict[str, Any]) -> tuple[Tag | None, dict
                 form, selected_score = candidate, candidate_score
                 break
     if form is not None:
-        log.info(
+        log.debug(
             "[BID][FORM-SELECTED] action=%r method=%s score=%s fields=%r",
             str(form.get("action") or "")[:160],
             str(form.get("method") or "post").lower(),
@@ -1527,6 +1791,10 @@ def find_bid_form(html: str, settings: dict[str, Any]) -> tuple[Tag | None, dict
     if form is None:
         body_text = clean_text(soup.get_text(" ", strip=True))
         title = clean_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
+        # The site's own title shape is stripped on every path, not only when
+        # the form is found; a breadcrumb in the log hides the project name.
+        if callable(title_cleaner):
+            title = title_cleaner(title) or title
         lowered = body_text.casefold()
         marker_candidates = (
             "ورود به حساب",
@@ -1817,12 +2085,56 @@ _SUBSCRIPTION_PATTERNS = (
     re.compile(r"سقف\s*ارسال|محدودیت\s*(?:روزانه|ارسال)|ظرفیت\s*ارسال", re.IGNORECASE),
     re.compile(r"امکان\s*ارسال\s*پیشنهاد\s*ندارید|مجاز\s*به\s*ارسال\s*نیست", re.IGNORECASE),
     re.compile(r"برای\s*ارسال\s*پیشنهاد\s*بیشتر|برای\s*ادامه\s*اشتراک", re.IGNORECASE),
-    re.compile(r"روزانه\s*فقط\s*(?:یک|1|۱)|روزی\s*(?:یک|1|۱)\s*پیشنهاد|تعداد\s*پیشنهاد\s*روزانه|حد\s*نصاب\s*روزانه", re.IGNORECASE),
+    re.compile(
+        r"روزانه\s*فقط\s*(?:یک|1|۱)|روزی\s*(?:یک|1|۱)\s*پیشنهاد|تعداد\s*پیشنهاد\s*روزانه|حد\s*نصاب\s*روزانه",
+        re.IGNORECASE,
+    ),
     re.compile(r"حساب\s*(?:ویژه|کاربری).*?(?:به پایان|منقضی|تمام)|نیاز\s*به\s*خرید\s*اشتراک", re.IGNORECASE),
     re.compile(r"subscription\s*(?:expired|required)|daily\s*limit|insufficient\s*credit", re.IGNORECASE),
 )
 
+#: The site's own wording when the day's bid quota is used up, e.g.
+#: «تعداد 1 پیشنهاد روزانه شما به پایان رسیده است. لطفا عضویت خود را ارتقاء دهید».
+_DAILY_QUOTA_SENTENCE = re.compile(
+    r"(?:تعداد\s*[\d۰-۹]*\s*)?پیشنهاد(?:ات|های)?\s*روزانه(?:\s*شما)?\s*(?:به\s*)?(?:پایان|اتمام|تمام)",
+    re.IGNORECASE,
+)
+_SUBSCRIPTION_PATTERNS = _SUBSCRIPTION_PATTERNS + (_DAILY_QUOTA_SENTENCE,)
+
+#: Strict subset used on *ordinary pages* (project page, upgrade redirect): generic
+#: wording such as "خرید اشتراک" lives in menus, so only explicit "you are out" sentences count.
+_STRICT_LIMIT_PATTERNS = (
+    _DAILY_QUOTA_SENTENCE,
+    re.compile(
+        r"اشتراک\s*(?:شما)?\s*(?:به\s*)?(?:پایان|اتمام|منقضی|تمام)\s*(?:رسیده|شده|یافته)?", re.IGNORECASE
+    ),
+    re.compile(r"سقف\s*ارسال\s*(?:روزانه)?\s*(?:پر|تمام|به\s*پایان)", re.IGNORECASE),
+    re.compile(r"امکان\s*ارسال\s*پیشنهاد\s*ندارید|مجاز\s*به\s*ارسال\s*نیست", re.IGNORECASE),
+    re.compile(r"روزانه\s*فقط\s*(?:یک|1|۱)|روزی\s*(?:یک|1|۱)\s*پیشنهاد", re.IGNORECASE),
+)
+
+
+def strict_limit_notice(html: str) -> tuple[str, bool]:
+    """(snippet, is_daily) when the page *states* the bid quota/subscription is exhausted."""
+    texts = list(extract_response_notices(html) or []) + [_visible_page_text(html)]
+    for text in texts:
+        if not text:
+            continue
+        for pat in _STRICT_LIMIT_PATTERNS:
+            m = pat.search(text)
+            if m:
+                start = max(0, m.start() - 25)
+                snippet = text[start : m.end() + 60].strip()[:220]
+                daily = bool(
+                    _DAILY_QUOTA_SENTENCE.search(snippet)
+                    or any(p.search(snippet) for p in _DAILY_LIMIT_ONLY_PATTERNS)
+                )
+                return snippet, daily
+    return "", False
+
+
 _DAILY_LIMIT_ONLY_PATTERNS = (
+    _DAILY_QUOTA_SENTENCE,
     re.compile(r"روزانه\s*فقط|روزی\s*(?:یک|1|۱)|سقف\s*ارسال|محدودیت\s*روزانه|ظرفیت\s*ارسال", re.IGNORECASE),
     re.compile(r"daily\s*limit", re.IGNORECASE),
 )
@@ -1854,6 +2166,9 @@ def requires_subscription(html: str) -> bool:
 
 def is_daily_limit_error(html: str) -> bool:
     """True when the message is specifically a daily-quota (not full expiry)."""
+    strict, strict_daily = strict_limit_notice(html)
+    if strict:
+        return strict_daily
     snippet = subscription_limit_snippet(html)
     if not snippet:
         return False
@@ -1958,6 +2273,7 @@ __all__ = [
     "extract_external_id",
     "extract_js_cookie_assignments",
     "fallback_id",
+    "budget_survives_missing_scope",
     "find_bid_form",
     "find_proposal_cta_url",
     "find_proposal_login_link",

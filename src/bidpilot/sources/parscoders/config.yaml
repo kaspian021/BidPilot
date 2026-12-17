@@ -49,7 +49,17 @@ discovery:
 
 # --- listing page -----------------------------------------------------------
 list:
-  path: "/project"
+  # فیلتر مهارت: این سایت لیست «فیلترشده با مهارت‌های پروفایل» ندارد، پس
+  # همیشه فیلتر مهارت محلی (نام مهارت‌های پروژه با پروفایل) اجرا می‌شود و در
+  # لاگ با [MARKET][SKILL-FILTER] ... mode=local دیده می‌شود. پونیشا برعکس
+  # با search_url_template لیست خودِ سایت را می‌خواند (mode=site).
+  # فهرست پروژه‌ها: https://parscoders.com/project/list
+  path: "/project/list"
+  # فهرست صفحه‌بندی‌شده که خود سایت می‌دهد (صفحه‌ی ۱ همان path بالا است)
+  page_url_template: "/project/only-available/{page}"
+  # یک منبع ارزان دیگر: خوراک RSS سایت (فقط اگر use_rss=true باشد خوانده می‌شود)
+  rss_url: "/project/rss"
+  use_rss: false
   # query string appended to the list URL, e.g. {page: 2} -> ?page=2
   page_param: "page"
   max_pages: 1
@@ -115,6 +125,8 @@ http:
   request_delay_seconds: 0.7
 
 detail:
+  # /project/<id> خودش به /project/<id>/<slug> هدایت می‌شود؛ هر دو خوانده می‌شوند.
+  # نام پروژه از <title> صفحه گرفته می‌شود (profile.detail_title).
   path: "/project/{external_id}"
   # Reuse successful project detail HTML across poll cycles; submission pages are always fetched fresh.
   cache_seconds: 900
@@ -142,11 +154,76 @@ detail:
       - ".project-owner"
       - ".employer"
 
+# --- proposal rules ----------------------------------------------------------
+# همان بلوکی که پونیشا دارد؛ همه‌ی مقدارها قبل از هر کلیک بررسی می‌شوند.
+# اگر شرطی رد شود فرم باز نمی‌شود. واحد پول این سایت هنوز با سایت زنده
+# سنجیده نشده، پس کف و سقف مطلق (min/max) صفر است (= بی‌اثر) و فقط بازه‌ی
+# خودِ پروژه رعایت می‌شود. بعد از سنجش واقعی، همین‌جا عدد بگذار.
+proposal:
+  amount:
+    mode: "clamp_to_budget"
+    fixed: 0
+    percent_of_budget: 0.8
+    min: 0
+    max: 0
+    respect_project_range: true
+  days:
+    default: 14
+    max: 60
+  description:
+    template: ""
+    max_chars: 1200
+  featured: false
+  featured_allowed: false
+  milestones: false
+  limits:
+    # 0 = بدون سقف
+    max_per_run: 3
+    max_per_day: 10
+    max_bids_on_project: 50
+    min_budget: 0
+  validation:
+    min_description_chars: 40
+    refuse_contact_details: true
+
 # --- bidding ----------------------------------------------------------------
 bid:
   mode: "form"           # "form" = parse & POST the real HTML form
   browser_submit: true  # Use the site's JavaScript form in Chromium when the form has no native action.
   valid_days: 7           # مدت اعتبار پیشنهاد (روز) — فیلد validDays در فرم پارس‌کدرز
+  # ارسال واقعی تا تأیید نهایی شکل درخواست خاموش است (adapter.py: _post_proposal).
+  # برای یک آزمون کنترل‌شده true کن. این سایت برخلاف کارلنسر توکن نمی‌فروشد.
+  live_submit: false
+  # دکمه‌ها و فیلدهای واقعی فرم پیشنهاد (روی سایت وارد‌شده اندازه‌گیری شده‌اند).
+  # فرم همین حالا در صفحه هست، داخل آفکانواس .js-bid-send-parent.
+  # ارسال: #msg_submit_btn با متن «ارسال پیشنهاد/ توضیح» (در ویرایش: «اصلاح پیشنهاد قیمت»).
+  # لغو: #bid_remove_btn با متن «لغو پیشنهاد».
+  proposal_form:
+    trigger_labels: ["ارسال پیشنهاد", "ارسال پیشنهاد/ توضیح", "ثبت پیشنهاد", "پیشنهاد بدهید"]
+    trigger_deny_labels: ["ثبت پروژه", "ایجاد پروژه", "لغو پیشنهاد", "اصلاح پیشنهاد قیمت", "ویرایش پیشنهاد", "حذف", "بستن"]
+    trigger_href_terms: ["bid-send", "bid", "proposal"]
+    submit_labels: ["ارسال پیشنهاد/ توضیح", "ارسال پیشنهاد", "اصلاح پیشنهاد قیمت"]
+    cancel_labels: ["لغو پیشنهاد"]
+    featured_labels: ["پیشنهاد ویژه", "ویژه"]
+    milestone_labels: ["پرداخت امن", "مرحله"]
+    amount_names: ["bidAmount"]
+    days_names: ["deadline"]
+    description_names: ["message"]
+    payment_prefixes: ["initEscrowPercent", "expertGuaranteePercent"]
+    dialog_selectors: [".js-bid-send-parent", "#init_message_form", ".offcanvas.show", ".offcanvas-end", "[role='dialog']"]
+    login_paths: ["/login"]
+  # آدرس‌هایی که در سورس همین صفحه پیدا شدند؛ شکل دقیق bid-send تأیید نشده است.
+  endpoints:
+    bid_send: "/conversation/ajax/bid-send/{project_id}"
+    bid_remove: "/conversation/ajax/bid-remove"
+    check_can_send: "/conversation/ajax/check-user-can-send-bid"
+  # کارت پیشنهاد بعد از ثبت، برای خواندن وضعیت پیشنهاد خودت
+  bid_card:
+    id: "bid_sent_card_custom"
+    amount: "bid_amount_value_custom"
+    deadline: "bid_deadline_custom"
+    validity: "bid_validity_date_custom"
+    status: "bid_status_custom"
   # form on the project page that submits a proposal
   # VERIFIED on the live DOM (2026-10-25, `bidpilot inspect` on project
   # 621237): the real bid form has NO action/method (JS submits it) and
@@ -154,6 +231,7 @@ bid:
   # expertGuaranteePercent + validDays + message. The :has() selector pins
   # exactly that form; the generic selectors below stay as fallbacks.
   form_selectors:
+    - "form#init_message_form"
     - "form:has(input[name='bidAmount'])"
     - "form#bid-form"
     - "form#proposal-form"
@@ -202,15 +280,23 @@ bid:
 
 # --- auth -------------------------------------------------------------------
 auth:
-  mode: "cookie"           # "cookie" (PARSOCODERS_COOKIE / settings store) or "credentials"
+  # where the AI-guided login (ورود هوشمند) starts; the shape of the form is learned, not configured
+  # the real page the user signs in on himself (browser login, never a password)
+  login_url: "/login"
+  # how long the browser waits for the user (seconds). Nothing is kept on timeout.
+  timeout_seconds: 300
+  mode: "cookie"
   login_path: "/login"
-  username_field: "username"
-  password_field: "password"
   cookie_name: "PHPSESSID"
   # --- checking the saved session (used by /test and after setup) -------------
   # صفحه‌ای که فقط کاربر لاگین‌شده می‌بیند؛ اگر پیدا نشد، صفحه‌ی اصلی امتحان می‌شود.
   check_path: "/dashboard"
   # «حساب کاربری» is also present on login pages, so it is not proof of authentication.
   logged_in_markers: ["خروج از حساب", "داشبورد", "پروفایل من", "پنل کاربری"]
+  # لینک‌هایی که فقط حساب وارد‌شده دنبال می‌کند
+  account_paths: ["/coder/", "/dashboard"]
+  logout_paths: ["/logout", "/signout", "/users/logout"]
+  # فقط دکمهٔ «ورود» هدر؛ متن بدنه‌ی پروژه هرگز نشانه‌ی خروج نیست
+  logged_out_markers: ["ورود", "ورود / ثبت‌نام", "ورود به حساب"]
   login_markers: ["ورود به حساب", "فراموشی رمز", "بازیابی رمز"]
   require_auth_markers: true

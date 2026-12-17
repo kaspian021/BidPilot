@@ -18,6 +18,8 @@ from .proposal_page import FORM_SPEC
 class PonishaProfile(SiteProfile):
     name = "ponisha"
     modal_submit = True
+    api_token_only = True
+    require_web_session_for_api_token = True
     form = FORM_SPEC
     text = text_rules.TEXT_RULES
 

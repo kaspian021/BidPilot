@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from bidpilot.config import RuntimeConfig
 from bidpilot.ratelimit import RateLimiter, UsageGate
+from bidpilot.settings_store import SettingsStore
 from bidpilot.subscriptions.entitlements import entitlements_for_plan
 from bidpilot.subscriptions.plans import get_plan
 
@@ -66,6 +67,127 @@ async def test_pro_hourly_cap_is_30_not_the_yaml_default():
 async def test_free_hourly_cap_is_5():
     decision = await limiter("free", _Repo(hour=5)).check("parscoders")
     assert not decision.allowed and decision.limit == 5
+
+
+async def test_admin_limit_command_updates_nested_override_and_enforcement_immediately(tmp_path, monkeypatch):
+    from bidpilot import settings_store
+    from bidpilot.bot import BotService
+
+    store = SettingsStore(tmp_path / "settings.json")
+    monkeypatch.setattr(settings_store, "get_store", lambda: store)
+    bot = object.__new__(BotService)
+    bot.store = store
+    bot._log_admin_action = lambda *_args, **_kwargs: None
+
+    class DynamicPlanManager:
+        async def effective_plan(self, _chat_id):
+            return None, get_plan("free")
+
+    active_limiter = RateLimiter(
+        RuntimeConfig(),
+        _Repo(day=3),
+        user_chat_id="1",
+        subscription_manager=DynamicPlanManager(),
+        gate=UsageGate(),
+    )
+    messages = []
+
+    async def send(_chat_id, text, *_args, **_kwargs):
+        messages.append(text)
+
+    bot.send = send
+
+    await bot._handle_admin_set("1", "plan:free limits max_bids_per_day 3")
+
+    assert store.get("admin.plans.free.limits.max_bids_per_day") == 3
+    assert store.get("admin.plans.free.limits") == {"max_bids_per_day": 3}
+    decision = await active_limiter.check("parscoders")
+    assert not decision.allowed and decision.code == "day" and decision.limit == 3
+    assert "از همین لحظه" in messages[-1]
+
+    await bot._handle_admin_set("1", "plan:free limits max_active_sites 2")
+    await bot._handle_admin_set("1", "plan:free limits max_projects_per_poll 7")
+    updated = entitlements_for_plan(get_plan("free"))
+    assert updated.max_sites == 2
+    assert updated.max_projects_per_poll == 7
+
+
+async def test_admin_cannot_configure_a_zero_site_or_project_cap(tmp_path, monkeypatch):
+    from bidpilot import settings_store
+    from bidpilot.bot import BotService
+
+    store = SettingsStore(tmp_path / "settings.json")
+    monkeypatch.setattr(settings_store, "get_store", lambda: store)
+    bot = object.__new__(BotService)
+    bot.store = store
+    bot._log_admin_action = lambda *_args, **_kwargs: None
+    messages = []
+
+    async def send(_chat_id, text, *_args, **_kwargs):
+        messages.append(text)
+
+    bot.send = send
+
+    await bot._handle_admin_set("1", "plan:free limits max_active_sites 0")
+
+    assert store.get("admin.plans.free.limits.max_active_sites") is None
+    assert "بزرگ‌تر از صفر" in messages[-1]
+
+
+async def test_admin_plan_assignment_uses_configured_period_and_unknown_plans_are_refused(
+    tmp_path, monkeypatch
+):
+    from sqlalchemy import select
+
+    from bidpilot import settings_store
+    from bidpilot.bot import BotService
+    from bidpilot.db import Database
+    from bidpilot.subscriptions.manager import SubscriptionManager
+    from bidpilot.subscriptions.models import UserAccountRow
+
+    database_url = f"sqlite+aiosqlite:///{tmp_path / 'subscriptions.sqlite3'}"
+    db = Database(database_url)
+    await db.init()
+    async with db.session_factory() as session:
+        await SubscriptionManager(session).get_or_create_user("42")
+        await session.commit()
+
+    store = SettingsStore(tmp_path / "settings.json")
+    store.set("database_url", database_url)
+    store.set("users.42.plan_id", "elite")
+    store.set("admin.plans.pro.period_days", 13)
+    monkeypatch.setattr(settings_store, "get_store", lambda: store)
+    async with db.session_factory() as session:
+        _user, effective = await SubscriptionManager(session).effective_plan("42")
+        assert effective.id == "free"
+
+    bot = object.__new__(BotService)
+    bot.store = store
+    bot._log_admin_action = lambda *_args, **_kwargs: None
+    messages = []
+
+    async def send(_chat_id, text, *_args, **_kwargs):
+        messages.append(text)
+
+    bot.send = send
+
+    await bot._handle_admin_set("1", "user:42 plan pro")
+    async with db.session_factory() as session:
+        user = (
+            await session.execute(select(UserAccountRow).where(UserAccountRow.telegram_chat_id == "42"))
+        ).scalar_one()
+        assert user.plan_id == "pro"
+        assert user.plan_expires_at is not None
+        assert abs((user.plan_expires_at - user.plan_started_at).total_seconds() - 13 * 86400) < 2
+
+    await bot._handle_admin_set("1", "user:42 plan self-made")
+    async with db.session_factory() as session:
+        user = (
+            await session.execute(select(UserAccountRow).where(UserAccountRow.telegram_chat_id == "42"))
+        ).scalar_one()
+        assert user.plan_id == "pro"
+    assert "پلن نامعتبر" in messages[-1]
+    await db.dispose()
 
 
 async def test_gap_is_per_user_across_all_sites():

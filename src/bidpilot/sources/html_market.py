@@ -193,6 +193,7 @@ class ListingCheck(NamedTuple):
 
     Judged only from the source's own list URL — never from the account page:
     a Next.js dashboard shell is expected to contain no project cards.
+    Ponisha also reports explicit web-login markers from that same listing.
     """
 
     ok: bool
@@ -203,6 +204,8 @@ class ListingCheck(NamedTuple):
     user_id: int | None = None
     user_id_source: str = ""
     reason_code: str = ""
+    web_session_state: str = ""
+    web_session_evidence: str = ""
 
 
 def search_url_user_id(url: str, param: str) -> int | None:
@@ -412,17 +415,15 @@ class HtmlMarketSource(Source):
     def headers(self) -> dict[str, str]:
         headers = super().headers()
         headers.update(self.credentials.headers or {})
-        # A stored Bearer token is the real login on sites whose cookie is only
-        # an encrypted blob for their own JavaScript. Never send an expired one:
-        # a stale token would mix a valid cookie with a dead login. The header
-        # and its prefix come from the site profile, so a site that wants
-        # another scheme changes its own package, not this file.
-        token = self.bearer_token()
-        if token:
-            spec = self.site_profile.auth
-            header = str(spec.token_header or "Authorization")
-            prefix = str(spec.token_prefix or "").strip()
-            headers[header] = f"{prefix} {token}".strip() if prefix else token
+        # Some site tokens authenticate only their API; this shared header set
+        # is also used for HTML pages. Preserve other adapters' auth modes.
+        if not getattr(self.site_profile, "api_token_only", False):
+            token = self.bearer_token()
+            if token:
+                spec = self.site_profile.auth
+                header = str(spec.token_header or "Authorization")
+                prefix = str(spec.token_prefix or "").strip()
+                headers[header] = f"{prefix} {token}".strip() if prefix else token
         return headers
 
     def auth_mode(self) -> str:
@@ -439,10 +440,11 @@ class HtmlMarketSource(Source):
 
     def bearer_token(self) -> str:
         """The stored Bearer token, or "" when missing/expired."""
-        token = str(getattr(self.credentials, "token", None) or "").strip()
+        credentials = getattr(self, "credentials", None)
+        token = str(getattr(credentials, "token", None) or "").strip()
         if not token:
             return ""
-        if token_is_expired(getattr(self.credentials, "token_expires_at", None)):
+        if token_is_expired(getattr(credentials, "token_expires_at", None)):
             return ""
         return token
 
@@ -467,9 +469,13 @@ class HtmlMarketSource(Source):
             return None
         try:
             client = await self.client()
+            spec = self.site_profile.auth
+            header = str(spec.token_header or "Authorization")
+            prefix = str(spec.token_prefix or "").strip()
+            auth_value = f"{prefix} {token}".strip() if prefix else token
             response = await client.get(
                 url,
-                headers={"accept": "application/json", "Authorization": f"Bearer {token}"},
+                headers={"accept": "application/json", header: auth_value},
             )
         except httpx.HTTPError as exc:
             log.warning(
@@ -730,11 +736,12 @@ class HtmlMarketSource(Source):
         }
 
     async def verify_session(self) -> tuple[bool, str]:
-        """Check the stored account by opening a page only a logged-in user sees.
+        """Verify available credentials without conflating API and web login.
 
         Cookie mode cannot be *proved* without a request, so we fetch
-        ``auth.check_path`` and look for the site's own markers. When the page is
-        inconclusive we say so instead of blocking the user.
+        ``auth.check_path`` and look for the site's own markers. API tokens are
+        verified against their API but do not by themselves prove web login.
+        When a page is inconclusive we say so instead of blocking the user.
         """
         self._session_proven = False
         auth = self.settings.get("auth") or {}
@@ -774,9 +781,8 @@ class HtmlMarketSource(Source):
             _record_verify(self, False, "login_route_gate_blocked", gate_message=route_message[:200])
             return False, route_message
 
-        # A captured Bearer token is the login itself on sites whose cookie is
-        # only readable by their JavaScript. Ask the site's own API and stop:
-        # a redirect to the login page for the cookie alone is not a dead session.
+        # A captured Bearer token proves API access, not necessarily the
+        # server-rendered marketplace session used by proposal forms.
         stored_token = str(getattr(self.credentials, "token", None) or "").strip()
         api_cfg = self.api_settings() if callable(getattr(self, "api_settings", None)) else {}
         me_path = str(api_cfg.get("me_path") or "").strip()
@@ -788,9 +794,11 @@ class HtmlMarketSource(Source):
             payload = await self.api_get_json(me_path)
             user_id = parser.user_id_from_json(payload) if payload is not None else None
             if payload is not None and user_id is not None:
-                self._session_proven = True
                 _record_verify(self, True, "token_accepted_by_api", user_id=user_id)
-                return True, "ورود با توکن حساب تأیید شد ✅"
+                return (
+                    True,
+                    "توکن API حساب معتبر است؛ ورود در وب‌سایت و امکان ثبت پیشنهاد جداگانه بررسی می‌شود.",
+                )
             self._invalidate_expired_session()
             _record_verify(self, False, "token_rejected_by_api")
             return (
@@ -1277,6 +1285,15 @@ class HtmlMarketSource(Source):
                 user_id_source=search.user_id_source,
                 reason_code="listing_login_redirect",
             )
+        web_session_state = ""
+        web_session_evidence = ""
+        session_check = getattr(self.site_profile, "session_state", None)
+        if callable(session_check):
+            auth_state = session_check(html, self.settings.get("auth") or {})
+            if isinstance(auth_state, dict):
+                web_session_state = str(auth_state.get("state") or "")
+                web_session_evidence = str(auth_state.get("evidence") or "")
+
         projects = parser.parse_list_page(html, list_cfg, self.name, self.base_url)
         projects = self.site_profile.apply_list_rows(html, projects, self.name, self.base_url)
         if not projects:
@@ -1289,6 +1306,8 @@ class HtmlMarketSource(Source):
                 user_id=search.user_id,
                 user_id_source=search.user_id_source,
                 reason_code="listing_empty",
+                web_session_state=web_session_state,
+                web_session_evidence=web_session_evidence,
             )
         return ListingCheck(
             True,
@@ -1299,6 +1318,8 @@ class HtmlMarketSource(Source):
             user_id=search.user_id,
             user_id_source=search.user_id_source,
             reason_code="listing_ok",
+            web_session_state=web_session_state,
+            web_session_evidence=web_session_evidence,
         )
 
     async def healthcheck(self) -> tuple[bool, str]:

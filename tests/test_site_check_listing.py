@@ -58,17 +58,32 @@ def _source(**settings) -> PonishaSource:
 class _FakeSource:
     """A source whose dashboard is a shell but whose list is readable."""
 
-    def __init__(self, session_ok: bool, listing: ListingCheck, *, reason: str = "no_logged_in_marker_found"):
+    def __init__(
+        self,
+        session_ok: bool,
+        listing: ListingCheck,
+        *,
+        reason: str = "no_logged_in_marker_found",
+        api_token: bool = False,
+    ):
         self.name = "ponisha"
         self._session_ok = session_ok
         self._listing = listing
         self._reason = reason
+        self._api_token = api_token
+        self.site_profile = SimpleNamespace(require_web_session_for_api_token=True)
         self.last_verify_report: dict[str, object] = {}
 
     async def verify_session(self):
         self.last_verify_report = {
             "ok": self._session_ok,
-            "reason_code": "session_ok" if self._session_ok else self._reason,
+            "reason_code": (
+                "token_accepted_by_api"
+                if self._session_ok and self._api_token
+                else "session_ok"
+                if self._session_ok
+                else self._reason
+            ),
             "visible_text_chars": 90,
             "next_js_shell": True,
         }
@@ -176,6 +191,54 @@ async def test_a_list_url_with_no_projects_is_reported_unreadable(wired):
 
 
 @pytest.mark.asyncio
+async def test_api_token_with_guest_listing_is_not_reported_as_signed_in(wired):
+    store, install = wired
+    install(
+        _FakeSource(
+            session_ok=True,
+            api_token=True,
+            listing=ListingCheck(
+                True,
+                "۲ پروژه در صفحه اول پیدا شد.",
+                2,
+                url=SEARCH_URL,
+                status=200,
+                user_id=USER_ID,
+                user_id_source="session",
+                reason_code="listing_ok",
+                web_session_state="logged_out",
+                web_session_evidence="guest_header_pair",
+            ),
+        )
+    )
+
+    check = await sitecheck.check_site(store, site="ponisha", config_path="config/config.yaml")
+
+    assert check.ok is False
+    assert check.session_ok is False
+    assert check.api_session_ok is True
+    assert check.reason_code == "web_session_guest"
+    assert "توکن API معتبر است" in check.detail
+    assert "نشست وب مهمان است" in check.title
+    assert "برای ارسال پیشنهاد" in check.message()
+
+
+@pytest.mark.asyncio
+async def test_api_token_with_unclassified_listing_is_not_claimed_as_web_login(wired):
+    store, install = wired
+    install(_FakeSource(session_ok=True, api_token=True, listing=_readable_listing()))
+
+    check = await sitecheck.check_site(store, site="ponisha", config_path="config/config.yaml")
+
+    assert check.ok is True  # public listing can still be read
+    assert check.session_ok is False
+    assert check.api_session_ok is True
+    assert check.web_session_state == ""
+    assert "نشست وب تأیید نشد" in check.title
+    assert "وارد حساب شما شدیم" not in check.title
+
+
+@pytest.mark.asyncio
 async def test_the_log_never_carries_the_session_cookie(wired, caplog):
     store, install = wired
     install(_FakeSource(session_ok=True, listing=_readable_listing()))
@@ -213,6 +276,24 @@ async def test_check_listing_reads_the_profile_search_url_with_the_id():
     assert result.status == 200
     assert result.user_id == USER_ID
     assert result.user_id_source == "config"
+    await source.aclose()
+
+
+@respx.mock
+async def test_check_listing_identifies_ponisha_guest_header():
+    guest_html = PAGE1.replace(
+        "<body>",
+        "<body><header><a href='/users/login'>ورود</a><a href='/users/register'>ثبت‌نام</a></header>",
+        1,
+    )
+    respx.get(SEARCH_URL).mock(return_value=httpx.Response(200, text=guest_html))
+    source = _source(list={"search_url": SEARCH_URL, "max_pages": 1})
+
+    result = await source.check_listing()
+
+    assert result.ok is True
+    assert result.web_session_state == "logged_out"
+    assert result.web_session_evidence == "guest_header_pair"
     await source.aclose()
 
 

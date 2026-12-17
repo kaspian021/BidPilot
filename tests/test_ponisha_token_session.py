@@ -98,10 +98,10 @@ async def test_no_token_and_no_configured_url_is_a_clear_error():
 
 
 @pytest.mark.asyncio
-async def test_a_valid_token_is_sent_as_a_bearer_header():
+async def test_a_valid_token_is_not_sent_as_a_global_marketplace_header():
     source = _source(make_token())
 
-    assert source.headers()["Authorization"] == f"Bearer {source.credentials.token}"
+    assert "Authorization" not in source.headers()
     assert "Authorization" not in source.credentials.headers
     await source.aclose()
 

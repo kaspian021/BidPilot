@@ -70,7 +70,6 @@ async def test_without_a_saved_state_the_cookie_jar_is_copied():
     assert browser.context.added and browser.context.added[0]["name"] == "sid"
 
 
-
 async def test_bearer_token_is_added_only_to_the_configured_https_api_origin():
     browser = FakeBrowser()
     auth = {
@@ -79,9 +78,7 @@ async def test_bearer_token_is_added_only_to_the_configured_https_api_origin():
         "header": "Authorization",
         "prefix": "Bearer",
     }
-    await new_site_context(
-        browser, {"locale": "fa-IR"}, httpx.Cookies(), "https://ponisha.ir", STATE, auth
-    )
+    await new_site_context(browser, {"locale": "fa-IR"}, httpx.Cookies(), "https://ponisha.ir", STATE, auth)
 
     assert len(browser.context.routes) == 1
     pattern, handler = browser.context.routes[0]

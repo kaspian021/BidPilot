@@ -730,7 +730,20 @@ class BotService:
                             ):
                                 val = int(clean)
                                 if val < 0:
-                                    raise ValueError("negative")
+                                    raise ValueError("مقدار عددی نباید منفی باشد")
+                                pending_parts = str(pending_key).split(".")
+                                if (
+                                    len(pending_parts) == 5
+                                    and pending_parts[:2] == ["admin", "plans"]
+                                    and pending_parts[3] == "limits"
+                                ):
+                                    from .subscriptions.plans import set_plan_limit_override
+
+                                    val = set_plan_limit_override(
+                                        self.store, pending_parts[2], pending_parts[4], val
+                                    )
+                                elif pending_parts[-1] == "period_days" and val == 0:
+                                    raise ValueError("دوره پلن باید بزرگ‌تر از صفر باشد")
                                 self.store.set(str(pending_key), val)
                                 display_val = str(val)
                             else:
@@ -745,11 +758,19 @@ class BotService:
                                 f"✅ ذخیره شد: <code>{esc(str(pending_key))} = {esc(display_val)}</code>",
                             )
                             return
-                        except ValueError:
-                            await self.send(
-                                chat_id,
-                                f"❌ مقدار نامعتبر: <code>{esc(text)}</code> — فقط عدد بفرست (مثلا 350000).\nلغو: /cancel",
+                        except ValueError as exc:
+                            pending_text = str(pending_key)
+                            plan_numeric_input = (
+                                pending_text.startswith("admin.plans.") and clean.lstrip("-").isdigit()
                             )
+                            if plan_numeric_input:
+                                message = f"❌ {escape(str(exc))} — مقدار قبلی حفظ شد."
+                            else:
+                                message = (
+                                    f"❌ مقدار نامعتبر: <code>{esc(text)}</code> — فقط عدد بفرست "
+                                    "(مثلا 350000).\nلغو: /cancel"
+                                )
+                            await self.send(chat_id, message)
                             return
                         except Exception as e:
                             await self.send(chat_id, f"❌ خطا: {escape(str(e))}")
@@ -2741,6 +2762,7 @@ class BotService:
                         "max_bids_per_month",
                         "min_seconds_between_bids",
                         "max_active_sites",
+                        "max_projects_per_poll",
                     ]:
                         v = self.store.get(f"admin.plans.{p['id']}.limits.{f}")
                         if v is not None:
@@ -2786,6 +2808,7 @@ class BotService:
                         "max_bids_per_month",
                         "min_seconds_between_bids",
                         "max_active_sites",
+                        "max_projects_per_poll",
                     ]:
                         v = self.store.get(f"admin.plans.{pid}.limits.{f}")
                         if v is not None:
@@ -2836,6 +2859,16 @@ class BotService:
                                     {
                                         "text": "⏱ تاخیر",
                                         "callback_data": f"admin:plan:limit:min_seconds_between_bids:{pid}",
+                                    },
+                                ],
+                                [
+                                    {
+                                        "text": "🌐 سایت همزمان",
+                                        "callback_data": f"admin:plan:limit:max_active_sites:{pid}",
+                                    },
+                                    {
+                                        "text": "🔎 پروژه در هر دور",
+                                        "callback_data": f"admin:plan:limit:max_projects_per_poll:{pid}",
                                     },
                                 ],
                                 [{"text": "◀️ بازگشت", "callback_data": f"admin:plan:{pid}"}],
@@ -3312,6 +3345,28 @@ class BotService:
             return
         # user:xxx sugar
         rest = rest.strip()
+        plan_parts = rest.split()
+        if len(plan_parts) >= 2 and plan_parts[0].startswith("plan:") and plan_parts[1] == "limits":
+            from .subscriptions.plans import set_plan_limit_override
+
+            if len(plan_parts) != 4:
+                await self.send(
+                    chat_id,
+                    "فرمت سقف پلن: <code>/admin_set plan:free limits max_bids_per_day 20</code>",
+                )
+                return
+            plan_id = plan_parts[0].split(":", 1)[1]
+            try:
+                value = set_plan_limit_override(self.store, plan_id, plan_parts[2], plan_parts[3])
+            except ValueError as exc:
+                await self.send(chat_id, f"❌ {escape(str(exc))}")
+                return
+            key = f"admin.plans.{plan_id}.limits.{plan_parts[2]}"
+            self._log_admin_action(chat_id, "plan:limits", key=key, value=str(value))
+            await self.send(
+                chat_id, f"✅ ذخیره شد و از همین لحظه اعمال می‌شود: <code>{esc(key)} = {value}</code>"
+            )
+            return
         # handle sugar: plan:xxx, user:xxx
         if rest.startswith("plan:") or rest.startswith("user:"):
             # translate to store keys
@@ -3335,14 +3390,27 @@ class BotService:
                             "period": "admin.plans.{}.period_days",
                             "title": "admin.plans.{}.title",
                         }
+                        if field in {"price", "period"}:
+                            from .subscriptions.plans import PLANS
+
+                            if pid not in PLANS:
+                                await self.send(chat_id, f"پلن نامعتبر: {escape(pid)}")
+                                return
                         key_tmpl = key_map.get(field, f"admin.plans.{{}}.{field}")
                         key = key_tmpl.format(pid)
                         # try convert numeric
                         try:
                             if field in {"price", "period"} or "price" in key:
                                 value = str(int(value.replace(",", "").replace("٬", "")))
+                                if int(value) < 0 or (field == "period" and int(value) == 0):
+                                    raise ValueError("invalid plan price or period")
                             self.store.set(key, int(value))
                         except ValueError:
+                            if field in {"price", "period"}:
+                                await self.send(
+                                    chat_id, "❌ قیمت باید صفر یا بیشتر و دوره باید بزرگ‌تر از صفر باشد."
+                                )
+                                return
                             self.store.set(key, value)
                         self._log_admin_action(chat_id, f"plan:{pid}:{field}", key=key, value=value)
                         await self.send(chat_id, f"✅ ذخیره شد: <code>{esc(key)} = {esc(value)}</code>")
@@ -3361,6 +3429,7 @@ class BotService:
 
                         from .db import Database
                         from .subscriptions.models import UserAccountRow
+                        from .subscriptions.plans import PLANS, get_plan
 
                         db = Database(
                             str(self.store.get("database_url") or "sqlite+aiosqlite:///data/bidpilot.sqlite3")
@@ -3377,17 +3446,32 @@ class BotService:
                                 await db.dispose()
                                 return
                             if field == "plan":
-                                row.plan_id = value.strip().lower()
+                                plan_id = value.strip().lower()
+                                if plan_id not in PLANS:
+                                    await self.send(chat_id, f"پلن نامعتبر: {escape(plan_id)}")
+                                    await db.dispose()
+                                    return
+                                plan = get_plan(plan_id)
+                                row.plan_id = plan.id
                                 row.plan_started_at = datetime.now(timezone.utc)
-                                row.plan_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+                                row.plan_expires_at = datetime.now(timezone.utc) + timedelta(
+                                    days=plan.period_days
+                                )
                                 await s.commit()
                                 await self.send(
                                     chat_id,
                                     f"✅ پلن {esc(uid)} → <b>{esc(row.plan_id)}</b> تا {esc(row.plan_expires_at.strftime('%Y-%m-%d'))}",
                                 )
                             elif field in {"extend", "extend_bonus", "bonus"}:
-                                days = int(value.split()[0])
-                                plan_id = value.split()[1] if len(value.split()) > 1 else row.plan_id
+                                bonus_parts = value.split()
+                                days = int(bonus_parts[0])
+                                plan_id = bonus_parts[1].lower() if len(bonus_parts) > 1 else row.plan_id
+                                if field != "extend" and len(bonus_parts) > 1:
+                                    if plan_id not in PLANS:
+                                        await self.send(chat_id, f"پلن نامعتبر: {escape(plan_id)}")
+                                        await db.dispose()
+                                        return
+                                    plan_id = get_plan(plan_id).id
                                 # extend
                                 now = datetime.now(timezone.utc)
                                 base = (

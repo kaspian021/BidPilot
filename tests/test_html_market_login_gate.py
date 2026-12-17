@@ -43,6 +43,23 @@ def test_login_gate_requires_both_user_verified_session_and_shared_site_route(mo
     assert ok and not reason
 
 
+def test_ponisha_login_gate_requires_web_evidence_for_this_run(monkeypatch):
+    from bidpilot import user_sites
+
+    monkeypatch.setattr(user_sites, "site_login_path_ready", lambda site: True)
+    source = bare_source(verified=True)
+    source.site_profile = SimpleNamespace(require_web_session_for_api_token=True)
+    source._session_proven = False
+
+    ok, reason = source._verified_login_gate()
+
+    assert not ok
+    assert "نشست وب" in reason
+    source._session_proven = True
+    ok, reason = source._verified_login_gate()
+    assert ok and not reason
+
+
 @pytest.mark.asyncio
 async def test_submit_bid_stops_before_any_builtin_or_browser_fallback_when_route_is_paused(monkeypatch):
     from bidpilot import user_sites

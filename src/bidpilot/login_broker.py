@@ -421,10 +421,12 @@ class LoginBroker:
         ``evidence`` is a marker name or a short reason — never a cookie
         value and never a token.
         """
-        # Strongest proof, independent of the page's look: the site's own API
-        # accepted a request carrying a Bearer token. A guest sends none and a
-        # dead token is refused, so this never fires for a logged-out browser.
-        if api_token:
+        # An API token proves API access, but some sites require a distinct
+        # browser session for their web UI and proposal form.
+        require_web_session = bool(
+            getattr(self.profile, "require_web_session_for_api_token", False)
+        )
+        if api_token and not require_web_session:
             claims = decode_jwt(api_token)
             if claims is None or not claims.is_expired():
                 return True, "logged_in", "api_bearer_token(request)"
@@ -458,10 +460,12 @@ class LoginBroker:
         # neither «خروج» nor the guest pair) is proven by the session cookie
         # having changed since the first poll — never when the DOM explicitly
         # says logged_out (login form / guest header still on screen).
-        if self.cookie_changed and state_text != "logged_out":
+        if self.cookie_changed and state_text != "logged_out" and not require_web_session:
             auth = self.settings.get("auth") if isinstance(self.settings, dict) else None
             name = str((auth or {}).get("cookie_name") or "session")
             return True, "logged_in", f"session_cookie_changed:{name}"
+        if api_token and require_web_session and state_text != "logged_out":
+            return False, state_text, "api_token_without_web_session"
         return False, state_text, evidence
 
     def signed_in(

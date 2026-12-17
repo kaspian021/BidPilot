@@ -576,7 +576,7 @@ async def test_live_pipeline_blocks_fetch_when_session_verification_fails(tmp_pa
     assert report.fetched == 0
     assert report.errors and "احراز هویت" in report.errors[0]
     assert fetch_calls["count"] == 0
-    assert notifier.kinds(EventKind.ERROR)
+    assert notifier.kinds(EventKind.DIGEST)
     await application.close()
 
 

@@ -100,6 +100,21 @@ async def test_other_chats_are_rejected(tmp_path, monkeypatch):
     assert "999" in api.last_text
 
 
+async def test_internal_operation_error_is_logged_but_not_shown_to_user(tmp_path, monkeypatch, caplog):
+    import logging
+
+    service, api, _ = make_service(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+
+    await service._send_operation_unavailable(
+        "777", "payment_create", RuntimeError("database password leaked")
+    )
+
+    assert "database password leaked" not in api.last_text
+    assert "فعلاً ممکن نشد" in api.last_text
+    assert "payment_create" in caplog.text
+
+
 async def test_setup_answers_are_saved_and_flow_advances(tmp_path, monkeypatch):
     service, api, store = make_service(tmp_path, monkeypatch)
     await service.handle_update(message(777, "/start"))
@@ -552,8 +567,8 @@ def test_pdf_failure_keeps_the_queue_and_offers_a_retry(tmp_path, monkeypatch):
     asyncio.run(service.handle_command("777", "/profile", ""))
 
     text = api.last_text
-    assert "ناموفق" in text
-    assert "pypdf" in text
+    assert "خواندن فایل PDF کامل نشد" in text
+    assert "pypdf" not in text
     # the retry must not require re-uploading the file
     buttons = [row[0]["callback_data"] for row in api.sent[-1][2]["inline_keyboard"]]
     assert "profile:retry" in buttons

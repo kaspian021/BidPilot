@@ -97,23 +97,22 @@ def test_pdf_upload_installs_pypdf_before_reading(tmp_path, monkeypatch):
 
     assert ok is True
     texts = "\n".join(text for _, text, _ in api.sent)
-    assert "نصبش می‌کنم" in texts
+    assert "دارم فایل PDF را آماده می‌کنم" in texts
     assert "✅ نصب شد" in texts
 
 
 def test_failed_install_shows_a_command_that_works_in_this_venv(tmp_path, monkeypatch):
     import asyncio
-    import sys
-
     service, api, store = make_service(tmp_path, monkeypatch, pypdf=False)
     monkeypatch.setattr(deps, "ensure", lambda module, **kw: (False, "no network"))
 
     ok = asyncio.run(service._ensure_pdf_reader("777"))
 
     assert ok is False
-    assert sys.executable in api.last_text
+    assert "pypdf" not in api.last_text
+    assert "اینترنت" not in api.last_text
     assert store.get("users.777.profile.import_error")
-    assert "ورود دستی" in api.last_text
+    assert "اطلاعات را دستی وارد کنی" in api.last_text
 
 
 def test_failed_import_does_not_claim_the_profile_was_saved(tmp_path, monkeypatch):

@@ -156,13 +156,31 @@ async def test_a_logged_out_page_fails_fast_and_never_opens_the_modal(monkeypatc
     )
 
     assert result.status is SubmissionStatus.FAILED
-    assert result.payload_debug["reason_code"] == "not_logged_in"
+    assert result.payload_debug["reason_code"] == "web_session_guest"
     assert result.payload_debug["auth_state"] == "logged_out"
     assert result.payload_debug["path_problem"] is False
     assert client.gets == 2  # one load, exactly one reload
     assert "[BID][AUTH] source=ponisha id=765964 state=logged_out" in caplog.text
     assert "where=reload" in caplog.text
     assert "FORM-FIELDS-MISSING" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_unclassified_ponisha_page_fails_closed_before_opening_the_proposal_form(monkeypatch):
+    async def boom(**_kwargs):  # pragma: no cover - must not run
+        raise AssertionError("an unverified web session must not open the modal")
+
+    monkeypatch.setattr(html_market, "submit_proposal_modal", boom)
+    client = _Client("<html><body><main>Public project</main></body></html>")
+
+    result = await html_market.HtmlMarketSource._submit_bid_builtin(
+        _source(client), _project(), Proposal(text=DESCRIPTION, generated_by="test"), 12_000_000, 10
+    )
+
+    assert result.status is SubmissionStatus.FAILED
+    assert result.payload_debug["reason_code"] == "web_session_unproven"
+    assert result.payload_debug["auth_state"] == "unknown"
+    assert client.gets == 2  # one load and one evidence refresh; no form submission
 
 
 def test_a_logged_in_fixture_has_the_bid_form_the_core_expects():

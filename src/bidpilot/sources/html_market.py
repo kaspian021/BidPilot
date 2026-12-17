@@ -624,6 +624,14 @@ class HtmlMarketSource(Source):
                 f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
                 "از /market همین سایت را متصل و آزمایش کن."
             )
+        if (
+            getattr(getattr(self, "site_profile", None), "require_web_session_for_api_token", False)
+            and not getattr(self, "_session_proven", False)
+        ):
+            return False, (
+                f"نشست وب «{self.name}» در این اجرا تأیید نشده است؛ "
+                "برای جلوگیری از ارسال اشتباه، پیشنهاد ثبت نمی‌شود. /market را بررسی کن."
+            )
         return self._login_route_gate()
 
     def credentials_present(self) -> bool:
@@ -681,7 +689,7 @@ class HtmlMarketSource(Source):
         }
 
     def _invalidate_expired_session(self) -> None:
-        """Invalidate only this account's verification after explicit login rejection."""
+        """Invalidate this account's verification after explicit session rejection."""
         self._session_proven = False
         chat_id = getattr(self, "_credential_chat_id", None)
         try:
@@ -794,6 +802,47 @@ class HtmlMarketSource(Source):
             payload = await self.api_get_json(me_path)
             user_id = parser.user_id_from_json(payload) if payload is not None else None
             if payload is not None and user_id is not None:
+                require_web_session = bool(
+                    getattr(
+                        getattr(self, "site_profile", None),
+                        "require_web_session_for_api_token",
+                        False,
+                    )
+                )
+                if require_web_session:
+                    listing = await self.check_listing()
+                    web_state = str(getattr(listing, "web_session_state", "") or "")
+                    web_evidence = str(getattr(listing, "web_session_evidence", "") or "")
+                    if web_state == "logged_in":
+                        self._session_proven = True
+                        _record_verify(
+                            self,
+                            True,
+                            "web_session_logged_in",
+                            api_session_ok=True,
+                            user_id=user_id,
+                            web_session_state=web_state,
+                            web_session_evidence=web_evidence,
+                            listing_reason_code=str(getattr(listing, "reason_code", "") or ""),
+                        )
+                        return True, "نشست وب حساب کاربری تأیید شد ✅"
+
+                    self._invalidate_expired_session()
+                    reason_code = "web_session_guest" if web_state == "logged_out" else "web_session_unproven"
+                    _record_verify(
+                        self,
+                        False,
+                        reason_code,
+                        api_session_ok=True,
+                        user_id=user_id,
+                        web_session_state=web_state or "unknown",
+                        web_session_evidence=web_evidence,
+                        listing_reason_code=str(getattr(listing, "reason_code", "") or ""),
+                    )
+                    return False, (
+                        "ورود به وب‌سایت پونیشا تأیید نشد؛ برای جلوگیری از ارسال پیشنهاد، "
+                        "نشست را از /market دوباره بررسی کن."
+                    )
                 _record_verify(self, True, "token_accepted_by_api", user_id=user_id)
                 return (
                     True,
@@ -2269,7 +2318,12 @@ class HtmlMarketSource(Source):
             state.get("state"),
             state.get("evidence"),
         )
-        if state.get("state") != "logged_out":
+        require_web_session = bool(
+            getattr(self.site_profile, "require_web_session_for_api_token", False)
+        )
+        if state.get("state") != "logged_out" and not (
+            require_web_session and state.get("state") == "unknown"
+        ):
             return state
         try:
             page = await client.get(page_path)
@@ -2372,6 +2426,32 @@ class HtmlMarketSource(Source):
         # trigger exists logged out, the form never does. Ask the site for
         # signed-in evidence before hunting for a form that cannot be there.
         auth = await self._auth_state(client, page, page_path, project)
+        require_web_session = bool(
+            getattr(self.site_profile, "require_web_session_for_api_token", False)
+        )
+        if require_web_session and auth.get("state") != "logged_in":
+            state = str(auth.get("state") or "unknown")
+            reason_code = "web_session_guest" if state == "logged_out" else "web_session_unproven"
+            log.warning(
+                "[BID][AUTH-FAILED] source=%s id=%s reason=%s evidence=%r",
+                self.name,
+                project.external_id,
+                reason_code,
+                auth.get("evidence"),
+            )
+            return SubmissionResult(
+                status=SubmissionStatus.FAILED,
+                message=(
+                    f"اتصال مرورگری حساب «{self.name}» در صفحهٔ پیشنهاد تأیید نشد؛ "
+                    "برای ایمنی هیچ پیشنهادی ثبت نشد. از /market دوباره وارد شو و /test را اجرا کن."
+                ),
+                payload_debug={
+                    "reason_code": reason_code,
+                    "auth_state": state,
+                    "auth_evidence": auth.get("evidence"),
+                    "path_problem": False,
+                },
+            )
         if auth.get("state") == "logged_out":
             log.warning(
                 "[BID][AUTH-FAILED] source=%s id=%s reason=not_logged_in evidence=%r",

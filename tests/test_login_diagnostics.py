@@ -82,16 +82,17 @@ def test_listing_failure_is_not_reported_as_a_failed_login():
     )
     assert "ورود تأیید شد" in check.title
     message = check.message()
-    assert "مشکل از خواندن لیست پروژه" in message
+    assert "دریافت پروژه‌ها فعلاً ممکن نشد" in message
     assert "/market" not in message  # the account itself is fine, do not send the user away
-    assert "session_ok_listing_unreadable" in message
+    assert "session_ok_listing_unreadable" not in message
+    assert "ok\n" not in message
 
 
-def test_rejected_session_message_carries_a_reason_code():
+def test_rejected_session_message_hides_internal_reason_codes():
     check = SiteCheck("ponisha", "پونیشا", False, "x", reason_code="redirected_to_login_or_denied")
-    assert "ورود به حساب انجام نشد" in check.title
+    assert "اتصال حساب کامل تأیید نشد" in check.title
     assert "/market" in check.message()
-    assert "redirected_to_login_or_denied" in check.message()
+    assert "redirected_to_login_or_denied" not in check.message()
 
 
 def test_successful_check_has_no_failure_code():

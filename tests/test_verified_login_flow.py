@@ -72,7 +72,15 @@ async def test_post_setup_verifies_the_exact_selected_site_without_shared_route(
 
     async def fake_check(*args, **kwargs):
         calls.append(kwargs)
-        return SiteCheck("ponisha", "پونیشا", True, "ورود تأیید شد", method="cookie")
+        return SiteCheck(
+            "ponisha",
+            "پونیشا",
+            True,
+            "ورود تأیید شد",
+            method="cookie",
+            session_ok=True,
+            web_session_state="logged_in",
+        )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
     # The live DOM detector is available for this registered site; only the
@@ -99,7 +107,13 @@ async def test_a_successful_session_test_marks_the_browser_session_verified(tmp_
 
     async def fake_check(*args, **kwargs):
         return SiteCheck(
-            "parscoders", "پارس‌کدرز", True, "وارد حساب کاربری شدیم ✅", method="cookie", projects=3
+            "parscoders",
+            "پارس‌کدرز",
+            True,
+            "وارد حساب کاربری شدیم ✅",
+            method="cookie",
+            projects=3,
+            session_ok=True,
         )
 
     monkeypatch.setattr(bot_module, "check_site", fake_check)
@@ -285,7 +299,15 @@ async def test_adaptive_login_does_not_persist_a_shared_method_route(tmp_path, m
     monkeypatch.setattr(login_manager_module, "get_login_manager", lambda: manager)
 
     async def confirmed_check(*_args, **_kwargs):
-        return SiteCheck("ponisha", "پونیشا", True, "نشست تأیید شد", method="cookie")
+        return SiteCheck(
+            "ponisha",
+            "پونیشا",
+            True,
+            "نشست تأیید شد",
+            method="cookie",
+            session_ok=True,
+            web_session_state="logged_in",
+        )
 
     monkeypatch.setattr(bot_module, "check_site", confirmed_check)
     assert await service._post_setup("777", site="ponisha", login_wizard=wizard)

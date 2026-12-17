@@ -6,7 +6,8 @@ import logging
 
 import httpx
 
-from ..models import Event
+from ..error_analyzer import ACCOUNT_STOP_CATEGORIES, AUTH_CATEGORIES, analyze_error
+from ..models import Event, EventKind, SubmissionStatus
 from .base import Notifier
 from .formatting import render_event
 
@@ -52,6 +53,10 @@ class TelegramNotifier(Notifier):
     async def send(self, event: Event) -> bool:
         if not self.enabled:
             return False
+        event = _telegram_safe_event(event)
+        if event is None:
+            log.debug("Suppressed non-user-actionable Telegram event")
+            return True
         text = render_event(event, full_proposal=self.send_full_proposal)
         client = await self._get_client()
         all_ok = True
@@ -101,6 +106,33 @@ class TelegramNotifier(Notifier):
 def _scrub(error: object, token: str | None) -> str:
     text = str(error)
     return text.replace(token, "***") if token else text
+
+
+def _telegram_safe_event(event: Event) -> Event | None:
+    """Keep internal failures in logs; only send actionable account issues to users."""
+    if event.kind not in {EventKind.ERROR, EventKind.BID_SKIPPED}:
+        return event
+
+    result = event.bid.result if event.bid else None
+    if result is None:
+        return None if event.kind == EventKind.ERROR else event
+
+    analysis = analyze_error(
+        result.message,
+        status_code=result.http_status,
+        reason_code=str((result.payload_debug or {}).get("reason_code") or ""),
+    )
+    if analysis["category"] in AUTH_CATEGORIES | ACCOUNT_STOP_CATEGORIES:
+        safe_event = event.model_copy(deep=True)
+        safe_result = safe_event.bid.result
+        safe_result.message = f"{analysis['title']} {analysis['action']}"
+        safe_result.payload_debug = {}
+        safe_result.http_status = None
+        return safe_event
+
+    if event.kind == EventKind.ERROR or result.status == SubmissionStatus.FAILED:
+        return None
+    return event
 
 
 def split_message(text: str, limit: int = 3_900) -> list[str]:

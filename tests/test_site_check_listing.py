@@ -191,8 +191,14 @@ async def test_a_list_url_with_no_projects_is_reported_unreadable(wired):
 
 
 @pytest.mark.asyncio
-async def test_api_token_with_guest_listing_is_not_reported_as_signed_in(wired):
+async def test_api_token_with_guest_listing_is_logged_but_not_exposed_to_user(wired, caplog, monkeypatch):
     store, install = wired
+    invalidated = []
+    monkeypatch.setattr(
+        sitecheck,
+        "invalidate_credentials_verification",
+        lambda target_store, name, **kwargs: invalidated.append((target_store, name, kwargs)),
+    )
     install(
         _FakeSource(
             session_ok=True,
@@ -212,15 +218,23 @@ async def test_api_token_with_guest_listing_is_not_reported_as_signed_in(wired):
         )
     )
 
-    check = await sitecheck.check_site(store, site="ponisha", config_path="config/config.yaml")
+    with caplog.at_level(logging.INFO):
+        check = await sitecheck.check_site(store, site="ponisha", config_path="config/config.yaml")
 
     assert check.ok is False
     assert check.session_ok is False
     assert check.api_session_ok is True
     assert check.reason_code == "web_session_guest"
     assert "توکن API معتبر است" in check.detail
-    assert "نشست وب مهمان است" in check.title
-    assert "برای ارسال پیشنهاد" in check.message()
+    assert "اتصال حساب کامل تأیید نشد" in check.title
+    message = check.message()
+    assert "/market" in message
+    assert "توکن API" not in message
+    assert "guest_header_pair" not in message
+    assert "web_session_guest" not in message
+    assert "reason_code=web_session_guest" in caplog.text
+    assert "web_session_evidence=guest_header_pair" in caplog.text
+    assert invalidated == [(store, "ponisha", {"chat_id": None})]
 
 
 @pytest.mark.asyncio
@@ -230,11 +244,12 @@ async def test_api_token_with_unclassified_listing_is_not_claimed_as_web_login(w
 
     check = await sitecheck.check_site(store, site="ponisha", config_path="config/config.yaml")
 
-    assert check.ok is True  # public listing can still be read
+    assert check.ok is False  # public listing readability does not prove web login
     assert check.session_ok is False
     assert check.api_session_ok is True
     assert check.web_session_state == ""
-    assert "نشست وب تأیید نشد" in check.title
+    assert "اتصال حساب کامل تأیید نشد" in check.title
+    assert "توکن API" not in check.message()
     assert "وارد حساب شما شدیم" not in check.title
 
 

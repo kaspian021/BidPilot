@@ -296,7 +296,9 @@ def test_missing_pypdf_explains_how_to_install_it_for_this_python(monkeypatch):
     message = str(exc.value)
     assert exc.value.module == "pypdf"
     assert sys.executable in message
-    assert "-m pip install" in message
+    from bidpilot.deps import uv_available
+
+    assert "uv pip install" in message if uv_available() else "-m pip install" in message
 
 
 async def test_a_failed_import_keeps_the_queue_for_a_retry(store):

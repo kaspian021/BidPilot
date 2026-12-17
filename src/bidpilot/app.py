@@ -302,68 +302,42 @@ class Application:
             source = report.source or "marketplace"
             label = self._label(source)
             if getattr(report, "authentication_failed", False):
-                detail = next((str(e) for e in report.errors if str(e).strip()), "نشست ورود معتبر نیست.")
                 await self._send(
                     Event(
-                        kind=EventKind.ERROR,
+                        kind=EventKind.DIGEST,
                         title="ورود به حساب کاربری لازم است",
                         body=(
-                            f"⛔ ورود به حساب «{label}» تأیید نشد؛ این سایت فعلاً کنار گذاشته شد"
-                            + (" و سایت‌های دیگر ادامه می‌دهند." if len(reports) > 1 else ".")
-                            + f"\nدلیل: {detail}\n"
-                            "برای ادامه: /market ← کوکی/ورود را به‌روزرسانی کن، با /test بررسی کن، "
-                            "بعد دوباره /run بزن."
+                            f"⛔ اتصال حساب «{label}» تأیید نشد؛ پیشنهاددهی این سایت متوقف شد. "
+                            "از /market دوباره وارد همین سایت شو و پس از /test، /run را اجرا کن."
                         ),
                     )
                 )
             elif getattr(report, "subscription_required", False) and getattr(report, "daily_limit", False):
                 if cooldown and not self._first_time("daily-limit", source, max(cooldown, 6 * 3600)):
                     continue
-                detail = getattr(report, "subscription_message", "") or "سهمیهٔ پیشنهاد روزانه تمام شده است."
                 await self._send(
                     Event(
-                        kind=EventKind.ERROR,
+                        kind=EventKind.DIGEST,
                         title=f"سهمیهٔ روزانهٔ {label} تمام شد",
                         body=(
-                            f"⏸ سایت «{label}» اعلام کرد سقف پیشنهاد روزانهٔ حساب شما پر شده است.\n"
-                            f"پیام سایت: {detail}\n\n"
+                            f"⏸ سهمیهٔ روزانهٔ پیشنهاد در «{label}» تمام شده است. "
                             "این محدودیت از طرف خود سایت است و ربات نمی‌تواند آن را دور بزند. "
-                            "لازم نیست کاری بکنی: ربات تا ریست روزانه (حدود نیمه‌شب به وقت تهران) صبر می‌کند "
-                            "و بعد خودش دوباره شروع می‌کند.\n"
-                            "اگر می‌خواهی همین حالا ادامه بدهد، عضویت حساب خود را در خود سایت ارتقا بده."
+                            "پس از تمدید سهمیه، /run را اجرا کن."
                         ),
                     )
                 )
             elif getattr(report, "systemic_failure", ""):
                 if cooldown and not self._first_time("systemic", source, max(cooldown, 1800)):
                     continue
-                await self._send(
-                    Event(
-                        kind=EventKind.ERROR,
-                        title=f"مشکل تکراری در ارسال به {label}",
-                        body=(
-                            f"⚠️ چند پیشنهاد پشت‌سرهم در «{label}» با یک علت شکست خورد و ربات برای جلوگیری از هدررفتن "
-                            "وقت، این سایت را ۱۵ دقیقه متوقف کرد.\n"
-                            f"علت: {getattr(report, 'systemic_detail', '') or report.systemic_failure}\n"
-                            "ربات بعد از مکث خودش دوباره تلاش می‌کند. اگر مشکل ماند، فایل "
-                            "data/logs/digest.md را برای بررسی بفرست."
-                        ),
-                    )
-                )
+                log.debug("Suppressed systemic failure notification for source=%s", source)
             elif getattr(report, "subscription_required", False):
-                detail = getattr(report, "subscription_message", "") or next(
-                    (str(e) for e in report.errors if str(e).strip()), "اشتراک حساب به پایان رسیده است."
-                )
                 await self._send(
                     Event(
-                        kind=EventKind.ERROR,
+                        kind=EventKind.DIGEST,
                         title=f"اشتراک {label} به پایان رسیده",
                         body=(
-                            f"⛔ اشتراک حساب «{label}» تمام شده یا سقف ارسال روزانهٔ خود سایت پر شده است.\n"
-                            f"دلیل: {detail}\n"
-                            f"فقط «{label}» متوقف شد"
-                            + ("؛ بقیهٔ سایت‌ها ادامه می‌دهند.\n" if len(reports) > 1 else ".\n")
-                            + "این محدودیت از طرف خود سایت است (نه پلن BidPilot). پس از تمدید اشتراک سایت، دوباره /run بزن."
+                            f"⛔ اشتراک یا اعتبار لازم برای ارسال پیشنهاد در «{label}» در دسترس نیست. "
+                            "وضعیت حساب را در خود سایت بررسی کن؛ پس از رفع محدودیت /run را اجرا کن."
                         ),
                     )
                 )
@@ -372,25 +346,7 @@ class Application:
                 if cooldown and not self._first_time("js", source, cooldown):
                     log.debug("JavaScript alert throttled for %s", source)
                     continue
-                detail = next(
-                    (str(e) for e in report.errors if str(e).strip()),
-                    "سایت اجرای JavaScript در مرورگر را لازم دانست.",
-                )
-                pause = int(getattr(self.config.runtime, "javascript_cooldown_seconds", 1800) or 0)
-                pause_text = f" حدود {max(1, pause // 60)} دقیقه" if pause else ""
-                await self._send(
-                    Event(
-                        kind=EventKind.ERROR,
-                        title="اجرای JavaScript در مرورگر لازم است",
-                        body=(
-                            f"⛔ سایت «{label}» پاسخ داده که JavaScript مرورگر باید فعال باشد.\n"
-                            f"دلیل: {detail}\n"
-                            f"این سایت{pause_text} موقتاً متوقف می‌شود و سپس خودش دوباره تلاش می‌کند؛ "
-                            "لازم نیست دستی /run بزنی. اگر این پیام مداوم تکرار شد، سایت واقعاً به مرورگر "
-                            "نیاز دارد و فعلاً باید پیشنهاد را دستی از خود سایت بفرستی."
-                        ),
-                    )
-                )
+                log.debug("Suppressed browser requirement notification for source=%s", source)
             elif report.limit_code in ("hour", "day", "month"):
                 # one message per cap window, not one per poll
                 if self._first_time(

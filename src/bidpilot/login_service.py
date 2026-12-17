@@ -165,7 +165,7 @@ async def login_and_save(
                 site=site,
                 user_id=who,
                 ok=False,
-                message=f"❌ مرورگر ورود در دسترس نیست.\n{exc}",
+                message="❌ بازکردن پنجرهٔ ورود ممکن نشد. کمی بعد دوباره تلاش کن.",
                 auth_mode=broker.auth_mode,
             )
         except Exception as exc:  # noqa: BLE001 - recorded, then kept visible to the caller

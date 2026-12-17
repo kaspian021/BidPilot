@@ -423,9 +423,7 @@ class LoginBroker:
         """
         # An API token proves API access, but some sites require a distinct
         # browser session for their web UI and proposal form.
-        require_web_session = bool(
-            getattr(self.profile, "require_web_session_for_api_token", False)
-        )
+        require_web_session = bool(getattr(self.profile, "require_web_session_for_api_token", False))
         if api_token and not require_web_session:
             claims = decode_jwt(api_token)
             if claims is None or not claims.is_expired():

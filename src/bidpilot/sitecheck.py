@@ -263,10 +263,15 @@ async def check_site(
             list_reason_code=listing_reason,
             web_session_state=listing_web_state,
         )
-        if require_web_session and not session_ok and reason_code in {
-            "web_session_guest",
-            "web_session_unproven",
-        }:
+        if (
+            require_web_session
+            and not session_ok
+            and reason_code
+            in {
+                "web_session_guest",
+                "web_session_unproven",
+            }
+        ):
             try:
                 invalidate_credentials_verification(store, name, chat_id=chat_id)
             except Exception:

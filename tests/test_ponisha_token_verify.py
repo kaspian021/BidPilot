@@ -83,9 +83,7 @@ async def test_the_api_accepting_the_token_does_not_claim_a_web_session():
 
 @respx.mock
 async def test_web_session_evidence_is_required_even_when_the_api_accepts_the_token():
-    respx.get(ME).mock(
-        return_value=httpx.Response(200, json={"data": {"user_id": USER_ID}})
-    )
+    respx.get(ME).mock(return_value=httpx.Response(200, json={"data": {"user_id": USER_ID}}))
     source = _source(make_token())
     source.check_listing = lambda: _logged_in_listing()
 

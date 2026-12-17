@@ -624,10 +624,9 @@ class HtmlMarketSource(Source):
                 f"نشست شخصی شما برای «{self.name}» هنوز توسط خود سایت تأیید نشده است؛ "
                 "از /market همین سایت را متصل و آزمایش کن."
             )
-        if (
-            getattr(getattr(self, "site_profile", None), "require_web_session_for_api_token", False)
-            and not getattr(self, "_session_proven", False)
-        ):
+        if getattr(
+            getattr(self, "site_profile", None), "require_web_session_for_api_token", False
+        ) and not getattr(self, "_session_proven", False):
             return False, (
                 f"نشست وب «{self.name}» در این اجرا تأیید نشده است؛ "
                 "برای جلوگیری از ارسال اشتباه، پیشنهاد ثبت نمی‌شود. /market را بررسی کن."
@@ -2318,9 +2317,7 @@ class HtmlMarketSource(Source):
             state.get("state"),
             state.get("evidence"),
         )
-        require_web_session = bool(
-            getattr(self.site_profile, "require_web_session_for_api_token", False)
-        )
+        require_web_session = bool(getattr(self.site_profile, "require_web_session_for_api_token", False))
         if state.get("state") != "logged_out" and not (
             require_web_session and state.get("state") == "unknown"
         ):
@@ -2426,9 +2423,7 @@ class HtmlMarketSource(Source):
         # trigger exists logged out, the form never does. Ask the site for
         # signed-in evidence before hunting for a form that cannot be there.
         auth = await self._auth_state(client, page, page_path, project)
-        require_web_session = bool(
-            getattr(self.site_profile, "require_web_session_for_api_token", False)
-        )
+        require_web_session = bool(getattr(self.site_profile, "require_web_session_for_api_token", False))
         if require_web_session and auth.get("state") != "logged_in":
             state = str(auth.get("state") or "unknown")
             reason_code = "web_session_guest" if state == "logged_out" else "web_session_unproven"

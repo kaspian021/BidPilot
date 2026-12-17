@@ -103,6 +103,7 @@ def test_pdf_upload_installs_pypdf_before_reading(tmp_path, monkeypatch):
 
 def test_failed_install_shows_a_command_that_works_in_this_venv(tmp_path, monkeypatch):
     import asyncio
+
     service, api, store = make_service(tmp_path, monkeypatch, pypdf=False)
     monkeypatch.setattr(deps, "ensure", lambda module, **kw: (False, "no network"))
 

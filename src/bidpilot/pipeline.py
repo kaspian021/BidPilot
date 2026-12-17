@@ -1024,9 +1024,7 @@ class BidPipeline:
         # Skip decisions are summarized in logs/digests, never persisted per project.
         if self.config.runtime.notify_digest or not self.config.runtime.notify_on_skip:
             return
-        event_kind = (
-            EventKind.ERROR if reason.startswith("متن پیشنهاد تولید نشد:") else EventKind.BID_SKIPPED
-        )
+        event_kind = EventKind.ERROR if reason.startswith("متن پیشنهاد تولید نشد:") else EventKind.BID_SKIPPED
         await self.notifiers.dispatch(
             Event(
                 kind=event_kind,

@@ -406,11 +406,23 @@ class HtmlMarketSource(Source):
         return self.settings
 
     # ------------------------------------------------------------ auth/http
-    def cookies(self) -> dict[str, str]:
-        """Cookies from config + the stored session cookie (per site)."""
-        cookies = super().cookies()
-        cookies.update(self.credentials.cookies)
-        return cookies
+    def cookies(self) -> dict[str, str] | httpx.Cookies:
+        """This user's browser-scoped cookies, with legacy flat-cookie fallback."""
+        state = self.browser_storage_state()
+        if state is None:
+            cookies = super().cookies()
+            cookies.update(self.credentials.cookies)
+            return cookies
+
+        from ..sessions import httpx_cookies
+
+        scoped = httpx_cookies(state, self.base_url)
+        scoped_names = {cookie.name for cookie in scoped.jar}
+        host = urlsplit(self.base_url).hostname or ""
+        for name, value in super().cookies().items():
+            if name not in scoped_names:
+                scoped.set(name, value, domain=host, path="/")
+        return scoped
 
     def headers(self) -> dict[str, str]:
         headers = super().headers()
